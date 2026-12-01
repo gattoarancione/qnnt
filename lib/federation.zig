@@ -41,6 +41,8 @@ const Reply = qnnt.Reply;
 const resolve = @import("resolve.zig");
 const atomic64 = @import("atomic64.zig");
 const proto = @import("proto/proto.zig");
+const fed_time = proto.fed_time;
+const topics = @import("topics.zig");
 
 const max_peers = 32;
 const fed_sync_interval_ms = 5_000;
@@ -67,6 +69,10 @@ const Peer = struct {
     /// Reached only through `live`, never as `peer.status` directly.
     status: Status = .{},
 
+    /// Clock samples against this peer, from the signed time exchange. Touched only by the
+    /// peer's own connector thread; what `peers` shows is published through `status`.
+    clock: fed_time.Filter = .{},
+
     // Status, for the `peers` command. Written by that peer's connector, read by a
     // registry client handler, so they are atomics rather than plain fields.
     const Status = struct {
@@ -74,6 +80,19 @@ const Peer = struct {
         last_sync_us: atomic64.Value = .init(0),
         learned: atomic64.Value = .init(0),
         attempts: atomic64.Value = .init(0),
+        clock_state: std.atomic.Value(ClockState) = .init(.unknown),
+        /// The peer's clock minus ours, as an i64 in u64 bits; valid when `.measured`.
+        clock_offset_us: atomic64.Value = .init(0),
+        clock_bound_us: atomic64.Value = .init(0),
+    };
+
+    const ClockState = enum(u8) {
+        /// Not connected yet, or no exchange has completed.
+        unknown,
+        /// The peer answered the handshake with a bare `ok`: a build that predates the
+        /// time exchange, so it neither gives the time nor proves it holds the key.
+        unsupported,
+        measured,
     };
 
     fn hostText(p: *const Peer) []const u8 {
@@ -274,8 +293,17 @@ fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !bool {
     // Same origin: accept only a newer version. Comparing versions from one origin is
     // safe whatever the clock skew between hosts, and it is also what stops an update
     // circulating around a mesh forever.
+    //
+    // One exception: a LOWER version once the held entry has expired. That is what an
+    // origin whose clock went backwards looks like -- a host stepped by NTP, or a
+    // microcontroller that rebooted without a real-time clock and keeps its NodeId --
+    // and refusing it held the topic against its own live owner until the forget window,
+    // five minutes later. Strictly lower, never equal: an expired entry still served by a
+    // host that learned it later comes back at the SAME version, and taking that would
+    // renew a dead publisher's lease hop after hop, which is what expiry exists to end.
     if (std.mem.eql(u8, &held.origin, &entry.origin)) {
-        if (entry.version <= held.version) return false;
+        const restarted = entry.version < held.version and !entryIsServable(held, now_us);
+        if (entry.version <= held.version and !restarted) return false;
         held.endpoint = endpoint;
         held.version = entry.version;
         held.last_us = now_us;
@@ -335,6 +363,17 @@ fn setRemoteSubCount(entry: *TopicEntry, count: u32, endpoint: net.IpAddress) !v
 /// reasons -- origin preserved so the standby never claims authorship, version so a merge
 /// can be ordered, and unservable entries skipped so a dead address is not taught onward.
 pub fn writeFedEntries(buffer: *std.ArrayList(u8)) !void {
+    return writeFedEntriesMatching(buffer, null);
+}
+
+fn matchesAny(globs: []const []const u8, topic: []const u8) bool {
+    for (globs) |glob| if (topics.globMatch(glob, topic)) return true;
+    return false;
+}
+
+/// As `writeFedEntries`, keeping only topics that match one of `patterns` (globs, as for
+/// pattern subscriptions). Null keeps everything.
+fn writeFedEntriesMatching(buffer: *std.ArrayList(u8), patterns: ?[]const []const u8) !void {
     qnnt.directory_mutex.lockUncancelable(qnnt.io);
     defer qnnt.directory_mutex.unlock(qnnt.io);
 
@@ -350,6 +389,7 @@ pub fn writeFedEntries(buffer: *std.ArrayList(u8)) !void {
         // address can be handed out indefinitely -- each hop renewing what the lease was
         // there to end. `sub` has always applied this test; gossip has to apply it too.
         if (!entryIsServable(entry, now_us)) continue;
+        if (patterns) |globs| if (!matchesAny(globs, kv.key_ptr.*)) continue;
 
         // Ours: name a host only if one was configured. Left empty, the peer substitutes
         // the address it reached us on -- which is the address that works for it, and is
@@ -418,9 +458,28 @@ pub fn applyMirrorEntries(text: []const u8, observed_host: []const u8) u64 {
 
 // ---------------------------------------------------------------- listener side
 
+const max_sync_patterns = 16;
+
+/// This host's real clock in microseconds: the clock entry versions come from, and the one
+/// a time exchange hands out.
+fn realNowUs() u64 {
+    return @intCast(@max(0, qnnt.nowMicrosFn()));
+}
+
+/// The gateway's half of a time exchange: `t2` from when the request arrived, `t3` now,
+/// just before the reply is written, signed over both nonces.
+fn signedTime(session: *const FedSession, client_nonce: fed_time.Nonce) fed_time.Reply {
+    const t3 = realNowUs();
+    return fed_time.reply(cluster_key[0..cluster_key_len], session.nonce, client_nonce, session.request_us, @max(t3, session.request_us));
+}
+
 const FedSession = struct {
     authenticated: bool = false,
     nonce: [16]u8 = @splat(0),
+    /// This host's real clock when the line being answered arrived: `t2` of a time
+    /// exchange. Taken by the reader, before parsing, so it is as close to the wire as
+    /// this side gets.
+    request_us: u64 = 0,
     observed_host: [46]u8 = @splat(0),
     observed_len: usize = 0,
 
@@ -454,7 +513,14 @@ fn fedCommand(session: *FedSession, command: []const u8) !Reply {
             return qnnt.errorReply(&buffer, "bad mac");
         }
         session.authenticated = true;
-        try buffer.print(allocator, "ok\n", .{});
+
+        // A peer that sent its own nonce wants the time, signed: a bare `ok` otherwise,
+        // which is all an older peer reads. See lib/proto/fed_time.zig.
+        if (fed_time.parseClientNonce(&it)) |client_nonce| {
+            try buffer.print(allocator, "ok {f}\n", .{signedTime(session, client_nonce)});
+        } else {
+            try buffer.print(allocator, "ok\n", .{});
+        }
         return qnnt.ownedReply(&buffer);
     }
 
@@ -466,6 +532,22 @@ fn fedCommand(session: *FedSession, command: []const u8) !Reply {
         try buffer.print(allocator, "# observed {s}\n", .{session.observed()});
     } else if (qnnt.eqlAny(verb, &.{"fed-sync"})) {
         try writeFedEntries(&buffer);
+    } else if (qnnt.eqlAny(verb, &.{"fed-sync-for"})) {
+        // Only the entries a peer asked for, by glob: a microcontroller leaf wants the few
+        // topics it subscribes to, not the whole directory every round over a slow link.
+        var patterns: [max_sync_patterns][]const u8 = undefined;
+        var count: usize = 0;
+        while (it.next()) |pattern| {
+            if (count == patterns.len) return qnnt.errorReply(&buffer, "fed-sync-for takes at most 16 patterns");
+            patterns[count] = pattern;
+            count += 1;
+        }
+        if (count == 0) return qnnt.errorReply(&buffer, "usage: fed-sync-for <glob> [<glob> ...]");
+        try writeFedEntriesMatching(&buffer, patterns[0..count]);
+    } else if (qnnt.eqlAny(verb, &.{fed_time.refresh_verb})) {
+        const client_nonce = fed_time.parseNonceHex(it.next() orelse "") orelse
+            return qnnt.errorReply(&buffer, "usage: fed-time <nonce, 32 hex digits>");
+        try buffer.print(allocator, "{s} {f}\n", .{ fed_time.refresh_verb, signedTime(session, client_nonce) });
     } else if (qnnt.eqlAny(verb, &.{"fed-entry"})) {
         const entry = parseFedEntry(&it) orelse return qnnt.errorReply(&buffer, "malformed fed-entry");
         // Counted, because this is the only evidence a node has that a peer which dialled
@@ -541,6 +623,7 @@ fn handleFederationClient(client: Stream) !void {
             },
         };
 
+        session.request_us = realNowUs();
         const reply = try fedCommand(&session, line);
         defer allocator.free(reply.text);
         try writer.interface.writeAll(reply.text);
@@ -635,6 +718,7 @@ const SyncError = resolve.Error || error{
     HelloFailed,
     PushRejected,
     SyncFailed,
+    TimeFailed,
 };
 
 // Connect, authenticate, then exchange until the connection breaks or we are asked to
@@ -663,7 +747,8 @@ fn serveePeer(peer: *Peer, announced_failure: *bool) SyncError!void {
     var observed_buf: [resolve.max_host_text]u8 = undefined;
     const observed = resolve.hostText(addr, &observed_buf);
 
-    try authenticate(&reader.interface, &writer.interface);
+    const auth = try authenticate(&reader.interface, &writer.interface);
+    recordClock(peer, auth.clock);
 
     writer.interface.writeAll("fed-hello\n") catch return error.HelloFailed;
     _ = readFedLine(&reader.interface) orelse return error.HelloFailed;
@@ -691,6 +776,12 @@ fn serveePeer(peer: *Peer, announced_failure: *bool) SyncError!void {
         const observed_seq = fed_change_seq.load(.monotonic);
 
         try exchangeWithPeer(peer, &reader.interface, &writer.interface, observed);
+        if (auth.clock != null) {
+            var client_nonce: fed_time.Nonce = undefined;
+            qnnt.io.random(&client_nonce);
+            const s = try refreshTime(&reader.interface, &writer.interface, cluster_key[0..cluster_key_len], auth.server_nonce, client_nonce, &realNowUs);
+            recordClock(peer, s);
+        }
 
         peer.live().connected.store(true, .monotonic);
         peer.live().last_sync_us.store(@intCast(qnnt.nowMicrosFn()), .monotonic);
@@ -700,23 +791,103 @@ fn serveePeer(peer: *Peer, announced_failure: *bool) SyncError!void {
     }
 }
 
-fn authenticate(reader: *Io.Reader, writer: *Io.Writer) SyncError!void {
+const AuthOutcome = struct {
+    server_nonce: fed_time.Nonce,
+    /// The first clock sample, or null when the peer predates the time exchange.
+    clock: ?fed_time.Sample,
+};
+
+fn authenticate(reader: *Io.Reader, writer: *Io.Writer) SyncError!AuthOutcome {
+    var client_nonce: fed_time.Nonce = undefined;
+    qnnt.io.random(&client_nonce);
+    return authenticateWith(reader, writer, cluster_key[0..cluster_key_len], client_nonce, &realNowUs);
+}
+
+/// The connector's half of the handshake, with the key, our nonce and our clock passed in
+/// so a test can script the gateway's side and skew its clock.
+///
+/// We prove the key as always, and send a nonce of our own. A gateway that knows the time
+/// exchange answers with its clock signed over both nonces, which proves IT holds the key
+/// too, and gives the first sample. A bare `ok` is an older gateway and is accepted as
+/// before. A signature that does not verify is refused: whoever sent it either lacks the
+/// key or altered the reply.
+fn authenticateWith(
+    reader: *Io.Reader,
+    writer: *Io.Writer,
+    key: []const u8,
+    client_nonce: fed_time.Nonce,
+    now: *const fn () u64,
+) SyncError!AuthOutcome {
     const nonce_line = readFedLine(reader) orelse return error.NoNonce;
     var it = std.mem.tokenizeAny(u8, nonce_line, " \t\r\n");
     if (!qnnt.eqlAny(it.next() orelse return error.NoNonce, &.{"fed-nonce"})) return error.NoNonce;
-    const nonce_hex = it.next() orelse return error.NoNonce;
-
-    var nonce: [16]u8 = undefined;
-    if (nonce_hex.len != nonce.len * 2) return error.NoNonce;
-    _ = std.fmt.hexToBytes(&nonce, nonce_hex) catch return error.NoNonce;
+    const server_nonce = fed_time.parseNonceHex(it.next() orelse return error.NoNonce) orelse return error.NoNonce;
+    drainToTerminator(reader);
 
     var mac: [Hmac.mac_length]u8 = undefined;
-    Hmac.create(&mac, &nonce, cluster_key[0..cluster_key_len]);
+    Hmac.create(&mac, &server_nonce, key);
 
-    var line: [160]u8 = undefined;
-    const auth = std.fmt.bufPrint(&line, "fed-auth {x}\n", .{mac}) catch return error.AuthRejected;
+    var line: [200]u8 = undefined;
+    const auth = std.fmt.bufPrint(&line, "fed-auth {x} cn={x}\n", .{ mac, client_nonce }) catch return error.AuthRejected;
+    const t1 = now();
     writer.writeAll(auth) catch return error.AuthRejected;
-    if (!expectOk(reader)) return error.AuthRejected;
+
+    const reply_line = readFedLine(reader) orelse return error.AuthRejected;
+    const t4 = now();
+    var reply_it = std.mem.tokenizeAny(u8, reply_line, " \t\r\n");
+    const ok = std.mem.eql(u8, reply_it.next() orelse "", "ok");
+    const clock: ?fed_time.Sample = if (!ok) null else if (fed_time.Reply.parseFields(&reply_it)) |r| blk: {
+        if (!fed_time.verify(key, server_nonce, client_nonce, r)) {
+            drainToTerminator(reader);
+            return error.AuthRejected;
+        }
+        break :blk fed_time.sample(t1, r, t4);
+    } else null;
+    drainToTerminator(reader);
+    if (!ok) return error.AuthRejected;
+    return .{ .server_nonce = server_nonce, .clock = clock };
+}
+
+/// One `fed-time` exchange on an authenticated connection. An error reply means the peer
+/// stopped answering it, which only a downgrade mid-connection could cause; a signature
+/// that does not verify is refused as in the handshake.
+fn refreshTime(
+    reader: *Io.Reader,
+    writer: *Io.Writer,
+    key: []const u8,
+    server_nonce: fed_time.Nonce,
+    client_nonce: fed_time.Nonce,
+    now: *const fn () u64,
+) SyncError!fed_time.Sample {
+    var line: [80]u8 = undefined;
+    const request = std.fmt.bufPrint(&line, "{s} {x}\n", .{ fed_time.refresh_verb, client_nonce }) catch return error.TimeFailed;
+    const t1 = now();
+    writer.writeAll(request) catch return error.TimeFailed;
+
+    const reply_line = readFedLine(reader) orelse return error.TimeFailed;
+    const t4 = now();
+    var it = std.mem.tokenizeAny(u8, reply_line, " \t\r\n");
+    const verb_ok = std.mem.eql(u8, it.next() orelse "", fed_time.refresh_verb);
+    const r = if (verb_ok) fed_time.Reply.parseFields(&it) else null;
+    drainToTerminator(reader);
+    const reply = r orelse return error.TimeFailed;
+    if (!fed_time.verify(key, server_nonce, client_nonce, reply)) return error.TimeFailed;
+    return fed_time.sample(t1, reply, t4);
+}
+
+/// Fold a sample into the peer's filter and publish the best one for `peers`. Null means
+/// the peer has no time to give.
+fn recordClock(peer: *Peer, sample: ?fed_time.Sample) void {
+    const status = peer.live();
+    const s = sample orelse {
+        status.clock_state.store(.unsupported, .monotonic);
+        return;
+    };
+    peer.clock.add(s);
+    const best = peer.clock.best() orelse return;
+    status.clock_offset_us.store(@bitCast(best.offset_us), .monotonic);
+    status.clock_bound_us.store(best.errorBoundUs(), .monotonic);
+    status.clock_state.store(.measured, .monotonic);
 }
 
 // Push what we hold, then pull what they hold. Both directions every round, so neither
@@ -861,7 +1032,7 @@ pub fn writePeerList(buffer: *std.ArrayList(u8)) !void {
     }
 
     const now_us: u64 = @intCast(qnnt.nowMicrosFn());
-    try buffer.print(allocator, "# peer                  state      last sync  learned  attempts\n", .{});
+    try buffer.print(allocator, "# peer                  state      last sync  learned  attempts  clock (peer - us)\n", .{});
 
     for (fed_peers[0..peer_count]) |*peer| {
         var addr_buf: [64]u8 = undefined;
@@ -878,9 +1049,11 @@ pub fn writePeerList(buffer: *std.ArrayList(u8)) !void {
         try qnnt.writePadded(buffer, if (status.connected.load(.monotonic)) "connected" else "down", 9);
         try buffer.appendSlice(allocator, "  ");
         try qnnt.writePadded(buffer, since, 9);
-        try buffer.print(allocator, "  {d:>7}  {d:>8}\n", .{
+        var clock_buf: [48]u8 = undefined;
+        try buffer.print(allocator, "  {d:>7}  {d:>8}  {s}\n", .{
             status.learned.load(.monotonic),
             status.attempts.load(.monotonic),
+            clockText(&clock_buf, status),
         });
     }
 
@@ -889,6 +1062,28 @@ pub fn writePeerList(buffer: *std.ArrayList(u8)) !void {
     try buffer.print(allocator, "# plus {d} entr(ies) applied from peers that dialed us\n", .{
         inbound_applied.load(.monotonic),
     });
+}
+
+/// `+1.234ms ±0.080ms`: how far the peer's clock is ahead of ours, and the bound on that.
+/// `n/a` for a peer too old to say, `-` before the first exchange.
+fn clockText(buf: []u8, status: *Peer.Status) []const u8 {
+    return switch (status.clock_state.load(.monotonic)) {
+        .unknown => "-",
+        .unsupported => "n/a (older peer)",
+        .measured => formatClock(
+            buf,
+            @bitCast(status.clock_offset_us.load(.monotonic)),
+            status.clock_bound_us.load(.monotonic),
+        ),
+    };
+}
+
+fn formatClock(buf: []u8, offset_us: i64, bound_us: u64) []const u8 {
+    const sign: u8 = if (offset_us < 0) '-' else '+';
+    const mag = @abs(offset_us);
+    return std.fmt.bufPrint(buf, "{c}{d}.{d:0>3}ms \u{00b1}{d}.{d:0>3}ms", .{
+        sign, mag / 1000, mag % 1000, bound_us / 1000, bound_us % 1000,
+    }) catch "?";
 }
 
 /// The federation port in effect, or 0 when federation is off. For `status`.
@@ -1199,6 +1394,61 @@ test "same origin: a newer version is taken, an older or equal one is not" {
     }, "10.0.0.2"));
     try testing.expectEqual(@as(u16, 7002), heldEntry(topic).?.port);
     try testing.expectEqual(@as(u64, 101), heldEntry(topic).?.version);
+}
+
+test "same origin: a lower version retakes an expired entry, an equal one never does" {
+    // An origin whose clock went backwards -- a microcontroller rebooted without a
+    // real-time clock, a host stepped by NTP -- announces versions below the one held.
+    // While the held entry is live that is still refused; once it has expired, the lower
+    // version is the owner coming back and must be taken. The SAME version must still be
+    // refused after expiry, or a host re-gossiping a dead entry would renew it for ever.
+    const Q = @import("qnnt.zig").Qnnt;
+    try testing.expect(Q.setRegistryPort(22320));
+    try testing.expect(Q.run());
+    defer Q.deinit();
+
+    const origin: NodeId = @splat(0x12);
+    const topic = "merge/version/restart";
+
+    try testing.expect(try applyRemoteEntry(.{
+        .origin = origin, .version = 5_000_000, .topic = topic,
+        .host = "10.0.0.1", .port = 7101, .subs = 0,
+    }, "10.0.0.1"));
+
+    // Rebooted, clock near zero, while the old entry is still live: refused.
+    const rebooted: RemoteEntry = .{
+        .origin = origin, .version = 1_000, .topic = topic,
+        .host = "10.0.0.7", .port = 7107, .subs = 0,
+    };
+    try testing.expect(!try applyRemoteEntry(rebooted, "10.0.0.7"));
+    try testing.expectEqual(@as(u16, 7101), heldEntry(topic).?.port);
+
+    // The old entry's lease runs out.
+    {
+        qnnt.directory_mutex.lockUncancelable(qnnt.io);
+        defer qnnt.directory_mutex.unlock(qnnt.io);
+        qnnt.directory.getPtr(topic).?.learned_us -= fed_serve_until_us + 1;
+    }
+
+    // The dead entry gossiped back at its own version: still refused, still expired.
+    try testing.expect(!try applyRemoteEntry(.{
+        .origin = origin, .version = 5_000_000, .topic = topic,
+        .host = "10.0.0.1", .port = 7101, .subs = 0,
+    }, "10.0.0.1"));
+
+    // The rebooted owner: taken, endpoint and version follow, and the lease is fresh.
+    try testing.expect(try applyRemoteEntry(rebooted, "10.0.0.7"));
+    const held = heldEntry(topic).?;
+    try testing.expectEqual(@as(u16, 7107), held.port);
+    try testing.expectEqual(@as(u64, 1_000), held.version);
+
+    // And from then on the ordinary rule applies again from the new, lower base.
+    try testing.expect(!try applyRemoteEntry(rebooted, "10.0.0.7"));
+    try testing.expect(try applyRemoteEntry(.{
+        .origin = origin, .version = 2_000, .topic = topic,
+        .host = "10.0.0.7", .port = 7108, .subs = 0,
+    }, "10.0.0.7"));
+    try testing.expectEqual(@as(u16, 7108), heldEntry(topic).?.port);
 }
 
 test "accepting an update refreshes the lease, so a live entry cannot expire" {
@@ -1549,4 +1799,312 @@ test "a responder learned from a peer stays a responder in the directory" {
     var buf2: [512]u8 = undefined;
     const as_topic = try Q.registryCommand("sub remote/arm/home", &buf2);
     try testing.expect(std.mem.indexOf(u8, as_topic, "not a topic") != null);
+}
+
+// ---------------------------------------------------------------- time exchange tests
+
+const time_test_key = "time-test-key";
+
+fn testSession() FedSession {
+    var session: FedSession = .{};
+    session.nonce = @splat(0x5a);
+    return session;
+}
+
+test "the handshake signs the time for a peer that sends a nonce, and stays bare for one that does not" {
+    const Q = @import("qnnt.zig").Qnnt;
+    try testing.expect(setClusterKey(time_test_key));
+    defer cluster_key_len = 0;
+    try testing.expect(Q.setRegistryPort(22321));
+    try testing.expect(Q.run());
+    defer Q.deinit();
+
+    var mac: [Hmac.mac_length]u8 = undefined;
+    const sn: fed_time.Nonce = @splat(0x5a);
+    Hmac.create(&mac, &sn, time_test_key);
+    const cn: fed_time.Nonce = @splat(0xc3);
+
+    // An older peer: the reply is exactly what it always was.
+    {
+        var session = testSession();
+        var line: [200]u8 = undefined;
+        const reply = try fedCommand(&session, try std.fmt.bufPrint(&line, "fed-auth {x}\n", .{mac}));
+        defer allocator.free(reply.text);
+        try testing.expectEqualStrings("ok\n", reply.text);
+        try testing.expect(session.authenticated);
+    }
+
+    // A peer that sends its nonce: the time, signed over both nonces.
+    {
+        var session = testSession();
+        session.request_us = realNowUs();
+        var line: [200]u8 = undefined;
+        const reply = try fedCommand(&session, try std.fmt.bufPrint(&line, "fed-auth {x} cn={x}\n", .{ mac, cn }));
+        defer allocator.free(reply.text);
+        var it = std.mem.tokenizeAny(u8, reply.text, " \t\r\n");
+        try testing.expectEqualStrings("ok", it.next().?);
+        const r = fed_time.Reply.parseFields(&it).?;
+        try testing.expect(fed_time.verify(time_test_key, sn, cn, r));
+        try testing.expectEqual(session.request_us, r.t2_us);
+        try testing.expect(r.t3_us >= r.t2_us);
+    }
+
+    // A wrong mac is refused before any time is given out.
+    {
+        var session = testSession();
+        var line: [200]u8 = undefined;
+        var bad = mac;
+        bad[0] ^= 1;
+        const reply = try fedCommand(&session, try std.fmt.bufPrint(&line, "fed-auth {x} cn={x}\n", .{ bad, cn }));
+        defer allocator.free(reply.text);
+        try testing.expect(std.mem.startsWith(u8, reply.text, "error: bad mac"));
+        try testing.expect(!session.authenticated);
+    }
+}
+
+test "fed-time is answered only after authentication, signed for the nonce it was sent" {
+    const Q = @import("qnnt.zig").Qnnt;
+    try testing.expect(setClusterKey(time_test_key));
+    defer cluster_key_len = 0;
+    try testing.expect(Q.setRegistryPort(22322));
+    try testing.expect(Q.run());
+    defer Q.deinit();
+
+    var session = testSession();
+    const cn: fed_time.Nonce = @splat(0x77);
+    var line: [80]u8 = undefined;
+    const request = try std.fmt.bufPrint(&line, "fed-time {x}\n", .{cn});
+
+    {
+        const reply = try fedCommand(&session, request);
+        defer allocator.free(reply.text);
+        try testing.expect(std.mem.startsWith(u8, reply.text, "error: unauthenticated"));
+    }
+
+    session.authenticated = true;
+    session.request_us = realNowUs();
+    {
+        const reply = try fedCommand(&session, request);
+        defer allocator.free(reply.text);
+        var it = std.mem.tokenizeAny(u8, reply.text, " \t\r\n");
+        try testing.expectEqualStrings("fed-time", it.next().?);
+        const r = fed_time.Reply.parseFields(&it).?;
+        try testing.expect(fed_time.verify(time_test_key, session.nonce, cn, r));
+        // Not for any other nonce: that is what makes a captured reply useless to replay.
+        try testing.expect(!fed_time.verify(time_test_key, session.nonce, @splat(0x78), r));
+    }
+    {
+        const reply = try fedCommand(&session, "fed-time nothex\n");
+        defer allocator.free(reply.text);
+        try testing.expect(std.mem.startsWith(u8, reply.text, "error: usage: fed-time"));
+    }
+}
+
+test "fed-sync-for returns only the entries matching its globs" {
+    const Q = @import("qnnt.zig").Qnnt;
+    try testing.expect(setClusterKey(time_test_key));
+    defer cluster_key_len = 0;
+    try testing.expect(Q.setRegistryPort(22323));
+    try testing.expect(Q.run());
+    defer Q.deinit();
+
+    const origin: NodeId = @splat(0x31);
+    for ([_][]const u8{ "robot/cmd_vel", "robot/imu", "cam/front", "cam/rear" }, 0..) |topic, i| {
+        try testing.expect(try applyRemoteEntry(.{
+            .origin = origin, .version = 1, .topic = topic,
+            .host = "10.0.0.5", .port = @intCast(7200 + i), .subs = 0,
+        }, "10.0.0.5"));
+    }
+
+    var session = testSession();
+    session.authenticated = true;
+
+    const reply = try fedCommand(&session, "fed-sync-for robot/cmd_vel cam/*\n");
+    defer allocator.free(reply.text);
+    try testing.expect(std.mem.indexOf(u8, reply.text, " robot/cmd_vel ") != null);
+    try testing.expect(std.mem.indexOf(u8, reply.text, " cam/front ") != null);
+    try testing.expect(std.mem.indexOf(u8, reply.text, " cam/rear ") != null);
+    try testing.expect(std.mem.indexOf(u8, reply.text, " robot/imu ") == null);
+
+    // Every line it returns is one an ordinary fed-sync reader parses.
+    var lines = std.mem.tokenizeScalar(u8, reply.text, '\n');
+    var count: usize = 0;
+    while (lines.next()) |l| : (count += 1) try testing.expect(proto.FedEntry.parseLine(l) != null);
+    try testing.expectEqual(@as(usize, 3), count);
+
+    const usage = try fedCommand(&session, "fed-sync-for\n");
+    defer allocator.free(usage.text);
+    try testing.expect(std.mem.startsWith(u8, usage.text, "error: usage: fed-sync-for"));
+}
+
+// The connector's side, against a scripted gateway whose clock runs `test_skew_us` ahead.
+// `test_clock` is our clock: each call advances it, so t1 and t4 differ by a known amount.
+
+const test_skew_us: u64 = 5_000_000;
+var test_clock_us: u64 = 0;
+fn testNow() u64 {
+    test_clock_us += 250; // each step of the exchange takes a quarter of a millisecond
+    return test_clock_us;
+}
+
+const ScriptedGateway = struct {
+    script: [1024]u8 = undefined,
+    len: usize = 0,
+    sent: [512]u8 = undefined,
+
+    fn add(g: *ScriptedGateway, comptime fmt: []const u8, args: anytype) void {
+        const out = std.fmt.bufPrint(g.script[g.len..], fmt, args) catch unreachable;
+        g.len += out.len;
+    }
+};
+
+const test_sn: fed_time.Nonce = @splat(0x5a);
+const test_cn: fed_time.Nonce = @splat(0xc3);
+
+fn runHandshake(g: *ScriptedGateway) SyncError!AuthOutcome {
+    var reader: Io.Reader = .fixed(g.script[0..g.len]);
+    var writer: Io.Writer = .fixed(&g.sent);
+    return authenticateWith(&reader, &writer, time_test_key, test_cn, &testNow);
+}
+
+test "the connector measures an injected clock offset within its bound, and proves its key" {
+    test_clock_us = 1_000_000;
+    var g: ScriptedGateway = .{};
+    g.add("fed-nonce {x}\n# end\n", .{test_sn});
+    // Our clock reads 1_000_250 at t1 and 1_000_500 at t4. The gateway saw the request
+    // 100 µs after t1 on our clock, and replied 30 µs later, on a clock 5 s ahead.
+    const t2 = 1_000_250 + 100 + test_skew_us;
+    g.add("ok {f}\n# end\n", .{fed_time.reply(time_test_key, test_sn, test_cn, t2, t2 + 30)});
+
+    const out = try runHandshake(&g);
+    try testing.expectEqualSlices(u8, &test_sn, &out.server_nonce);
+    const s = out.clock.?;
+    try testing.expect(@abs(s.offset_us - @as(i64, test_skew_us)) <= s.errorBoundUs());
+    try testing.expectEqual(@as(u64, 220), s.delay_us);
+
+    // What we sent: the mac over the gateway's nonce, then our own nonce.
+    var mac: [Hmac.mac_length]u8 = undefined;
+    Hmac.create(&mac, &test_sn, time_test_key);
+    var want: [200]u8 = undefined;
+    const want_line = try std.fmt.bufPrint(&want, "fed-auth {x} cn={x}\n", .{ mac, test_cn });
+    try testing.expect(std.mem.startsWith(u8, &g.sent, want_line));
+}
+
+test "an older gateway's bare ok is accepted with no clock" {
+    test_clock_us = 0;
+    var g: ScriptedGateway = .{};
+    g.add("fed-nonce {x}\n# end\nok\n# end\n", .{test_sn});
+    const out = try runHandshake(&g);
+    try testing.expect(out.clock == null);
+}
+
+test "a tampered or replayed time reply is refused, and so is a refusal" {
+    // Tampered: the time moved after signing.
+    {
+        test_clock_us = 0;
+        var g: ScriptedGateway = .{};
+        var r = fed_time.reply(time_test_key, test_sn, test_cn, 9_000_000, 9_000_010);
+        r.t2_us -= 1_000;
+        g.add("fed-nonce {x}\n# end\nok {f}\n# end\n", .{ test_sn, r });
+        try testing.expectError(error.AuthRejected, runHandshake(&g));
+    }
+    // Replayed: a genuine reply captured from an exchange with a different client nonce.
+    {
+        test_clock_us = 0;
+        var g: ScriptedGateway = .{};
+        const captured = fed_time.reply(time_test_key, test_sn, @splat(0x01), 9_000_000, 9_000_010);
+        g.add("fed-nonce {x}\n# end\nok {f}\n# end\n", .{ test_sn, captured });
+        try testing.expectError(error.AuthRejected, runHandshake(&g));
+    }
+    // Signed with another key: an impostor that does not hold ours.
+    {
+        test_clock_us = 0;
+        var g: ScriptedGateway = .{};
+        const forged = fed_time.reply("not-the-key", test_sn, test_cn, 9_000_000, 9_000_010);
+        g.add("fed-nonce {x}\n# end\nok {f}\n# end\n", .{ test_sn, forged });
+        try testing.expectError(error.AuthRejected, runHandshake(&g));
+    }
+    // The gateway refused our mac.
+    {
+        test_clock_us = 0;
+        var g: ScriptedGateway = .{};
+        g.add("fed-nonce {x}\n# end\nerror: bad mac\n# end\n", .{test_sn});
+        try testing.expectError(error.AuthRejected, runHandshake(&g));
+    }
+}
+
+test "a refresh measures again, and an error or bad signature fails it" {
+    const cn2: fed_time.Nonce = @splat(0x99);
+    {
+        test_clock_us = 50_000_000;
+        var g: ScriptedGateway = .{};
+        const t2 = 50_000_250 + 40 + test_skew_us;
+        g.add("fed-time {f}\n# end\n", .{fed_time.reply(time_test_key, test_sn, cn2, t2, t2 + 10)});
+        var reader: Io.Reader = .fixed(g.script[0..g.len]);
+        var writer: Io.Writer = .fixed(&g.sent);
+        const s = try refreshTime(&reader, &writer, time_test_key, test_sn, cn2, &testNow);
+        try testing.expect(@abs(s.offset_us - @as(i64, test_skew_us)) <= s.errorBoundUs());
+        var want: [80]u8 = undefined;
+        try testing.expect(std.mem.startsWith(u8, &g.sent, try std.fmt.bufPrint(&want, "fed-time {x}\n", .{cn2})));
+    }
+    {
+        var g: ScriptedGateway = .{};
+        g.add("error: unknown federation command 'fed-time'\n# end\n", .{});
+        var reader: Io.Reader = .fixed(g.script[0..g.len]);
+        var writer: Io.Writer = .fixed(&g.sent);
+        try testing.expectError(error.TimeFailed, refreshTime(&reader, &writer, time_test_key, test_sn, cn2, &testNow));
+    }
+    {
+        var g: ScriptedGateway = .{};
+        // Signed for the handshake's nonce, not this refresh's: a replay.
+        g.add("fed-time {f}\n# end\n", .{fed_time.reply(time_test_key, test_sn, test_cn, 1, 2)});
+        var reader: Io.Reader = .fixed(g.script[0..g.len]);
+        var writer: Io.Writer = .fixed(&g.sent);
+        try testing.expectError(error.TimeFailed, refreshTime(&reader, &writer, time_test_key, test_sn, cn2, &testNow));
+    }
+}
+
+test "the clock column reads as an offset with its bound" {
+    var buf: [48]u8 = undefined;
+    try testing.expectEqualStrings("+5000.000ms \u{00b1}0.110ms", formatClock(&buf, 5_000_000, 110));
+    try testing.expectEqualStrings("-1.234ms \u{00b1}0.005ms", formatClock(&buf, -1_234, 5));
+    try testing.expectEqualStrings("+0.000ms \u{00b1}0.000ms", formatClock(&buf, 0, 0));
+}
+
+test "two ends of a real connection exchange signed time, and peers shows it" {
+    // The node federates with itself: its connector dials its own listener, so the whole
+    // handshake and a refresh cross a real TCP connection. Its own entries are refused as
+    // always; the clock it measures against itself must be within the bound of zero.
+    const Q = @import("qnnt.zig").Qnnt;
+    try testing.expect(setClusterKey(time_test_key));
+    try testing.expect(setPort(22324));
+    try testing.expect(addPeer("127.0.0.1", 22324));
+    defer {
+        cluster_key_len = 0;
+        peer_count = 0;
+        federation_port = default_port;
+    }
+    try testing.expect(Q.setRegistryPort(22325));
+    try testing.expect(Q.run());
+    defer Q.deinit();
+
+    const status = fed_peers[0].live();
+    var waited_ms: u32 = 0;
+    while (status.clock_state.load(.monotonic) != .measured and waited_ms < 5000) : (waited_ms += 20) {
+        _ = qnnt.sleepMsInterruptible(20);
+    }
+    try testing.expectEqual(Peer.ClockState.measured, status.clock_state.load(.monotonic));
+
+    const offset: i64 = @bitCast(status.clock_offset_us.load(.monotonic));
+    const bound = status.clock_bound_us.load(.monotonic);
+    // One clock on both ends: the true offset is zero, so the estimate must be within the
+    // bound of it. One microsecond of slack for the rounding of the halved round trip.
+    try testing.expect(@abs(offset) <= bound + 1);
+    try testing.expect(bound < 50_000); // loopback: well under 50 ms
+
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(allocator);
+    try writePeerList(&buffer);
+    try testing.expect(std.mem.indexOf(u8, buffer.items, "clock (peer - us)") != null);
+    try testing.expect(std.mem.indexOf(u8, buffer.items, "ms \u{00b1}") != null);
 }

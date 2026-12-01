@@ -361,9 +361,15 @@ receives across the link:
       test/topic-b  tcp://127.0.0.1:55453  1     2.5s       7.5s  d5ee8c33  live
 
     nc 127.0.0.1 24102   ->   peers
-    # peer                state      last sync  learned  attempts
-      127.0.0.1:24201     connected  2.5s             4         1
+    # peer                state      last sync  learned  attempts  clock (peer - us)
+      127.0.0.1:24201     connected  2.5s             4         1  -0.090ms ±0.122ms
     # plus 0 entr(ies) applied from peers that dialed us
+
+  The clock column is how far that peer's clock is from this host's, measured
+  over the federation connection and refreshed every round, with the bound on
+  the measurement. Nothing is adjusted: it is there so a skewed clock is seen
+  before it spoils a latency figure. A peer running a build older than 0.4
+  shows "n/a (older peer)".
 
 Notes worth having before deploying this:
 
@@ -393,6 +399,17 @@ Notes worth having before deploying this:
   Entries whose origin goes quiet age out on their own: stale after 6s, no longer
   handed out after 30s, forgotten after 5 minutes. There is no distributed delete
   to go wrong -- 'unpub' simply stops refreshing.
+
+  An origin that comes back with its clock behind -- a host stepped by NTP, or a
+  board that rebooted without a real-time clock but kept its node id -- retakes
+  its topics as soon as its old entry is no longer handed out, rather than after
+  the 5 minutes it takes to be forgotten.
+
+  The handshake is signed both ways between builds of 0.4 and later. The dialling
+  node proves the cluster key as it always has, and sends a nonce of its own; the
+  dialled node answers with its clock signed over both nonces, which proves it
+  holds the key too. A peer older than that answers as before, and the two
+  federate unchanged.
 
   Across the internet, run qnnt over a VPN or tunnel and treat that as a LAN. The
   cluster key protects the directory's integrity, but the data plane

@@ -61,6 +61,12 @@ Federation is the only plane with a real handshake.
     recovered a byte at a time by timing the reply.
   * Before authentication succeeds the verb set is `fed-auth` and nothing else -- no
     `list`, no `unpub`, none of the human commands.
+  * Since 0.4 the dialled side proves the key too. The dialler sends a nonce of its own
+    with `fed-auth`, and the answer carries the dialled host's clock signed as
+    HMAC-SHA256(key, "qnnt-time-v1" | its nonce | the dialler's nonce | t2 | t3). A reply
+    that does not verify drops the connection. `fed-time` repeats the exchange on an open
+    connection, each time under a fresh dialler nonce, so a captured reply cannot be
+    replayed. The format and checks are in lib/proto/fed_time.zig.
   * The key is never echoed in diagnostics; the environment reader prints
     "<value withheld>" when reporting it.
 
@@ -73,6 +79,10 @@ What it does NOT do:
     to anything beyond it.
   * No peer identity. Every peer holds the same key, so the key answers "is this one of
     ours" and not "which one". See 5.
+  * No protection against a downgrade. A dialled host that answers a bare `ok` is taken for
+    a build older than 0.4, which never proved the key from its side, so something that can
+    impersonate a peer's address can still answer that way and be believed. A host could
+    insist on the signed reply once every peer is upgraded; nothing does yet.
 
 
 4. the data plane: unauthenticated, and this is the real gap

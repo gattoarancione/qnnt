@@ -25,3 +25,13 @@ export fn qnnt_proto_check_node_id(id: *const proto.NodeId, out: *[proto.node_id
     var back: proto.NodeId = undefined;
     return proto.node_id.parse(proto.node_id.format(out, id.*), &back);
 }
+
+export fn qnnt_proto_check_fed_time(key: [*]const u8, key_len: usize, sn: *const proto.fed_time.Nonce, cn: *const proto.fed_time.Nonce, line: [*]const u8, len: usize, t1: u64, t4: u64) i64 {
+    var it = std.mem.tokenizeAny(u8, line[0..len], " \t\r\n");
+    _ = it.next();
+    const r = proto.fed_time.Reply.parseFields(&it) orelse return 0;
+    if (!proto.fed_time.verify(key[0..key_len], sn.*, cn.*, r)) return 0;
+    var f: proto.fed_time.Filter = .{};
+    f.add(proto.fed_time.sample(t1, r, t4));
+    return f.best().?.offset_us;
+}
