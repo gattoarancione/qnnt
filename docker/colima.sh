@@ -68,9 +68,10 @@ fi
 colima ssh -- sudo modprobe vcan can can_raw || exit 1
 
 # The bridge and netem, for the QEMU firmware harness (docker/qemu.sh): firmware images sit
-# on TAP devices bridged inside a container, and netem injects loss and reordering. Both
-# are modules in this kernel; TUN is built in.
-colima ssh -- sudo modprobe bridge sch_netem || exit 1
+# on TAP devices bridged inside a container, and netem injects loss and reordering -- in
+# both directions, which takes an ifb device the TAP's ingress is redirected to. All are
+# modules in this kernel; TUN is built in.
+colima ssh -- sudo modprobe bridge sch_netem ifb act_mirred cls_matchall sch_ingress || exit 1
 
 # modprobe survives until the VM stops, so this has to run after every `colima start`.
 # Running this script again is how.

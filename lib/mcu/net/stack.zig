@@ -62,6 +62,11 @@ pub const Datagram = struct {
     payload: []const u8,
 };
 
+pub const Upper = struct {
+    ctx: *anyopaque,
+    handle: *const fn (ctx: *anyopaque, d: Datagram) void,
+};
+
 pub const Config = struct {
     arp_entries: u8 = 8,
     /// How long a resolved address is trusted, and how often an unanswered one is asked.
@@ -95,11 +100,10 @@ pub fn Stack(comptime cfg: Config) type {
         pending_hop: Ip4 = zero_ip,
         now_us: u64 = 0,
         counters: Counters = .{},
-        /// Called with every datagram for us that is not ICMP: TCP and UDP live there.
-        upper: ?struct {
-            ctx: *anyopaque,
-            handle: *const fn (ctx: *anyopaque, d: Datagram) void,
-        } = null,
+        /// Called with every datagram for us that is not ICMP or UDP: TCP lives there.
+        upper: ?Upper = null,
+        /// Called with every UDP datagram for us: DHCP lives there.
+        udp: ?Upper = null,
 
         pub fn init(self: *Self, nic: Nic) void {
             for (&self.arp) |*e| e.state = .free;
@@ -109,6 +113,8 @@ pub fn Stack(comptime cfg: Config) type {
             self.gateway = zero_ip;
             self.counters = .{};
             self.upper = null;
+            self.udp = null;
+            self.pending_len = 0;
         }
 
         /// Set the address (static, or from DHCP), and announce it.
@@ -124,6 +130,13 @@ pub fn Stack(comptime cfg: Config) type {
         pub fn poll(self: *Self, now_us: u64) void {
             self.now_us = @max(self.now_us, now_us);
             if (self.pending_len > 0) _ = self.resolve(self.pending_hop);
+        }
+
+        /// Forget the address: a lease that ran out.
+        pub fn unconfigure(self: *Self) void {
+            self.ip = zero_ip;
+            self.mask = zero_ip;
+            self.gateway = zero_ip;
         }
 
         pub fn configured(self: *const Self) bool {
@@ -309,6 +322,11 @@ pub fn Stack(comptime cfg: Config) type {
 
             const d: Datagram = .{ .src = src, .dst = dst, .protocol = p[9], .payload = p[ihl..total] };
             if (d.protocol == proto_icmp) return self.icmpInput(d);
+            if (d.protocol == proto_udp) {
+                if (self.udp) |u| return u.handle(u.ctx, d);
+                self.counters.unhandled_proto += 1;
+                return;
+            }
             if (self.upper) |u| return u.handle(u.ctx, d);
             self.counters.unhandled_proto += 1;
         }

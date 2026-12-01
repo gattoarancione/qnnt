@@ -1,4 +1,5 @@
-//! A qnnt leaf on a microcontroller, end to end: qnnet carries the node's TCP, the node
+//! A qnnt leaf on a microcontroller, end to end: qnnet takes an address by DHCP and carries
+//! the node's TCP, the node
 //! joins the bus through the gateway's federation port with signed time, publishes
 //! `mcu/imu` at 100 Hz once someone subscribes, and receives `host/cmd` from the gateway.
 //! Everything worth knowing goes to the UART, which docker/qemu/run.sh reads.
@@ -15,18 +16,19 @@ comptime {
     _ = board.startup;
 }
 
-const address: qnnet.Ip4 = .{ 192, 168, 77, 2 };
 const gateway = "192.168.77.1";
 const cluster_key = "qemu-federation-key";
 
 const Net = qnnet.Stack(.{});
 const Tcp = qnnet.Tcp(.{ .connections = 8, .tx_bytes = 4096 }, Net);
 const Node = mcu.Node(.{ .max_frame_bytes = 256, .ring_bytes = 4096, .max_subscribers_per_topic = 2 });
+const Dhcp = qnnet.Dhcp(.{ .retry_us = 1_000_000 }, Net);
 
 var net: Net = undefined;
 var tcp: Tcp = undefined;
 var node: Node = undefined;
 var port: mcu.QnnetPort(Tcp) = undefined;
+var dhcp: Dhcp = undefined;
 var rx: [qnnet.stack.max_frame + 4]u8 align(4) = undefined;
 
 fn transmit(_: *anyopaque, frame: []const u8) bool {
@@ -59,12 +61,27 @@ pub fn appMain() noreturn {
 
     var dummy: u8 = 0;
     net.init(.{ .ctx = &dummy, .transmit = transmit, .mac = m });
-    net.configure(address, .{ 255, 255, 255, 0 }, .{ 192, 168, 77, 1 });
 
-    // No TRNG in the model: the ISN secret comes from the MAC and the boot time. A real
-    // board feeds its hardware generator here.
-    tcp.init(&net, std.mem.readInt(u48, &m, .little) ^ board.nowUs());
+    // No TRNG in the model: secrets come from the MAC and the boot time. A real board feeds
+    // its hardware generator here.
+    const seed = std.mem.readInt(u48, &m, .little) ^ board.nowUs();
+    tcp.init(&net, seed);
+    dhcp.init(&net, seed ^ 0x5bd1e995);
     port = .{ .tcp = &tcp };
+
+    // An address first: the node has nothing to say until it can be reached.
+    while (!dhcp.bound()) {
+        while (board.eth.receive(&rx)) |f| {
+            if (f.len > 0) net.input(f, board.nowUs());
+        }
+        const now = board.nowUs();
+        tcp.poll(now);
+        dhcp.poll(now);
+        board.idle();
+    }
+    const a = net.ip;
+    board.uart.print("dhcp: bound {d}.{d}.{d}.{d}, router {d}.{d}.{d}.{d}\r\n", .{ a[0], a[1], a[2], a[3], net.gateway[0], net.gateway[1], net.gateway[2], net.gateway[3] });
+
     node.init(.{
         .node_id = board.uniqueId(),
         .gateway_host = gateway,
@@ -91,6 +108,7 @@ pub fn appMain() noreturn {
         }
         const now = board.nowUs();
         tcp.poll(now);
+        dhcp.poll(now);
 
         if (node.subscriberCount(imu) > 0 and now >= next_publish) {
             next_publish = now + 10_000;

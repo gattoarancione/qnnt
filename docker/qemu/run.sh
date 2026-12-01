@@ -42,7 +42,14 @@ tap() {
   ip link set "$1" master br0
   ip link set "$1" up
   if [ -n "$netem" ]; then
+    # Towards the firmware: netem on the TAP itself. From it: the TAP's ingress redirected
+    # to an ifb device, and netem there, so both directions see the same faults.
     tc qdisc add dev "$1" root netem $netem || fail "netem unavailable: run docker/colima.sh"
+    ip link add "ifb-$1" type ifb || fail "no ifb: run docker/colima.sh"
+    ip link set "ifb-$1" up
+    tc qdisc add dev "$1" handle ffff: ingress
+    tc filter add dev "$1" parent ffff: matchall action mirred egress redirect dev "ifb-$1" || fail "no ingress redirect: run docker/colima.sh"
+    tc qdisc add dev "ifb-$1" root netem $netem
   fi
 }
 
@@ -101,13 +108,38 @@ case "$scenario" in
     gw_pid=$!
     tail -n +1 -f "$out/gateway.log" 2>/dev/null | awk '{ print "[gw] " $0; fflush() }' &
     pids+=($!)
+    # The leaf takes its address by DHCP; the reservation keeps it at .2.
+    dnsmasq --interface=br0 --bind-interfaces --port=0 --no-daemon --log-dhcp \
+      --dhcp-range=192.168.77.10,192.168.77.50,255.255.255.0,2m \
+      --dhcp-host=52:54:00:12:34:02,192.168.77.2 \
+      --dhcp-option=option:router,192.168.77.1 > "$out/dnsmasq.log" 2>&1 &
+    pids+=($!)
     boot A "$board" "/work/firmware/${board//-/_}-leaf" 52:54:00:12:34:02 tap0
+    wait_for A "dhcp: bound 192.168.77.2" 20
     wait_for A "qnnet up" 15
     wait_for A "time synced" 30
     grep -q "gateway proved true" "$out/uart-A.log" || fail "the gateway's time was not proven"
     wait "$gw_pid" || fail "the gateway did not receive 300 mcu/imu frames in order"
     wait_for A "host/cmd: 100 received, 0 gaps" 30
     echo "PASS: $board runs a qnnt leaf over qnnet: 300 frames out and 100 in, in order, signed time"
+    ;;
+  dhcp-renew)
+    # The lease is two minutes, dnsmasq's shortest, so T1 comes at one minute: the firmware
+    # must renew by unicast and be acknowledged again, keeping its address.
+    dnsmasq --interface=br0 --bind-interfaces --port=0 --no-daemon --log-dhcp \
+      --dhcp-range=192.168.77.10,192.168.77.50,255.255.255.0,2m \
+      --dhcp-host=52:54:00:12:34:02,192.168.77.2,2m \
+      --dhcp-option=option:router,192.168.77.1 > "$out/dnsmasq.log" 2>&1 &
+    pids+=($!)
+    boot A "$board" "/work/firmware/${board//-/_}-leaf" 52:54:00:12:34:02 tap0
+    wait_for A "dhcp: bound 192.168.77.2" 20
+    i=0
+    while [ "$(grep -c 'DHCPACK(br0) 192.168.77.2' "$out/dnsmasq.log")" -lt 2 ]; do
+      [ $i -lt 900 ] || fail "no renewal within 90 s"
+      sleep 0.1; i=$((i + 1))
+    done
+    ping -c 2 -W 2 192.168.77.2 >/dev/null || fail "the address did not survive the renewal"
+    echo "PASS: $board renewed its DHCP lease and kept 192.168.77.2"
     ;;
   *)
     fail "unknown scenario '$scenario'"

@@ -1,0 +1,60 @@
+# The microcontroller firmware under QEMU, on a bridged network, on every push: the same
+# container and scenarios as docker/qemu.sh on a Mac (see docker/README.md, "Firmware under
+# QEMU"). A Linux runner has the TAP device and kernel modules natively; colima is only the
+# way a Mac gets them.
+name: mcu-qemu
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Kernel modules for the bridge, netem and ingress shaping
+        run: sudo modprobe -a bridge sch_netem ifb act_mirred cls_matchall sch_ingress tun
+
+      - name: Unit tests, including the core, qnnet and the Cortex-M4 build
+        run: zig build test --summary all
+
+      - name: Firmware and the Linux gateway
+        run: |
+          zig build firmware -Dboard=mps2_an386 -Dapp=ping
+          zig build firmware -Dboard=mps2_an500 -Dapp=ping
+          zig build firmware -Dboard=mps2_an386 -Dapp=leaf
+          zig build firmware -Dboard=mps2_an500 -Dapp=leaf
+          zig build qemu-gateway -Dqemu-arch=x86_64
+
+      - name: ping, both boards
+        run: |
+          bash docker/qemu.sh ping --board mps2-an386
+          bash docker/qemu.sh ping --board mps2-an500
+
+      - name: leaf, both boards
+        run: |
+          bash docker/qemu.sh leaf --board mps2-an386
+          bash docker/qemu.sh leaf --board mps2-an500
+
+      - name: leaf with loss, delay and reordering both ways
+        run: bash docker/qemu.sh leaf --netem "loss 5% delay 2ms 1ms reorder 10%" --pcap
+
+      - name: DHCP renewal
+        run: bash docker/qemu.sh dhcp-renew
+
+      - name: Keep the UART logs and the capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-logs
+          path: zig-out/qemu/
+          if-no-files-found: ignore
