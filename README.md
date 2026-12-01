@@ -338,6 +338,7 @@ lib/mcu/      the microcontroller core: a main-loop leaf node, no threads or hea
               and qnnet, its Zig TCP/IP stack (lib/mcu/net)
 boards/       firmware board support: MPS2 AN386/AN500 under QEMU
 deps/told/    the TOLD codec, a git submodule
+deps/lwip/    lwIP, a git submodule: the comparison stack for the microcontroller firmware
 src/          the tools: qnnt-ls, qnnt-cat
 include/      qnnt.h, qnnt_qt.hpp, qnnt_mcu.h (told.h and told.hpp come from deps/told/include)
 python/       the Python package

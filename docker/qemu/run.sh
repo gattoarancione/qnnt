@@ -2,7 +2,7 @@
 # Inside the container: build the network, boot firmware under QEMU, run a scenario, and
 # exit with its result. Started by docker/qemu.sh, which mounts zig-out at /work.
 #
-#   qnnt-qemu ping [--board mps2-an386] [--netem "loss 1%"] [--pcap]
+#   qnnt-qemu ping [--board mps2-an386] [--netem "loss 1%"] [--pcap] [--stack qnnet|lwip]
 #
 # The network: br0 at 192.168.77.1/24, one TAP device per firmware image attached to it.
 # Firmware UART output is written to /work/qemu/uart-<name>.log and echoed with a prefix.
@@ -11,6 +11,7 @@ set -uo pipefail
 scenario=${1:-ping}
 shift || true
 board=mps2-an386
+stack=qnnet
 netem=""
 pcap=0
 while [ $# -gt 0 ]; do
@@ -18,6 +19,7 @@ while [ $# -gt 0 ]; do
     --board) board=$2; shift 2 ;;
     --netem) netem=$2; shift 2 ;;
     --pcap) pcap=1; shift ;;
+    --stack) stack=$2; shift 2 ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
 done
@@ -114,14 +116,16 @@ case "$scenario" in
       --dhcp-host=52:54:00:12:34:02,192.168.77.2 \
       --dhcp-option=option:router,192.168.77.1 > "$out/dnsmasq.log" 2>&1 &
     pids+=($!)
-    boot A "$board" "/work/firmware/${board//-/_}-leaf" 52:54:00:12:34:02 tap0
+    app=leaf
+    [ "$stack" = lwip ] && app=leaf_lwip
+    boot A "$board" "/work/firmware/${board//-/_}-$app" 52:54:00:12:34:02 tap0
     wait_for A "dhcp: bound 192.168.77.2" 20
-    wait_for A "qnnet up" 15
+    wait_for A "node started" 15
     wait_for A "time synced" 30
     grep -q "gateway proved true" "$out/uart-A.log" || fail "the gateway's time was not proven"
     wait "$gw_pid" || fail "the gateway did not receive 300 mcu/imu frames in order"
     wait_for A "host/cmd: 100 received, 0 gaps" 30
-    echo "PASS: $board runs a qnnt leaf over qnnet: 300 frames out and 100 in, in order, signed time"
+    echo "PASS: $board runs a qnnt leaf over $stack: 300 frames out and 100 in, in order, signed time"
     ;;
   dhcp-renew)
     # The lease is two minutes, dnsmasq's shortest, so T1 comes at one minute: the firmware

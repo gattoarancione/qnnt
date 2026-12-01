@@ -599,7 +599,7 @@ Configuration is a compile-time value, not environment variables. The same setti
    - C ABI;
    - host interop tests and fuzzers;
    - the static "no threads, no heap" check.
-4. **qnnet and the QEMU board** (in progress; see "Phase 4 so far" below):
+4. **qnnet and the QEMU board** (done, Dec 2, 2026; see "Phase 4 as built" below):
    - First, prove the toolchain: the `docker/qemu` Alpine image, and a minimal Zig image booting on `mps2-an386` inside it, with one frame through the LAN9118 into `br0`. The container networking is already proven.
    - Then qnnet (ARP, IPv4, ICMP, DHCP, TCP), with its scripted tests and fuzzers on the host.
    - Then the `mps2-an386` and `an500` board support, and the interop suite in QEMU in CI.
@@ -623,7 +623,7 @@ Configuration is a compile-time value, not environment variables. The same setti
   - The C ABI holds one node with the default limits (the header's `QNNT_MCU_*` numbers).
 - **Tests:** 43 core tests against a mock transport (ring, parser with fuzzing against `Told.readFrame`, clock, publish policies, the leaf against a scripted gateway with a skewed clock, forged signatures, an older gateway and the `fed-sync-for` fallback), a source check that the core neither allocates nor reaches the OS, a C smoke test of the ABI, and an interop test: a real host node as gateway and an MCU node on the POSIX port, exchanging 100 frames and 20 text messages in order both ways, with the MCU's clock synchronised to the host's within the stated bound. Mutations of the allocator rule, the signature check and the endpoint substitution are each caught.
 
-### Phase 4 so far
+### Phase 4 as built
 
 Done, Dec 1, 2026:
 
@@ -632,12 +632,17 @@ Done, Dec 1, 2026:
 - **Tests: 25 for qnnet** -- frames byte for byte, and two complete endpoints on a simulated wire: a clean 200 KB transfer with no retransmission, one under 5% loss, 3% duplication and 10% reordering, 20 fuzzed seeds at 8/4/15%, refusal, SYN give-up, keepalive, a full send buffer, RST, zero-window probing, out-of-order segments -- plus fuzzing of every input parser.
 - **In QEMU:** `ping` passes on both images; `leaf` -- the node over qnnet, against `qnnt-gateway-check`, a real qnnt gateway built for Linux -- passes on both images and under 5% loss with delay and reordering: signed time (bound about 150 µs, the gateway's key proven), 300 frames out and 100 in, in order. Firmware for the leaf: 29.6 KiB code, 49 KiB RAM with this profile.
 
-Still to do in phase 4:
+Then, Dec 2, 2026:
 
-- **DHCP** in qnnet (the images use a static address; `run.sh` will start `dnsmasq`).
-- **lwIP as a second transport** on the same board, for the comparison.
-- **CI:** the QEMU scenarios on a Linux runner.
-- **Impairment both ways:** netem currently shapes only the traffic towards the firmware.
+- **DHCP** in qnnet (`lib/mcu/net/dhcp.zig`): discover, request, renew at T1 by unicast, rebind at T2, NAK and expiry; 7 tests against a scripted server. The leaf takes its address from `dnsmasq` before starting the node, and `dhcp-renew` shows a two-minute lease renewed and kept.
+- **Impairment both ways:** `--netem` also shapes the firmware's own traffic, through an `ifb` device on the TAP's ingress. The leaf passes with 5% loss, 2±1 ms delay and 10% reordering in both directions (time bound about 2.8 ms).
+- **CI:** `.github/workflows/mcu-qemu.yml` runs every scenario on both images.
+
+- **lwIP as the comparison stack:** lwIP 2.2.1 as the `deps/lwip` submodule, NO_SYS with the raw API, compiled by zig cc into any firmware app named `*_lwip`, behind `lib/mcu/ports/lwip.zig`. `leaf_lwip` passes `leaf`. On `mps2-an386` it needs 66.6 KiB of code and 65 KiB of RAM against qnnet's 33.0 KiB and 49 KiB. Both pass at 5% loss in both directions; at 10%, qnnet passed every run with no gaps while lwIP, at default timers, stalled long enough for the `latest` ring to skip 1–4 messages per run. Details in docker/README.md, "qnnet against lwIP".
+
+Found on the way, for later:
+
+- **Host-side liveness timeouts end MCU connections under heavy loss.** At 10% loss both ways, the host closed some federation and subscription connections during long retransmission stalls (lwIP reported no error of its own). qnnet recovered before anything was lost, but the host's thresholds deserve a look before boards on lossy links (Wi-Fi) depend on them.
 
 ## Risks
 

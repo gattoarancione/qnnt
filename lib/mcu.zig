@@ -36,6 +36,9 @@ pub const proto = @import("proto/proto.zig");
 /// qnnet, the Zig TCP/IP stack, and the port that puts the node on it.
 pub const qnnet = @import("mcu/net/qnnet.zig");
 pub const QnnetPort = @import("mcu/ports/qnnet.zig").QnnetPort;
+/// lwIP, the comparison stack. Only firmware built with lwIP may reference this: it needs
+/// lwIP's headers and sources, which `zig build firmware -Dapp=<name>_lwip` adds.
+pub const lwip = @import("mcu/ports/lwip.zig");
 /// The codec, for encoding what the node publishes.
 pub const Told = @import("told");
 

@@ -1057,6 +1057,28 @@ pub fn build(b: *Build) void {
                 .optimize = .ReleaseSmall,
             }));
             app_mod.addImport("mcu", fw_mcu_mod);
+
+            // An app named *_lwip runs on lwIP (deps/lwip, a submodule), the comparison stack:
+            // its C is compiled into the image, and the port's @cImport needs its headers.
+            if (std.mem.endsWith(u8, app, "_lwip")) {
+                const includes = [_][]const u8{ "lib/mcu/ports/lwip", "lib/mcu/ports/lwip/libc", "deps/lwip/src/include" };
+                for (includes) |dir| {
+                    fw_mcu_mod.addIncludePath(b.path(dir));
+                    app_mod.addIncludePath(b.path(dir));
+                }
+                app_mod.addCSourceFiles(.{
+                    .root = b.path("deps/lwip/src"),
+                    .files = &.{
+                        "core/init.c",       "core/def.c",        "core/inet_chksum.c", "core/ip.c",
+                        "core/mem.c",        "core/memp.c",       "core/netif.c",       "core/pbuf.c",
+                        "core/stats.c",      "core/sys.c",        "core/tcp.c",         "core/tcp_in.c",
+                        "core/tcp_out.c",    "core/timeouts.c",   "core/udp.c",         "core/ipv4/dhcp.c",
+                        "core/ipv4/etharp.c", "core/ipv4/icmp.c", "core/ipv4/ip4.c",    "core/ipv4/ip4_addr.c",
+                        "core/ipv4/acd.c",   "core/ipv4/ip4_frag.c", "netif/ethernet.c",
+                    },
+                    .flags = &.{ "-std=gnu99", "-ffreestanding", "-Wno-unused-parameter" },
+                });
+            }
             const fw = b.addExecutable(.{
                 .name = b.fmt("{s}-{s}", .{ @tagName(board_opt), app }),
                 .root_module = app_mod,

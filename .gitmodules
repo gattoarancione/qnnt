@@ -1,3 +1,6 @@
 [submodule "deps/told"]
 	path = deps/told
 	url = https://github.com/gattoarancione/told.git
+[submodule "deps/lwip"]
+	path = deps/lwip
+	url = https://github.com/lwip-tcpip/lwip.git

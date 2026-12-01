@@ -407,11 +407,13 @@ the epoch — so the bug had nowhere to show.
 devices bridged to real Linux networking, and runs a scenario against it:
 
 ```sh
-bash docker/colima.sh                                    # once per VM start: bridge, netem
+bash docker/colima.sh                                    # once per VM start: bridge, netem, ifb
 zig build firmware -Dapp=ping && bash docker/qemu.sh ping
 zig build firmware -Dapp=leaf && zig build qemu-gateway && bash docker/qemu.sh leaf
 bash docker/qemu.sh leaf --board mps2-an500              # the Cortex-M7 image
 bash docker/qemu.sh leaf --netem "loss 5% reorder 10%" --pcap
+bash docker/qemu.sh dhcp-renew                           # takes a little over a minute
+zig build firmware -Dapp=leaf_lwip && bash docker/qemu.sh leaf --stack lwip   # on lwIP
 ```
 
 The bridge is 192.168.77.1/24 and the firmware takes .2. Each image's UART is echoed with a
@@ -421,10 +423,39 @@ prefix and kept in `zig-out/qemu/uart-<name>.log`; `--pcap` records the bridge t
 | Scenario | What passes |
 | --- | --- |
 | `ping` | the image boots, brings up its LAN9118, announces itself, and answers ARP and five pings |
-| `leaf` | the microcontroller node, over qnnet, joins a real qnnt gateway (`qnnt-gateway-check`, a Linux build) through federation: time synchronised and the gateway's key proven, 300 `mcu/imu` frames out and 100 `host/cmd` messages in, all in order |
+| `leaf` | the firmware takes its address from `dnsmasq` by DHCP, then the microcontroller node, over qnnet, joins a real qnnt gateway (`qnnt-gateway-check`, a Linux build) through federation: time synchronised and the gateway's key proven, 300 `mcu/imu` frames out and 100 `host/cmd` messages in, all in order |
+| `dhcp-renew` | with a two-minute lease the firmware renews by unicast at T1, is acknowledged again, and keeps its address |
 
-Both pass on `mps2-an386` (Cortex-M4) and `mps2-an500` (Cortex-M7), and `leaf` under 5% loss,
-2±1 ms delay and 10% reordering.
+All pass on `mps2-an386` (Cortex-M4) and `mps2-an500` (Cortex-M7), and `leaf` with 5% loss,
+2±1 ms delay and 10% reordering in both directions. `.github/workflows/mcu-qemu.yml` runs the
+same scenarios on a Linux runner, where the TAP device and the modules are native.
+
+`--netem` shapes both directions: the TAP device itself for traffic towards the firmware, and
+for traffic from it the TAP's ingress redirected to an `ifb` device with the same `netem` on
+it. A 10 ms delay gives a 20 ms round trip.
+
+## qnnet against lwIP
+
+`leaf_lwip` is the same firmware on lwIP 2.2.1 (`deps/lwip`, NO_SYS, raw API, configured in
+`lib/mcu/ports/lwip/lwipopts.h` to match qnnet's leaf: eight connections, about 4 KiB of send
+buffer each, Nagle off, DHCP). Both pass `leaf`. Measured Dec 2, 2026 on `mps2-an386`:
+
+| | qnnet | lwIP |
+| --- | --- | --- |
+| Firmware code + constants | 33.0 KiB | 66.6 KiB |
+| Firmware RAM (data + bss) | 49 KiB | 65 KiB |
+| `leaf`, clean | pass | pass |
+| `leaf`, 5% loss, 2±1 ms, 10% reorder, both ways | pass | pass |
+| `leaf`, 10% loss, same, both ways, 3–4 runs | pass every time, 0 gaps | 1–4 gaps every run |
+
+Under 10% loss both stacks deliver every byte they carry, in order. lwIP's gaps come from the
+`latest` policy: its transmissions stall for longer than the 4 KiB topic ring holds at 100 Hz
+(a little over a second), so the ring skips forward, as designed. Some of its connections
+were also ended -- by the host, not by lwIP, which reported no error -- because the stalls
+outlasted a host-side liveness timeout; qnnet runs saw that too, but recovered before the
+stream lost anything. QEMU's timing is not cycle-accurate, so these are robustness results,
+not throughput or latency figures; those come from the boards. lwIP's own timers (its TCP
+timer runs every 250 ms) were left at their defaults.
 
 ## Why a container, and why TAP
 
@@ -450,6 +481,5 @@ package now takes the address from the build.
 
 ## What this still does not cover
 
-`netem` on a TAP device impairs only what flows towards the firmware; its own transmissions
-are clean. Timing figures are not meaningful under emulation -- QEMU is not cycle-accurate --
-so performance numbers come from the boards.
+Timing figures are not meaningful under emulation -- QEMU is not cycle-accurate -- so
+performance numbers come from the boards.

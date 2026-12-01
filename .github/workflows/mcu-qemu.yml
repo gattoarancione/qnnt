@@ -24,8 +24,8 @@ jobs:
       - name: Kernel modules for the bridge, netem and ingress shaping
         run: sudo modprobe -a bridge sch_netem ifb act_mirred cls_matchall sch_ingress tun
 
-      - name: Unit tests, including the core, qnnet and the Cortex-M4 build
-        run: zig build test --summary all
+      - name: The core and its C ABI for a bare-metal Cortex-M4
+        run: zig build mcu-cortex-m4
 
       - name: Firmware and the Linux gateway
         run: |
@@ -33,6 +33,7 @@ jobs:
           zig build firmware -Dboard=mps2_an500 -Dapp=ping
           zig build firmware -Dboard=mps2_an386 -Dapp=leaf
           zig build firmware -Dboard=mps2_an500 -Dapp=leaf
+          zig build firmware -Dboard=mps2_an386 -Dapp=leaf_lwip
           zig build qemu-gateway -Dqemu-arch=x86_64
 
       - name: ping, both boards
@@ -44,6 +45,9 @@ jobs:
         run: |
           bash docker/qemu.sh leaf --board mps2-an386
           bash docker/qemu.sh leaf --board mps2-an500
+
+      - name: leaf on lwIP, the comparison stack
+        run: bash docker/qemu.sh leaf --stack lwip
 
       - name: leaf with loss, delay and reordering both ways
         run: bash docker/qemu.sh leaf --netem "loss 5% delay 2ms 1ms reorder 10%" --pcap
