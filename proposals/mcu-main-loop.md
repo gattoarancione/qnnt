@@ -1,0 +1,558 @@
+# qnnt on microcontrollers: a main-loop node — plan
+
+Dec 1, 2026 · Claudio Russo · status: proposal
+
+## Summary
+
+An MCU joins a qnnt bus as a **leaf node**: it publishes and subscribes to topics over TCP, speaking exactly today's wire format, and announces itself through the existing federation protocol to one gateway host. It never holds a registry, never mirrors one, and never relays other hosts' entries.
+
+It is **not a port of `lib/qnnt.zig`**. That library is built on threads, `std.Io.Threaded`, a heap and a loopback registry, and none of those exist on a bare-metal MCU. Instead, a new **sans-I/O core** (`lib/mcu/`) holds all protocol state in caller-provided static memory and advances only when the application calls `poll(now)` from its main loop.
+
+**Zig all the way down where possible.** Under the core sit:
+- a Zig TCP/IP stack, **qnnet**, also sans-I/O and using static memory;
+- a Zig board layer per target: startup code, linker script, clocks, Ethernet driver, timer, random-number generator and log UART.
+
+C enters only where it can't be avoided, as with Espressif's Wi-Fi firmware, and lwIP remains as a fallback stack behind the same interface.
+
+**Targets, in order:**
+1. **A Cortex-M that QEMU emulates** (`mps2-an386`, Cortex-M4, with LAN9118 Ethernet), so every scenario runs in CI without hardware.
+2. **Teensy 4.1**, an i.MX RT1062 Cortex-M7 with on-chip Ethernet and hardware timestamps.
+3. **ESP32**, the RISC-V variants natively, starting wired and then on Wi-Fi.
+
+Hosts need no change to work with an MCU node. Three small, backward-compatible host changes make it better:
+- a filtered federation sync, so the MCU doesn't download the whole directory every 5 s;
+- a signed time reference in the federation handshake, which gives a clockless MCU the bus's time and proves the gateway holds the cluster key;
+- a fix that lets a rebooted origin retake its own topics.
+
+## Why not run the existing library
+
+| `lib/qnnt.zig` relies on | On an MCU |
+|---|---|
+| A thread per topic loop, plus one per connection and per request (`spawnWorker`, `spawnHandler`) | No threads, or a few on an RTOS; 16 MiB default stacks are out of the question |
+| `std.Io.Threaded` for every socket and sleep, with blocking reads and writes | No OS; a blocking call stalls the whole loop |
+| A process heap (`smp_allocator`), hash maps keyed by heap-owned strings, `ArrayList` reply buffers | Static RAM of 64 KiB–1 MiB, no fragmentation tolerated in a long-running device |
+| A registry on 127.0.0.1, which every node of a host elects | One program per chip; the MCU is its own host, and the registry never listens off loopback by design |
+| Unix sockets, `memfd`, `mlock`, realtime priority, signals, environment variables | Absent |
+| 64 KiB read buffer per subscription, 16 MiB frame cap | Buffers sized to the largest frame the application declares |
+
+Running it unchanged on an RTOS with POSIX threads is possible on large parts, but each topic costs several threads and their stacks, and it still needs a registry on the chip. MPU-class parts already run Linux and the full library, as the i.MX8M does.
+
+## Requirements
+
+**Functional**
+- Publish text and TOLD-frame topics, which host subscribers receive unchanged.
+- Subscribe to host topics (text or TOLD frames), each with a callback.
+- Be discoverable from every federated host, and discover their topics, through one configured gateway.
+- Survive link loss, gateway restarts and MCU reboots without manual intervention.
+
+**Platform**
+- No heap after init: the application hands over one static arena, sized by a compile-time configuration (counts of topics, subscribers and buffer sizes).
+- No threads and no blocking calls. All work happens in `poll(now)`, and callbacks run only from inside `poll`, so they need no locks.
+- Runs from interrupt-driven network input: `poll` returns the next deadline, so the loop can sleep (WFI) until a deadline or a packet.
+- **Zig-native by default** on every target: application, core, TCP/IP, drivers, startup and build. A C ABI (`include/qnnt_mcu.h`) is still provided, for C applications and for the Arduino package.
+
+**Budgets** (estimates; phases 3–5 measure them)
+- Flash: **≤ 24 KiB for qnnt itself**, made up of TOLD ≈ 2.5 KiB (measured), HMAC-SHA256 ≈ 5.5 KiB (measured), and the core at an estimated 10–14 KiB. **qnnet adds an estimated 12–20 KiB.**
+- RAM: **≤ 16 KiB for qnnt itself** in the reference configuration below. qnnet adds about 8 KiB plus its packet buffers, because TCP send data lives in qnnt's own rings (see [qnnet](#qnnet-the-zig-tcpip-stack)).
+- A wired 100 Mbit link on a Cortex-M7 at about 200 MHz or more: 1 kHz × 64 B to 2 subscribers at under 5% CPU, and a publish→host-callback p99 under 2 ms.
+
+### What was measured today
+
+TOLD's core already compiles for bare metal unchanged (`-OReleaseSmall`). Encoding a 2-field object with a `FixedBufferAllocator` and validating frames needs:
+
+| Target | Code + constants | RAM (the test's buffers) |
+|---|---|---|
+| Cortex-M4 (thumb, eabihf) | 2.9 KiB | 768 B |
+| Cortex-M0+ | 3.0 KiB | 768 B |
+| RV32 generic | 5.1 KiB | 768 B |
+
+HMAC-SHA256 from `std.crypto` takes 5.4 KiB on a Cortex-M4 and 6.8 KiB on an M0+. TOLD and HMAC together come to:
+- **Cortex-M7:** 8.3 KiB.
+- **RV32IMC (ESP32-C3/C6):** 13.2 KiB.
+
+Zig 0.16 can't generate code for **Xtensa** (classic ESP32, ESP32-S3): it reports "compiler backend unavailable". Its C backend (`-ofmt=c`) does produce the same code as C, about 9,700 lines, which Espressif's Xtensa gcc can compile. That matters for the ESP32 plan below.
+
+## Architecture
+
+```
+ application main loop (Zig, or C through qnnt_mcu.h)
+   │  publish(h, bytes)        callbacks (from inside poll only)
+   ▼                                   ▲
+ ┌──────────────────────── lib/mcu/core.zig (sans-I/O) ───────────────────────┐
+ │ publishers: listener + per-topic TX ring + per-subscriber cursors          │
+ │ subscriptions: dial state machine + incremental frame/line parser          │
+ │ federation link: fed-nonce/fed-auth (+time) → push fed-entry → fed-sync    │
+ │ timers: one deadline list; poll(now) returns the earliest                  │
+ └──────────────────────────────┬─────────────────────────────────────────────┘
+          transport interface:  │ listen · connect · send(span) · ack · close
+                                │ events: accepted · connected · data · acked · closed
+        ┌───────────────────────┼─────────────────────────────┬─────────────────┐
+  lib/mcu/net/ (qnnet, Zig)      ports/sockets.zig        ports/lwip_raw.zig   ports/arduino/
+  TCP/IPv4/ARP/ICMP/DHCP        POSIX non-blocking,      fallback stack       optional package
+        │ NIC interface         host tests only          (C, built by zig)    (C++ glue)
+        │ tx(frame) · rx(frame) · link · mac · hw timestamps
+ ┌──────┴──────────────────────────────────────────────────────────────────────┐
+ │ boards/: startup.zig · link.ld · clocks · NIC driver · timer · TRNG · UART  │
+ │   mps2_an386 (LAN9118) · teensy41 (ENET + DP83825I) · esp32c6 (W5500, Wi-Fi)│
+ └─────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Sans-I/O** at both layers means the core never calls the network and qnnet never touches hardware. Each is driven by events and returns commands, which makes both testable on the host, fuzzable, and portable.
+
+**The transport interface** sits between the core and whatever moves its bytes:
+- **qnnet** is the default on every MCU.
+- **The POSIX socket port** runs the same core on the host, for interop tests against real qnnt nodes.
+- **lwIP** is the fallback, and the yardstick qnnet is measured against.
+- **The Arduino package** is optional, for Teensyduino and PlatformIO users.
+
+**Shared protocol code.** The core reuses, rather than reimplements, the pure parts of the host library: `topics.zig` (glob matching), the URI parsers, and the `fed-entry` formatting and parsing (moved out of `federation.zig` into `lib/proto/`). Host and MCU then cannot drift apart on the wire. Phase 1 makes that split, with no change in behaviour.
+
+## qnnet, the Zig TCP/IP stack
+
+Writing a TCP/IP stack is the largest item in this plan. It is still the preferred route rather than a C dependency, for four reasons:
+- **The scope is narrow:** a few connections on a LAN, IPv4, no routing.
+- **qnnt's needs make it smaller than a general stack.**
+- **The sans-I/O design makes it testable** to a standard a vendored C stack never gets in this repository.
+- **It joins the core in a way lwIP can't:** TCP's send buffer *is* qnnt's topic ring.
+
+lwIP stays behind the same transport interface, so the plan never depends on qnnet being finished.
+
+### Scope
+
+| Layer | In | Out (for now) |
+|---|---|---|
+| Ethernet II | unicast, broadcast; one MAC | VLAN, multicast filtering beyond ARP |
+| ARP | resolve, reply, 8-entry cache, gratuitous ARP on link-up | proxy ARP |
+| IPv4 | one address, netmask and gateway; checksum (offload where the MAC has it); DF set on output | fragment reassembly (fragments dropped and counted), options |
+| ICMP | echo reply; port-unreachable handled as a connection error | everything else |
+| UDP | enough for DHCP | general sockets |
+| DHCP | client with lease renewal; static configuration as an alternative | DHCP options beyond address, mask, router |
+| TCP | active and passive open; MSS option; RFC 6298 retransmission timer; fast retransmit and NewReno congestion control (RFC 5681/6582); flow control with zero-window probes; keepalive; RST handling; ISNs per RFC 6528 from the TRNG; Nagle off | SACK, window scaling, timestamps option, urgent data, simultaneous open |
+| IPv6 | — | later, if a deployment needs it |
+
+### Designed around qnnt
+
+- **No separate TCP send buffer.** A subscriber connection's unacknowledged bytes are exactly the span between its *acknowledged* cursor and its *sent* cursor in the topic ring.
+  - Retransmission re-reads that span from the ring.
+  - The ring reclaims bytes only once every subscriber's acknowledged cursor has passed them.
+  - Memory for N subscribers is therefore one ring, not N send buffers. The `latest` policy skips by moving a lagging cursor forward to a message boundary *after* its last acknowledged byte, never inside data already on the wire.
+- **No separate receive buffer** for subscriptions. In-order payload goes straight into the subscription's frame parser buffer, and qnnet advertises a window equal to that buffer's free space.
+  - Out-of-order segments are dropped and recovered by the sender's fast retransmit.
+  - On a LAN that costs little and saves a reassembly queue. A one-segment reassembly slot is the first refinement if measurements on Wi-Fi ask for it.
+- **One segment per `poll` per connection where possible.** The core's write coalescing hands qnnet a contiguous span, and qnnet cuts it into MSS-sized segments.
+- **Static pools only:** connections, ARP entries and packet buffers are sized by the board profile at compile time.
+
+### Testing qnnet
+
+- **Scripted segment tests:** each test feeds a qnnet instance a sequence of segments and checks what it sends back, run on the host in the style of packetdrill. They cover the handshake, retransmission timing, fast retransmit, zero window, RST, keepalive, and a FIN from either side.
+- **qnnet against itself and against real stacks:**
+  - two qnnet instances on a simulated wire with loss, duplication, reordering and delay;
+  - in QEMU, qnnet against the host's own TCP. On Linux CI that goes over a TAP device, and slirp user networking is the zero-setup option for developers.
+- **Fuzzing** of every input parser: Ethernet, ARP, IPv4, TCP header and options, DHCP.
+- **Conformance against lwIP:** the same qnnt scenarios through both stacks, comparing delivery, throughput and recovery time after injected loss.
+
+## Joining the bus: the federation leaf
+
+The MCU has no registry, and a host's registry listens only on loopback, so the MCU joins through federation, which already crosses hosts.
+
+1. The MCU **dials** one gateway's federation port (2223) and only dials: it never listens for federation. A host's listener already accepts any peer that authenticates, so the gateway needs only the shared cluster key, not the MCU in its peer list.
+2. **It authenticates:** the gateway sends `fed-nonce <hex>`, and the MCU replies `fed-auth <HMAC-SHA256(key, nonce)>`. The time extension below adds the gateway's proof and its clock to this exchange.
+3. The MCU **pushes** one `fed-entry` line per topic it publishes, with the host field `-`, so the gateway substitutes the address it reached the MCU on. The MCU never needs to know its own address, even behind NAT or DHCP.
+4. It sends `fed-sync`, or `fed-sync-for` (below), and **reads the reply as a stream**, line by line through a 256 B line buffer. It keeps only entries for topics it subscribes to. It never holds the directory.
+5. It repeats every 5 s, as hosts do. Gossip relays its entries to every other federated host, since a peer that learns something new notifies its own peers, and remote subscribers then find the MCU through their own host's registry.
+
+### Problems found, and the fixes
+
+- **Rebooting loses the MCU its own topics.** An entry's version is the origin's wall-clock microseconds, and a held entry accepts only a newer version from the same origin.
+  - *Stable ID, no clock:* an MCU with a stable NodeId but no real-time clock restarts its versions near zero, and is refused until the held entry is forgotten after **300 s**.
+  - *New ID every boot:* the old entry blocks it as a rival until it stops being served after **30 s**.
+  - **Fix, MCU side:** a stable NodeId derived from the chip's unique ID, with versions taken from the gateway's clock. The handshake delivers that time before the MCU pushes its first entry (see [Time reference from the gateway](#time-reference-from-the-gateway)). Against an older gateway, which sends no time, versions fall back to a boot counter in the upper 32 bits and uptime in the lower.
+  - **Fix, host side:** accept a lower version from the same origin once the held entry is no longer served. This is one condition in `applyRemoteEntryLocked`, and it fixes a host process whose clock steps backwards, too. With gateway time the MCU no longer needs it, so it is now a safety net.
+- **The full directory every 5 s.** On a bus with hundreds of topics that is tens of KiB per round over a link that may be Wi-Fi or SPI Ethernet. **Fix:** a new verb, `fed-sync-for <glob> [<glob>…]`, which returns only matching entries. An old gateway answers `error: unknown federation command`, and the MCU falls back to plain `fed-sync` and filters as it reads, so nothing breaks in either direction. The same verb makes pattern subscriptions on the MCU cheap.
+- **Authentication is one-way.** Today only the connecting side proves it holds the key. Anything that can impersonate the gateway's address can feed the MCU false entries and redirect its subscriptions. The time extension below closes it: the gateway signs its time reply over a nonce chosen by the MCU, which proves the gateway holds the key too. An MCU talking to a time-capable gateway can therefore require that proof before it believes any entry.
+
+## Time reference from the gateway
+
+An MCU usually has no real-time clock, and as a leaf it has no other peer to ask. It needs the bus's time for three things:
+- **entry versions** that keep increasing across reboots;
+- **message timestamps** in the same timebase as the hosts' (the `t` field node-3 and node-6 write), so latency measured on a host means something;
+- **knowing whether it is synchronised**, and how well.
+
+SNTP would answer the first two, but it is a second protocol, a second server to configure, and unauthenticated in practice. The gateway already has the time and an authenticated link to the MCU, so the federation handshake carries it.
+
+### Handshake, extended
+
+The handshake gains three optional fields, and old builds ignore each one:
+
+```
+gateway → MCU   fed-nonce <sn>
+MCU → gateway   fed-auth <HMAC(K, sn)> cn=<cn>                         MCU notes t1 (its clock) as it sends
+gateway → MCU   ok t2=<µs> t3=<µs> sig=<HMAC(K, "qnnt-time-v1" ‖ sn ‖ cn ‖ t2 ‖ t3)>   MCU notes t4 when it arrives
+```
+
+- **The nonces.** `sn` is the gateway's 16-byte nonce, as today. `cn` is a 16-byte nonce from the MCU.
+- **The timestamps.** `t2` is the gateway's real clock (`Io.Timestamp.now(.real)`, the clock behind versions and `nowMicros`) when `fed-auth` arrived. `t3` is the same clock just before `ok` is written.
+- **The signature.** It covers both nonces and both times, so it can't be replayed (a fresh `cn` each time) or moved to another session (a fresh `sn`). It also proves to the MCU that the gateway holds `K`.
+- **Encoding.** The HMAC input is binary: the domain tag, then 16 + 16 bytes of nonce, then `t2` and `t3` as big-endian u64. On the wire, times are decimal.
+- **Compatibility, checked in today's code:** an old connector reads only the first token after `fed-nonce`; an old gateway reads only the first token after `fed-auth`; and an old connector accepts any reply that starts with `ok`.
+
+From the four times, as in NTP:
+
+```
+offset  θ = ((t2 − t1) + (t3 − t4)) / 2        gateway clock − MCU clock
+delay   δ = (t4 − t1) − (t3 − t2)               round trip, minus the gateway's own processing
+error   |true offset − θ| ≤ δ / 2
+```
+
+The MCU now has a time, with a stated error bound, before it pushes its first `fed-entry`. So its very first versions are already correct.
+
+### Keeping it
+
+One sample per connection isn't enough: an MCU crystal drifts by 20–50 ppm, up to 3 ms per minute. A new federation verb refreshes the time on the existing connection, once per sync round (5 s):
+
+```
+MCU → gateway   fed-time <cn'>
+gateway → MCU   fed-time t2=<µs> t3=<µs> sig=<HMAC(K, "qnnt-time-v1" ‖ sn ‖ cn' ‖ t2 ‖ t3)>
+```
+
+An old gateway answers `error: unknown federation command`, and the MCU stops asking. It also got no time in the handshake, so it falls back to the boot-counter versions.
+
+The MCU disciplines its clock with the usual NTP method, scaled down:
+
+- **Filter:** keep the last 8 samples and trust the one with the smallest `δ`, since queuing delay only ever adds to it.
+- **Frequency:** once the samples span a minute, estimate the crystal's drift from them and correct for it between samples. This lets the clock coast with small error when the gateway is away.
+- **No time going backwards:**
+  - The first sample sets the clock outright.
+  - After that, corrections are slewed (at most 500 ppm), never stepped backwards.
+  - A forward step is allowed only past 128 ms of error.
+  - Versions additionally take `max(previous + 1, now)`, so a gateway switch or a stepped gateway clock can't make them go backwards.
+- **Plausibility:** once synchronised, a sample more than 1 s from the estimate is ignored unless three in a row agree. An authenticated gateway whose clock was stepped is followed; a single odd sample is not.
+- **Where the times are taken:**
+  - In software, `t1` and `t4` are taken by qnnet when the segment is handed to or taken from the NIC driver, not when `poll` gets round to it.
+  - Where the MAC timestamps frames in hardware (Teensy 4.1), the driver's timestamps are used instead.
+
+### What the application gets
+
+```zig
+node.busNowUs()       // gateway-referenced µs: monotonic, for timestamps and versions
+node.timeStatus()     // .{ .synced, .error_bound_us, .last_sample_age_ms, .drift_ppb, .hw_timestamps }
+```
+
+Events report `time_synced` and `time_lost`. Time counts as lost once the error bound, which grows with the age of the last sample times the drift estimate, passes a configured limit.
+
+### Expected accuracy
+
+These are estimates, to be measured on the boards:
+- **Wired LAN, software timestamps:** `δ` of 0.2–0.5 ms, giving an error under ±0.25 ms per sample, typically ±50–150 µs after filtering.
+- **Hardware timestamps on the MCU side:** the MCU's interrupt and stack latency drop out, leaving the gateway's software timestamps and the network.
+- **Wi-Fi:** milliseconds.
+
+That is ample for versions and for latency figures. It is not clock synchronisation for control loops: sub-microsecond time needs full IEEE 1588 (PTP) on both ends, which is out of scope, though the API could report it.
+
+### Hosts benefit too
+
+A host connecting to a peer can ask for the same samples without adjusting its own clock, and `peers` can show the measured offset and its bound for each peer. Cross-host clock skew is today invisible until it corrupts a measurement; node-4's notes record two machines 86 ms apart.
+
+### Compatibility
+
+| MCU or connecting host | Gateway | Result |
+|---|---|---|
+| new | new | time in the handshake, refreshed by `fed-time`; the gateway proves its key |
+| new | old | `cn=` ignored, plain `ok`, unknown `fed-time`: boot-counter versions, one-way authentication as today |
+| old | new | no `cn=`, so the gateway replies plain `ok`: unchanged |
+
+Cost on the gateway: two HMACs per refresh per MCU, every 5 s. Cost on the MCU: one HMAC verification per refresh, using code it already carries for `fed-auth`; RAM is 8 samples × 24 B.
+
+The MCU's nonce must never repeat under one key. Every target below has a hardware random-number generator to provide it, except QEMU's `mps2`, which uses `HMAC(K, chip ID ‖ boot counter ‖ sequence)`, with the boot counter in emulated flash.
+
+## Data plane
+
+### Publishing
+
+- **One TCP listener per published topic**, like hosts, on a port from a configured range. Up to `max_subscribers` connections per topic; further connections are accepted and closed at once, with a counter.
+- **One TX ring per topic, not per subscriber.** A publish copies the message into the topic's ring once. Each subscriber connection holds two cursors into it, *sent* and *acknowledged*, and with qnnet the ring doubles as TCP's send buffer. This is the record ring of the adaptive-transport proposal, scaled down: RAM grows with topics, not with subscribers × topics.
+- **Never block.** A message that doesn't fit because the slowest cursor is too far behind is handled by the topic's policy:
+  - `latest` (the default for sensors): the lagging subscriber's cursor jumps to the newest complete message, skipping whole messages and never half of one, and its skip count is kept.
+  - `strict`: `publish` returns `error.WouldBlock` and the application decides. This is today's backpressure, made explicit, because a main loop can't wait.
+- **Writes are coalesced by construction.** `publish` only appends to the ring. Each `poll` hands every subscriber one contiguous span from its cursor, so a burst of small messages leaves as full segments with Nagle off. This is the effect that took 64 B frames from 205k to 848k per second on the i.MX8M, here obtained for free.
+- **Inbound bytes on a publisher connection are read and discarded**, as hosts ignore them today. When the adaptive-transport handshake lands, a `hello` is answered by declining everything optional, so MCU publishers stay legacy streams.
+
+### Subscribing
+
+- **Dial** the endpoint learned from federation, and **redial** with backoff (2 s, the host's probe interval, up to 30 s) after a close, a refused connection, or an entry that changed endpoint.
+- **An incremental parser** turns the byte stream into messages without a reader abstraction:
+  - text topics split on `\n`;
+  - TOLD topics read the header to learn the frame length, then accumulate.
+  The parser needs one RX buffer of `max_frame_bytes` per subscription, and a frame over that is skipped by its declared length and counted, never fatal, since TOLD frames are self-delimiting.
+- **The callback gets a borrowed slice**, valid during the call, as on hosts. `told.unpackFrom(T, bytes, null)` decodes into a struct without allocating.
+
+### Reference configuration and RAM
+
+2 published topics × 2 subscribers each, 2 subscriptions, 1 federation link, `max_frame_bytes` = 1 KiB:
+
+| Item | Bytes |
+|---|---|
+| 2 TX rings × 4 KiB (also TCP send data, with qnnet) | 8192 |
+| 2 subscription RX buffers × 1 KiB (also TCP receive windows) | 2048 |
+| Federation line buffer + push buffer | 512 |
+| Connection, cursor and timer state (≈ 9 connections × ~64 B) | ~600 |
+| Topic names, NodeId, key, config | ~300 |
+| **qnnt total** | **≈ 11.6 KiB** |
+| qnnet: 9 TCP control blocks, ARP cache, DHCP, IP state | ~2 KiB |
+| qnnet: NIC packet buffers (board-dependent, e.g. 4 RX + 2 TX × 1536 B) | ~9 KiB |
+
+## Boards, in order
+
+Each board provides the same pieces in Zig under `boards/<name>/`:
+- `startup.zig`: vector table, reset handler, data/bss init, FPU and cache enable;
+- `link.ld`;
+- clock setup;
+- a NIC driver implementing qnnet's NIC interface;
+- a microsecond timer;
+- a random-number source;
+- a log UART;
+- a board profile (buffer counts, `Config` defaults).
+
+`zig build firmware -Dboard=<name> -Dapp=<example>` builds a flashable image; `zig build qemu -Dboard=mps2_an386` runs one.
+
+| Piece | mps2-an386 (QEMU) | Teensy 4.1 | ESP32-C6 (or C3) |
+|---|---|---|---|
+| CPU target in Zig | `thumb` cortex_m4, native | `thumb` cortex_m7, native | `riscv32` imac/imc, native |
+| Startup and linker script | Zig — small | Zig — moderate (FlexSPI boot header, FlexRAM split, MPU and caches) | Zig — moderate (app image header, ROM boot or ESP-IDF's 2nd-stage loader) |
+| Network hardware | LAN9118, Zig driver — small | ENET + DP83825I PHY, Zig driver with DMA descriptors — moderate | W5500 over SPI in raw-frame mode, Zig driver — small; Wi-Fi — hard (see below) |
+| Hardware timestamps | — | ENET IEEE 1588 timer — moderate | — |
+| Random numbers | none in the model: HMAC counter scheme | TRNG — small | RNG register — small |
+| Log output | UART0 to QEMU's stdio | LPUART6 (pins 0/1) | UART0 (USB-serial on dev boards) |
+| Flashing | — | `teensy_loader_cli` with a HEX that Zig emits | `esptool` (Python, host side) |
+| In CI | yes, every commit | manual, until a board is on a runner | Espressif's QEMU fork, if its Ethernet model works for the C3 (to confirm); otherwise manual |
+
+### 1. QEMU: `mps2-an386`
+
+QEMU emulates Arm's MPS2 FPGA boards. The AN386 image is a Cortex-M4 with an SMSC LAN9118 Ethernet controller, a UART and a timer.
+
+- **Why it comes first:** every scenario in this plan can run in CI on real Thumb code, with nothing on a desk.
+- **Same core as Teensy:** the AN500 image (Cortex-M7, also with LAN9118) is the second CI target, so the Teensy's core architecture is exercised before a Teensy is on the desk.
+- **LAN9118:** a programmed-I/O controller with TX and RX FIFOs and no DMA, the simplest Ethernet device there is to write a driver for. It is the right place to bring qnnet up.
+- **Networking in QEMU:**
+  - *User networking* (slirp) needs no setup: the firmware reaches the host at 10.0.2.2, and `hostfwd` forwards the MCU's publisher ports to the host. That covers the full interop suite against a qnnt node on the host.
+  - *TAP on Linux CI* puts the firmware on a bridge with the runner's own TCP stack, for the qnnet conformance tests. slirp terminates TCP itself, so it is too forgiving for those.
+- **Limits:** QEMU isn't cycle-accurate, so it gives no performance figures, and its models have no TRNG. Both are left to the boards.
+- **To verify first:** QEMU isn't installed on this Mac yet (Homebrew has 11.1.3). The first step is to boot a minimal Zig image on `mps2-an386` and get one frame through the LAN9118 model.
+
+### 2. Teensy 4.1
+
+PJRC's Teensy 4.1:
+- **CPU:** an NXP i.MX RT1062 Cortex-M7 at 600 MHz, with a double-precision FPU.
+- **Memory:** 1 MiB of RAM, split as 512 KiB of tightly coupled memory (TCM) and 512 KiB of OCRAM. 8 MiB of flash, and optional PSRAM.
+- **Network:** an on-chip 10/100 Ethernet MAC with hardware timestamps, and a DP83825I PHY on the board.
+- **Identity and randomness:** a TRNG, and a MAC address PJRC burns into its fuses.
+
+**Native Zig, piece by piece:**
+
+- **Boot.**
+  - The RT1062's boot ROM reads a FlexSPI configuration block and an image vector table (IVT) from the start of flash, so the linker script and a Zig `boot_header.zig` emit both.
+  - Teensy's own core does the same in a few hundred lines of C, which is a reference for the values, not code to link.
+  - Flashing goes through the Teensy's bootloader chip with `teensy_loader_cli`, from a HEX file that `zig build` emits.
+- **Clocks and memory.**
+  - The ARM PLL is set to 600 MHz, and the FlexRAM banks are split between instruction TCM, data TCM and OCRAM by writing `IOMUXC_GPR17`.
+  - The MPU marks peripheral and DMA regions, and the caches are enabled.
+  - All of this follows the RT1062 reference manual; NXP's BSD-licensed SDK is a cross-check.
+- **Ethernet.**
+  - The ENET driver uses enhanced buffer descriptors in uncached OCRAM, a 50 MHz RMII reference clock from the ENET PLL, and MDIO for the PHY, with link and speed from the PHY's status register.
+  - QNEthernet, the usual Teensy Ethernet library, is a reference for the PHY's reset and strap sequence; its code isn't copied (licence to check if any is ever reused).
+- **Hardware timestamps.** The ENET's IEEE 1588 timer stamps every frame in its descriptor. qnnet passes those stamps up with the segment, so `t1` and `t4` of the time exchange are taken at the wire.
+- **Logs.** LPUART6 on pins 0/1, through any USB-serial adapter. The Teensy's USB device port, used as a serial port, needs a USB device stack. That is worth writing later, for convenience, but no part of the plan depends on it.
+- **Timer and randomness.** The GPT gives microseconds, and the cycle counter (DWT) is used for benchmarks. The TRNG supplies TCP initial sequence numbers and the time nonce.
+
+**Memory profile:** with 1 MiB, the budgets stop being a constraint.
+
+| Teensy profile | Value |
+|---|---|
+| Published topics × subscribers each | 8 × 4 |
+| Subscriptions | 8 |
+| TX ring per topic | 16 KiB |
+| `max_frame_bytes` | 16 KiB |
+| qnnt RAM total | ≈ 260 KiB, in OCRAM |
+| qnnet descriptors and packet buffers | ≈ 40 KiB, in uncached OCRAM |
+
+The core's small state stays in data TCM. Ring and parser buffers are touched only by the CPU, so the data cache needs no maintenance for them. Only the ENET descriptors and packet buffers need uncached memory, or cache maintenance around DMA.
+
+**What already checks out.** TOLD and HMAC were built as a Cortex-M7 static library (`-OReleaseSmall`):
+- **Size:** 8.3 KiB of code.
+- **ABI:** its build attributes declare the hard-float ABI.
+- **External symbols:** with `-fno-unwind-tables`, the only ones it needs are the `__aeabi_memcpy`/`memclr`/`memmove` family. A Zig firmware provides those itself.
+
+The same facts make the **optional Arduino package** possible: a precompiled `libqnnt_mcu.a` plus C++ glue over QNEthernet, for people who live in Teensyduino or PlatformIO. That package is no longer on the critical path. It comes after the native board support, built from the same core.
+
+**Expected performance (estimates):**
+- **Throughput:** limited by 100 Mbit Ethernet rather than the CPU. At 600 MHz the core and qnnet should not be the bottleneck below tens of thousands of small messages per second.
+- **Latency:** sub-millisecond publish → host callback on a wired LAN.
+- **CPU:** measured with the DWT cycle counter around `poll`.
+
+### 3. ESP32
+
+The ESP32 family splits along the CPU, and that decides what can be native:
+
+| Variant | CPU | Zig native? | Wired Ethernet | Wi-Fi |
+|---|---|---|---|---|
+| **ESP32-C6, ESP32-C3** | RISC-V (RV32IMAC / RV32IMC) | **yes**: 13.2 KiB for TOLD + HMAC, measured | none on chip; W5500 over SPI | binary firmware from Espressif |
+| ESP32-P4 | RISC-V, dual core, 400 MHz | yes | on-chip MAC | none on chip |
+| ESP32 (classic), ESP32-S3 | Xtensa LX6 / LX7 | **no LLVM backend in Zig 0.16**; Zig's C backend + Espressif's gcc works for the core | classic only: on-chip MAC | binary firmware |
+
+**Recommendation: ESP32-C6 first** (the C3 works the same way, with less RAM).
+
+- **Wired first, fully native: W5500.**
+  - A W5500 on SPI, used in raw-frame mode (MACRAW), is just another NIC under qnnet. The driver is small: SPI transfers, a TX and RX buffer, and an interrupt pin.
+  - This puts the ESP32 on the bus with no Espressif binaries and the same qnnet already proven on the other two boards. ESP32-C6 boards with a W5500 are common and cheap.
+- **Then Wi-Fi.** It is the reason most people pick an ESP32, and the hard part.
+  - **No Zig-only option.** Espressif ships the Wi-Fi MAC and PHY only as binary libraries, which call into an OS adaptation layer: about a hundred functions for tasks, queues, semaphores, timers, interrupts and memory, normally provided by ESP-IDF and FreeRTOS.
+  - **Preferred: provide that layer in Zig.** The binaries' calls would run on a small cooperative scheduler, with qnnet carrying TCP/IP on top of the Wi-Fi driver's frame interface.
+    - The Rust embedded project did exactly this (esp-wifi, without ESP-IDF), so it is feasible.
+    - It is the largest single item after qnnet, and it is tied to one binary version per release.
+  - **Fallback:** an ESP-IDF component. Zig builds the core as a static library for the RISC-V target; ESP-IDF supplies Wi-Fi, FreeRTOS and lwIP; and the core runs on the POSIX-style socket port inside one FreeRTOS task.
+    - It is less native, but it is the conventional route and a safe one.
+    - Whether to take it is decided after a time-boxed spike on the native layer.
+- **Classic ESP32 / ESP32-S3, later and only if asked for.** The core is generated as C by Zig's C backend and compiled with Espressif's Xtensa gcc.
+  - The sources stay in Zig; only the last compilation step is gcc.
+  - Wired Ethernet on the classic ESP32 (on-chip MAC, as on WT32-ETH01 or Olimex ESP32-POE boards) would then need a driver in Zig compiled the same way.
+- **Boot and tools.** `zig build` produces an ELF; `esptool elf2image` turns it into an app image, and `esptool` flashes it.
+  - The C3 and C6 can boot an app directly or through ESP-IDF's second-stage bootloader binary. Using the stock bootloader binary is acceptable: it is not linked into the firmware.
+- **Testing.** Espressif maintains a QEMU fork with ESP32 and ESP32-C3 models and an OpenCores Ethernet MAC model. If it works for the C3, a small Zig driver for that MAC gives the ESP32 CI coverage too; this is to confirm. Wi-Fi can only be tested on hardware.
+
+## API
+
+Zig, with a C ABI (`include/qnnt_mcu.h`) mirroring it:
+
+```zig
+const mcu = @import("qnnt").mcu;
+const board = @import("board");            // boards/<name>, selected by -Dboard
+
+const Config = board.profile;               // or a custom mcu.Config{ ... }
+var arena: [mcu.arenaBytes(Config)]u8 align(8) linksection(board.bulk_ram) = undefined;
+var node: mcu.Node(Config) = undefined;
+
+pub fn main() noreturn {
+    board.init();                           // clocks, caches, timer, UART, NIC
+    node.init(&arena, .{
+        .node_id = board.uniqueId(),
+        .gateway = "192.168.1.10:2223",
+        .cluster_key = board.clusterKey(),
+        .publisher_ports = .{ 5100, 5199 },
+        .ip = .dhcp,
+    }, board.nic());
+
+    const imu = node.publisher("robot/imu", .frames, .latest);
+    _ = node.subscribe("robot/cmd_vel", .frames, onCmdVel, null);
+
+    while (true) {
+        if (board.imuReady()) _ = node.publish(imu, encodeImu(node.busNowUs()));
+        const next_us = node.poll(board.nowUs());   // network, timers and callbacks
+        board.sleepUntil(next_us);                  // WFI until then or a NIC interrupt
+    }
+}
+```
+
+Events (`link_up`, `link_down`, `address_acquired`, `gateway_up`, `gateway_down`, `subscriber_joined`, `subscriber_left`, `publisher_connected`, `skipped`, `frame_too_large`, `time_synced`, `time_lost`) are counted always, and delivered through an optional callback from `poll`. Counters are readable at any time for a diagnostics topic of the MCU's own.
+
+Configuration is a compile-time value, not environment variables. The same settings that hosts read from `QNNT_*` keep their names in `Config`, so documentation stays shared.
+
+## Performance
+
+**What sets the limits**
+
+- **The link, then the stack.**
+  - On-chip 100 Mbit MACs (Teensy, ESP32-P4) should reach most of line rate.
+  - A W5500 on SPI manages roughly 10–15 Mbit/s.
+  - ESP32 Wi-Fi reaches 10–20 Mbit/s and varies.
+- **Per-message cost in the core is small:** a copy into the ring and a few bookkeeping writes. With qnnet there is no second copy into a TCP send buffer, so a byte is copied once into the ring and once into the NIC's transmit buffer, or zero times where the NIC can DMA straight from the ring.
+- **Per-write cost dominates for small messages.** That is why coalescing at `poll` granularity is the main lever, exactly as on the i.MX8M.
+
+**Latency**
+- Publish → wire takes at most one loop iteration plus qnnet's output path: tens of microseconds with an interrupt-woken loop.
+- `poll` returns the next deadline, so an idle node sleeps instead of spinning.
+
+**Host side**
+- Each MCU topic a host subscribes to costs that host one subscription thread, as any remote topic does.
+- An MCU publisher with `latest` never slows host publishers or other subscribers.
+
+**Benchmarks to run** on each board, against the same host tools used so far, with figures saved to `bench/`:
+- `qnnt-perf` on a host, subscribed to an MCU topic: rate, size, gaps (skips show as sequence gaps).
+- Round trip with `qnnt-node-6`'s echo against an MCU echo firmware: p50/p99 latency for 64 B–1 KiB, at 100 Hz, 1 kHz and unpaced.
+- MCU CPU from the cycle counter around `poll`, and RAM and flash from the linker map, per board profile.
+- **qnnet against lwIP** on the same board, and coalescing on against off.
+- Time offset and error bound against the gateway, with software and with hardware timestamps.
+
+## Scope
+
+**In:**
+- text and TOLD publish and subscribe;
+- the federation leaf with signed time;
+- `latest` and `strict` publishing;
+- events and counters;
+- the C ABI;
+- qnnet;
+- board support for `mps2-an386`/`an500`, Teensy 4.1 and ESP32-C6 (wired, then Wi-Fi).
+
+**Later:**
+- Request/reply. A responder is a listener plus a parser, so it's small, but it's not needed first.
+- Pattern subscriptions, which become easy once `fed-sync-for` exists.
+- A `keep_last(n)` subscriber.
+- Publishing from an ISR, through an SPSC queue drained by `poll`.
+- The Arduino package; USB serial on Teensy; classic ESP32/ESP32-S3 through the C backend; IPv6.
+
+**Out:** holding or mirroring a registry; Unix sockets and shared-memory rings; relaying third-party federation entries; `QNNT_*` environment configuration; the tools (`qnnt-ls`, `-cat`, `-perf` run on hosts and already see MCU topics).
+
+## Testing
+
+- **On the host, every commit:** the core on the POSIX socket port against real qnnt nodes in the same test run.
+  - A host subscriber receives every MCU message in order.
+  - An MCU subscriber receives a host topic.
+  - Gateway restart; MCU "reboot" (a new core instance with the same NodeId and a lower version); link flap; slow subscriber under `latest` and under `strict`.
+  - Federation with an old gateway (no `fed-sync-for`, no time extension).
+- **qnnet on the host, every commit:** the scripted segment tests, two instances over a lossy simulated wire, and fuzzers for every input parser.
+- **Fuzzing of the core's parsers:** the incremental TOLD and line parsers, and the federation line reader, fed arbitrary splits of valid and invalid streams. They must agree byte-for-byte with `Told.readFrame` on the same input.
+- **QEMU, every commit:** firmware for `mps2-an386` and `mps2-an500` running the interop suite against a host qnnt node over slirp. On Linux runners, the qnnet conformance tests run over TAP.
+- **Static checks:** a build step that fails if the MCU core or qnnet links `std.Thread`, `std.Io.Threaded`, an allocator other than the arena, or anything from `std.posix`.
+- **Boards, before each release:** Teensy 4.1 and ESP32-C6 run the interop suite and the benchmarks against a host. Results go to `bench/`, and any departure from the QEMU results is a bug.
+
+## Phases
+
+1. **Split out the protocol code:** `lib/proto/`, holding `fed-entry` format and parse, URIs and NodeId text, used by the host library. No behaviour change, existing tests unchanged.
+2. **Host changes**, backward compatible: `fed-sync-for`, same-origin re-take after the serve window, and the time extension. The time extension covers the gateway's side (`cn=`, the signed `ok`, `fed-time`) and a connecting host's side (measuring the offset to each peer, shown in `peers`). Interop tests with the previous release on both sides, plus tests with injected clock offsets, a tampered signature, and a replayed `ok`.
+3. **The MCU core on the POSIX port:**
+   - publisher with ring and cursors;
+   - federation leaf with time;
+   - subscriber with incremental parsing;
+   - C ABI;
+   - host interop tests and fuzzers;
+   - the static "no threads, no heap" check.
+4. **qnnet and the QEMU board:**
+   - First, prove the toolchain: a minimal Zig image booting on `mps2-an386`, with one frame through the LAN9118 model.
+   - Then qnnet (ARP, IPv4, ICMP, DHCP, TCP), with its scripted tests and fuzzers on the host.
+   - Then the `mps2-an386` and `an500` board support, and the interop suite in QEMU in CI.
+   - lwIP as a second transport on the same QEMU board, for the comparison.
+5. **Teensy 4.1:** boot header, clocks, FlexRAM, MPU and caches, ENET and PHY driver, IEEE 1588 timestamps, TRNG and UART. Then the interop suite and the benchmarks on the board, budgets written back here, and the optional Arduino package.
+6. **ESP32-C6:**
+   - Startup and image, and the W5500 driver; the interop suite and benchmarks over wired Ethernet.
+   - In parallel, a time-boxed spike on Espressif's QEMU (Ethernet model) and on the Wi-Fi OS-adaptation layer in Zig.
+   - Then Wi-Fi, natively or through the ESP-IDF fallback, as the spike decides.
+7. **Later items** as needed: request/reply, patterns, ISR publishing, USB serial, classic ESP32/S3, IPv6.
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| qnnet's TCP takes longer than planned, or misbehaves against some peer stacks | lwIP sits behind the same transport interface from phase 4, so boards can ship on lwIP while qnnet catches up; the conformance tests are run on both |
+| QEMU's LAN9118 model or slirp behaves unlike real hardware | the AN500 and Teensy runs cross-check; TAP on Linux removes slirp from conformance tests |
+| The RT1062's boot and clock setup is fiddly, and a wrong FlexSPI block bricks nothing but boots nothing | the Teensy's bootloader chip always recovers the board; start from known-good register values cross-checked against Teensy's core and NXP's SDK |
+| Espressif's Wi-Fi binaries change their OS-adaptation interface | pin one binary version per release; the ESP-IDF fallback stays available |
+| Zig compiler changes (0.16 → next) break bare-metal builds | board images are built in CI on every commit; `minimum_zig_version` pins as today |
+
+## Open questions
+
+- **ESP32 variant.** The plan proposes the C6, which is RISC-V and native: is that right, or is an Xtensa part (classic ESP32, S3) already in use and needed sooner?
+- **Wi-Fi route.** A native OS-adaptation layer in Zig is the preferred route, with ESP-IDF as the fallback. Is the fallback acceptable if the spike shows the native layer is too costly?
+- **Require the gateway's proof?** Should an MCU refuse a gateway that can't sign its time, which means refusing older gateways, or accept it with a warning event? Refusing is safer on shared networks; accepting eases mixed-version rollouts.
+- **Should hosts adjust anything from peer offsets?** The proposal only reports them. Using them to correct latency figures between hosts is possible, but it is a separate decision.
+- **Default publishing policy:** `latest` everywhere, or `latest` only for topics marked as sensors, with `strict` as the default to match hosts?
+- **Gateway redundancy:** one gateway address, or a list tried in turn. A list is cheap; it's a question of configuration style.
