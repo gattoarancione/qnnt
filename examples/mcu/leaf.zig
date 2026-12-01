@@ -1,0 +1,119 @@
+//! A qnnt leaf on a microcontroller, end to end: qnnet carries the node's TCP, the node
+//! joins the bus through the gateway's federation port with signed time, publishes
+//! `mcu/imu` at 100 Hz once someone subscribes, and receives `host/cmd` from the gateway.
+//! Everything worth knowing goes to the UART, which docker/qemu/run.sh reads.
+//!
+//!     zig build firmware -Dapp=leaf && zig build qemu-gateway && docker/qemu.sh leaf
+
+const std = @import("std");
+const board = @import("board");
+const mcu = @import("mcu");
+const qnnet = mcu.qnnet;
+
+pub const panic = board.panic;
+comptime {
+    _ = board.startup;
+}
+
+const address: qnnet.Ip4 = .{ 192, 168, 77, 2 };
+const gateway = "192.168.77.1";
+const cluster_key = "qemu-federation-key";
+
+const Net = qnnet.Stack(.{});
+const Tcp = qnnet.Tcp(.{ .connections = 8, .tx_bytes = 4096 }, Net);
+const Node = mcu.Node(.{ .max_frame_bytes = 256, .ring_bytes = 4096, .max_subscribers_per_topic = 2 });
+
+var net: Net = undefined;
+var tcp: Tcp = undefined;
+var node: Node = undefined;
+var port: mcu.QnnetPort(Tcp) = undefined;
+var rx: [qnnet.stack.max_frame + 4]u8 align(4) = undefined;
+
+fn transmit(_: *anyopaque, frame: []const u8) bool {
+    return board.eth.transmit(frame);
+}
+
+// What arrives on host/cmd, checked for order: "cmd N\n".
+var cmds: u32 = 0;
+var cmd_gaps: u32 = 0;
+var last_cmd: u32 = 0;
+
+fn onCmd(_: ?*anyopaque, _: []const u8, msg: []const u8) void {
+    const text = std.mem.trimEnd(u8, msg, "\n");
+    if (!std.mem.startsWith(u8, text, "cmd ")) return;
+    const n = std.fmt.parseInt(u32, text[4..], 10) catch return;
+    if (last_cmd != 0 and n != last_cmd + 1) cmd_gaps += 1;
+    last_cmd = n;
+    cmds += 1;
+    if (cmds % 50 == 0) board.uart.print("host/cmd: {d} received, {d} gaps\r\n", .{ cmds, cmd_gaps });
+}
+
+fn onEvent(_: ?*anyopaque, event: mcu.Event, topic: []const u8) void {
+    board.uart.print("event {s} {s}\r\n", .{ @tagName(event), topic });
+}
+
+pub fn appMain() noreturn {
+    board.init();
+    const m = board.eth.mac;
+    board.uart.print("qnnt leaf on {s}\r\n", .{board.name});
+
+    var dummy: u8 = 0;
+    net.init(.{ .ctx = &dummy, .transmit = transmit, .mac = m });
+    net.configure(address, .{ 255, 255, 255, 0 }, .{ 192, 168, 77, 1 });
+
+    // No TRNG in the model: the ISN secret comes from the MAC and the boot time. A real
+    // board feeds its hardware generator here.
+    tcp.init(&net, std.mem.readInt(u48, &m, .little) ^ board.nowUs());
+    port = .{ .tcp = &tcp };
+    node.init(.{
+        .node_id = board.uniqueId(),
+        .gateway_host = gateway,
+        .cluster_key = cluster_key,
+        .now_us = board.nowUs,
+        .require_gateway_proof = true,
+        .on_event = onEvent,
+    }, port.transport()) catch @panic("node options");
+    tcp.attach(qnnet.tcp.eventsFor(&node));
+
+    const imu = node.publisher("mcu/imu", .latest) catch @panic("publisher");
+    node.subscribe("host/cmd", .text, onCmd, null) catch @panic("subscribe");
+    board.uart.print("qnnet up, node started; gateway {s}:2223\r\n", .{gateway});
+
+    var frame_mem: [256]u8 = undefined;
+    var scratch: [512]u8 = undefined;
+    var seq: u64 = 0;
+    var next_publish: u64 = 0;
+    var synced_reported = false;
+
+    while (true) {
+        while (board.eth.receive(&rx)) |f| {
+            if (f.len > 0) net.input(f, board.nowUs());
+        }
+        const now = board.nowUs();
+        tcp.poll(now);
+
+        if (node.subscriberCount(imu) > 0 and now >= next_publish) {
+            next_publish = now + 10_000;
+            seq += 1;
+            var fba = std.heap.FixedBufferAllocator.init(&scratch);
+            var list = std.ArrayList(u8).initBuffer(&frame_mem);
+            var enc = mcu.Told.Encoder.init(fba.allocator(), &list);
+            if (enc.beginObject()) |o| {
+                enc.writeKey("seq") catch {};
+                enc.writeUint(seq) catch {};
+                enc.writeKey("t") catch {};
+                enc.writeUint(node.busNowUs()) catch {};
+                enc.end(o) catch {};
+                node.publish(imu, list.items) catch {};
+            } else |_| {}
+        }
+
+        _ = node.poll();
+        if (!synced_reported and node.timeStatus().synced) {
+            synced_reported = true;
+            const st = node.timeStatus();
+            board.uart.print("time synced: offset {d} us, bound {d} us, gateway proved {}\r\n", .{ st.offset_us, st.error_bound_us, node.gatewayProved() });
+        }
+        board.idle();
+    }
+}

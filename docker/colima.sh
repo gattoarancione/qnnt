@@ -67,11 +67,17 @@ else
 fi
 colima ssh -- sudo modprobe vcan can can_raw || exit 1
 
+# The bridge and netem, for the QEMU firmware harness (docker/qemu.sh): firmware images sit
+# on TAP devices bridged inside a container, and netem injects loss and reordering. Both
+# are modules in this kernel; TUN is built in.
+colima ssh -- sudo modprobe bridge sch_netem || exit 1
+
 # modprobe survives until the VM stops, so this has to run after every `colima start`.
 # Running this script again is how.
 colima ssh -- lsmod | grep -q '^vcan' && echo "  vcan loaded"
+colima ssh -- lsmod | grep -q '^sch_netem' && echo "  bridge and netem loaded"
 
 docker context use colima >/dev/null && echo "== docker context: colima =="
 echo
-echo "Now:  docker/run-tests.sh via the image, docker/federation.sh, docker/can.sh"
+echo "Now:  docker/run-tests.sh via the image, docker/federation.sh, docker/can.sh, docker/qemu.sh"
 echo "Back: docker context use desktop-linux"

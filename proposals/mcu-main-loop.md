@@ -599,7 +599,7 @@ Configuration is a compile-time value, not environment variables. The same setti
    - C ABI;
    - host interop tests and fuzzers;
    - the static "no threads, no heap" check.
-4. **qnnet and the QEMU board:**
+4. **qnnet and the QEMU board** (in progress; see "Phase 4 so far" below):
    - First, prove the toolchain: the `docker/qemu` Alpine image, and a minimal Zig image booting on `mps2-an386` inside it, with one frame through the LAN9118 into `br0`. The container networking is already proven.
    - Then qnnet (ARP, IPv4, ICMP, DHCP, TCP), with its scripted tests and fuzzers on the host.
    - Then the `mps2-an386` and `an500` board support, and the interop suite in QEMU in CI.
@@ -622,6 +622,22 @@ Configuration is a compile-time value, not environment variables. The same setti
   - The clock filters, slews and rejects outliers, but does not estimate the crystal's frequency yet; its error bound assumes 50 ppm of drift instead.
   - The C ABI holds one node with the default limits (the header's `QNNT_MCU_*` numbers).
 - **Tests:** 43 core tests against a mock transport (ring, parser with fuzzing against `Told.readFrame`, clock, publish policies, the leaf against a scripted gateway with a skewed clock, forged signatures, an older gateway and the `fed-sync-for` fallback), a source check that the core neither allocates nor reaches the OS, a C smoke test of the ABI, and an interop test: a real host node as gateway and an MCU node on the POSIX port, exchanging 100 frames and 20 text messages in order both ways, with the MCU's clock synchronised to the host's within the stated bound. Mutations of the allocator rule, the signature check and the endpoint substitution are each caught.
+
+### Phase 4 so far
+
+Done, Dec 1, 2026:
+
+- **The toolchain.** `docker/qemu/` (Alpine, QEMU 10.0) and `boards/mps2_an386/` -- startup and vector table, linker script, SysTick clock, UART, LAN9118 driver -- all in Zig. `zig build firmware -Dboard=… -Dapp=…` builds an image; `docker/qemu.sh <scenario>` boots it on a bridged TAP. The board package serves the AN386 (Cortex-M4) and the AN500 (Cortex-M7), whose LAN9118 sits at 0xa0000000 rather than 0x40200000.
+- **qnnet: Ethernet, ARP, IPv4, ICMP echo and TCP** (`lib/mcu/net/`), with `lib/mcu/ports/qnnet.zig` giving the node its transport on it. The stack holds one datagram per pending ARP resolution, so a first SYN is not lost. TCP keeps a send buffer per connection for now; sharing the topic ring, as designed above, comes later.
+- **Tests: 25 for qnnet** -- frames byte for byte, and two complete endpoints on a simulated wire: a clean 200 KB transfer with no retransmission, one under 5% loss, 3% duplication and 10% reordering, 20 fuzzed seeds at 8/4/15%, refusal, SYN give-up, keepalive, a full send buffer, RST, zero-window probing, out-of-order segments -- plus fuzzing of every input parser.
+- **In QEMU:** `ping` passes on both images; `leaf` -- the node over qnnet, against `qnnt-gateway-check`, a real qnnt gateway built for Linux -- passes on both images and under 5% loss with delay and reordering: signed time (bound about 150 µs, the gateway's key proven), 300 frames out and 100 in, in order. Firmware for the leaf: 29.6 KiB code, 49 KiB RAM with this profile.
+
+Still to do in phase 4:
+
+- **DHCP** in qnnet (the images use a static address; `run.sh` will start `dnsmasq`).
+- **lwIP as a second transport** on the same board, for the comparison.
+- **CI:** the QEMU scenarios on a Linux runner.
+- **Impairment both ways:** netem currently shapes only the traffic towards the firmware.
 
 ## Risks
 

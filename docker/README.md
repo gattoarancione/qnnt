@@ -399,3 +399,57 @@ federation was invisible to every glob subscription on the receiving host: the g
 saw only their own traffic. Nothing before this had subscribed to a *pattern* across a
 federation boundary — a named subscription resolves its topic directly and never consults
 the epoch — so the bug had nowhere to show.
+
+
+# Firmware under QEMU
+
+`docker/qemu.sh` boots Cortex-M firmware under QEMU inside an Alpine container, on TAP
+devices bridged to real Linux networking, and runs a scenario against it:
+
+```sh
+bash docker/colima.sh                                    # once per VM start: bridge, netem
+zig build firmware -Dapp=ping && bash docker/qemu.sh ping
+zig build firmware -Dapp=leaf && zig build qemu-gateway && bash docker/qemu.sh leaf
+bash docker/qemu.sh leaf --board mps2-an500              # the Cortex-M7 image
+bash docker/qemu.sh leaf --netem "loss 5% reorder 10%" --pcap
+```
+
+The bridge is 192.168.77.1/24 and the firmware takes .2. Each image's UART is echoed with a
+prefix and kept in `zig-out/qemu/uart-<name>.log`; `--pcap` records the bridge to
+`zig-out/qemu/capture.pcap`, which opens in Wireshark on the Mac.
+
+| Scenario | What passes |
+| --- | --- |
+| `ping` | the image boots, brings up its LAN9118, announces itself, and answers ARP and five pings |
+| `leaf` | the microcontroller node, over qnnet, joins a real qnnt gateway (`qnnt-gateway-check`, a Linux build) through federation: time synchronised and the gateway's key proven, 300 `mcu/imu` frames out and 100 `host/cmd` messages in, all in order |
+
+Both pass on `mps2-an386` (Cortex-M4) and `mps2-an500` (Cortex-M7), and `leaf` under 5% loss,
+2±1 ms delay and 10% reordering.
+
+## Why a container, and why TAP
+
+macOS has no simple TAP device, and QEMU's user networking terminates TCP inside QEMU, which
+is far too forgiving to test a TCP stack against. In the container the firmware's TCP talks
+to Linux's own, the same image runs on a Linux CI runner, and `netem` makes faults
+reproducible. The container needs `NET_ADMIN` and `/dev/net/tun`, nothing more.
+
+## What it found
+
+**The first packet to a new host was lost.** qnnet resolved the next hop by ARP and dropped
+the datagram that needed it, so every first connection -- the leaf's SYN to the gateway --
+waited out a full retransmission timeout. The stack now holds one datagram per resolution
+and sends it the moment the reply arrives.
+
+**A stack that heard nothing never asked again.** ARP retries were timed by a clock that only
+moved when a frame arrived; with the request lost and nothing else on the wire, time stood
+still and no retry ever came. The stack now has a `poll` of its own, driven by TCP's.
+
+**The AN500's LAN9118 is not where the AN386's is.** 0xa0000000 rather than 0x40200000, as
+QEMU's `info mtree` shows; the first Cortex-M7 image hard-faulted reading a hole. The board
+package now takes the address from the build.
+
+## What this still does not cover
+
+`netem` on a TAP device impairs only what flows towards the firmware; its own transmissions
+are clean. Timing figures are not meaningful under emulation -- QEMU is not cycle-accurate --
+so performance numbers come from the boards.

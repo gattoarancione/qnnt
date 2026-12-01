@@ -998,6 +998,110 @@ pub fn build(b: *Build) void {
         mcu_c_static.installHeader(b.path("include/qnnt_mcu.h"), "qnnt_mcu.h");
         b.installArtifact(mcu_c_static);
 
+        // Firmware: a Zig image for a board, built from examples/mcu/<app>.zig against
+        // boards/<board>/ and qnnet. `zig build firmware -Dboard=mps2_an386 -Dapp=ping`,
+        // run under QEMU by docker/qemu.sh. Not part of `test`: the QEMU runs need colima.
+        {
+            const Board = enum { mps2_an386, mps2_an500 };
+            const board_opt = b.option(Board, "board", "Firmware board (default mps2_an386)") orelse .mps2_an386;
+            const app = b.option([]const u8, "app", "Firmware application in examples/mcu (default ping)") orelse "ping";
+            const cpu: *const std.Target.Cpu.Model = switch (board_opt) {
+                .mps2_an386 => &std.Target.arm.cpu.cortex_m4,
+                .mps2_an500 => &std.Target.arm.cpu.cortex_m7,
+            };
+            const fw_target = b.resolveTargetQuery(.{
+                .cpu_arch = .thumb,
+                .os_tag = .freestanding,
+                .abi = .eabihf,
+                .cpu_model = .{ .explicit = cpu },
+            });
+            // Both MPS2 images share the UART and LAN9118 addresses: one board package.
+            const board_dir = "boards/mps2_an386";
+            const qnnet_mod = b.createModule(.{
+                .root_source_file = b.path("lib/mcu/net/qnnet.zig"),
+                .target = fw_target,
+                .optimize = .ReleaseSmall,
+            });
+            const board_mod = b.createModule(.{
+                .root_source_file = b.path(board_dir ++ "/board.zig"),
+                .target = fw_target,
+                .optimize = .ReleaseSmall,
+            });
+            const app_mod = b.createModule(.{
+                .root_source_file = b.path(b.fmt("examples/mcu/{s}.zig", .{app})),
+                .target = fw_target,
+                .optimize = .ReleaseSmall,
+                .unwind_tables = .none,
+            });
+            const board_config = b.addOptions();
+            board_config.addOption([]const u8, "name", switch (board_opt) {
+                .mps2_an386 => "mps2-an386",
+                .mps2_an500 => "mps2-an500",
+            });
+            board_config.addOption(usize, "eth_base", switch (board_opt) {
+                .mps2_an386 => 0x4020_0000,
+                .mps2_an500 => 0xa000_0000,
+            });
+            board_mod.addOptions("board_config", board_config);
+            app_mod.addImport("board", board_mod);
+            app_mod.addImport("qnnet", qnnet_mod);
+            // The microcontroller core itself, with its codec, for firmware that runs a node.
+            const fw_mcu_mod = b.createModule(.{
+                .root_source_file = b.path("lib/mcu.zig"),
+                .target = fw_target,
+                .optimize = .ReleaseSmall,
+            });
+            fw_mcu_mod.addImport("told", b.createModule(.{
+                .root_source_file = told_dep.path("src/told.zig"),
+                .target = fw_target,
+                .optimize = .ReleaseSmall,
+            }));
+            app_mod.addImport("mcu", fw_mcu_mod);
+            const fw = b.addExecutable(.{
+                .name = b.fmt("{s}-{s}", .{ @tagName(board_opt), app }),
+                .root_module = app_mod,
+            });
+            fw.setLinkerScript(b.path(board_dir ++ "/link.ld"));
+            fw.entry = .{ .symbol_name = "resetHandler" };
+            const install_fw = b.addInstallArtifact(fw, .{ .dest_dir = .{ .override = .{ .custom = "firmware" } } });
+            b.step("firmware", "Build a firmware image into zig-out/firmware").dependOn(&install_fw.step);
+
+            // The Linux side of the QEMU scenarios: a qnnt gateway that checks what the
+            // firmware sends. Static musl, for the container's architecture.
+            const QemuArch = enum { aarch64, x86_64 };
+            const qemu_arch = b.option(QemuArch, "qemu-arch", "Architecture of the QEMU container (default aarch64)") orelse .aarch64;
+            const linux = b.resolveTargetQuery(.{
+                .cpu_arch = switch (qemu_arch) {
+                    .aarch64 => .aarch64,
+                    .x86_64 => .x86_64,
+                },
+                .os_tag = .linux,
+                .abi = .musl,
+            });
+            const linux_qnnt = b.createModule(.{
+                .root_source_file = b.path("lib/qnnt.zig"),
+                .target = linux,
+                .optimize = .ReleaseSafe,
+                .link_libc = true,
+            });
+            linux_qnnt.addImport("told", b.createModule(.{
+                .root_source_file = told_dep.path("src/told.zig"),
+                .target = linux,
+                .optimize = .ReleaseSafe,
+            }));
+            linux_qnnt.addOptions("build_options", build_options);
+            const gw_mod = b.createModule(.{
+                .root_source_file = b.path("examples/mcu/gateway_check.zig"),
+                .target = linux,
+                .optimize = .ReleaseSafe,
+                .link_libc = true,
+            });
+            gw_mod.addImport("qnnt", linux_qnnt);
+            const gw = b.addExecutable(.{ .name = "qnnt-gateway-check", .root_module = gw_mod });
+            const install_gw = b.addInstallArtifact(gw, .{ .dest_dir = .{ .override = .{ .custom = "firmware" } } });
+            b.step("qemu-gateway", "Build the Linux gateway for the QEMU scenarios").dependOn(&install_gw.step);
+        }
+
         const smoke_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
         smoke_mod.addCSourceFile(.{ .file = b.path("examples/mcu/smoke.c"), .flags = c_flags });
         smoke_mod.addIncludePath(b.path("include"));

@@ -33,6 +33,11 @@ pub const Transport = @import("mcu/transport.zig").Transport;
 pub const Handle = @import("mcu/transport.zig").Handle;
 pub const ClockStatus = @import("mcu/clock.zig").Status;
 pub const proto = @import("proto/proto.zig");
+/// qnnet, the Zig TCP/IP stack, and the port that puts the node on it.
+pub const qnnet = @import("mcu/net/qnnet.zig");
+pub const QnnetPort = @import("mcu/ports/qnnet.zig").QnnetPort;
+/// The codec, for encoding what the node publishes.
+pub const Told = @import("told");
 
 test "the core neither allocates nor reaches the OS" {
     // The bare-metal build already refuses threads and OS calls. An allocator would still
@@ -45,6 +50,10 @@ test "the core neither allocates nor reaches the OS" {
         .{ "mcu/parser.zig", @embedFile("mcu/parser.zig") },
         .{ "mcu/clock.zig", @embedFile("mcu/clock.zig") },
         .{ "mcu/transport.zig", @embedFile("mcu/transport.zig") },
+        .{ "mcu/net/stack.zig", @embedFile("mcu/net/stack.zig") },
+        .{ "mcu/net/tcp.zig", @embedFile("mcu/net/tcp.zig") },
+        .{ "mcu/net/checksum.zig", @embedFile("mcu/net/checksum.zig") },
+        .{ "mcu/ports/qnnet.zig", @embedFile("mcu/ports/qnnet.zig") },
         .{ "mcu_c.zig", @embedFile("mcu_c.zig") },
         .{ "proto/fed_entry.zig", @embedFile("proto/fed_entry.zig") },
         .{ "proto/fed_time.zig", @embedFile("proto/fed_time.zig") },
@@ -79,4 +88,6 @@ test {
     _ = @import("mcu/parser.zig");
     _ = @import("mcu/clock.zig");
     _ = @import("mcu/node.test.zig");
+    _ = qnnet;
+    _ = @import("mcu/ports/qnnet.zig");
 }

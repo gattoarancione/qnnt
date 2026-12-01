@@ -334,11 +334,13 @@ docker/can.sh                       # the CAN gateway mesh on real vcan interfac
 ```
 lib/          the library: qnnt.zig, federation.zig, topics.zig, env.zig
 lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids, signed time), free of the OS
-lib/mcu/      the microcontroller core: a main-loop leaf node, no threads or heap (mcu.zig)
+lib/mcu/      the microcontroller core: a main-loop leaf node, no threads or heap (mcu.zig),
+              and qnnet, its Zig TCP/IP stack (lib/mcu/net)
+boards/       firmware board support: MPS2 AN386/AN500 under QEMU
 deps/told/    the TOLD codec, a git submodule
 src/          the tools: qnnt-ls, qnnt-cat
 include/      qnnt.h, qnnt_qt.hpp, qnnt_mcu.h (told.h and told.hpp come from deps/told/include)
 python/       the Python package
 examples/     see the table above
-docker/       multi-host harnesses
+docker/       multi-host harnesses, and Cortex-M firmware under QEMU (docker/qemu.sh)
 ```
