@@ -333,6 +333,7 @@ docker/can.sh                       # the CAN gateway mesh on real vcan interfac
 
 ```
 lib/          the library: qnnt.zig, federation.zig, topics.zig, env.zig
+lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids), free of the OS
 deps/told/    the TOLD codec, a git submodule
 src/          the tools: qnnt-ls, qnnt-cat
 include/      qnnt.h, qnnt_qt.hpp (told.h and told.hpp come from deps/told/include)

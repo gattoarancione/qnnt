@@ -590,7 +590,7 @@ Configuration is a compile-time value, not environment variables. The same setti
 
 ## Phases
 
-1. **Split out the protocol code:** `lib/proto/`, holding `fed-entry` format and parse, URIs and NodeId text, used by the host library. No behaviour change, existing tests unchanged.
+1. **Split out the protocol code** (done, Dec 1, 2026): `lib/proto/`, holding `fed-entry` format and parse, URIs and NodeId text, used by the host library. No behaviour change, existing tests unchanged.
 2. **Host changes**, backward compatible: `fed-sync-for`, same-origin re-take after the serve window, and the time extension. The time extension covers the gateway's side (`cn=`, the signed `ok`, `fed-time`) and a connecting host's side (measuring the offset to each peer, shown in `peers`). Interop tests with the previous release on both sides, plus tests with injected clock offsets, a tampered signature, and a replayed `ok`.
 3. **The MCU core on the POSIX port:**
    - publisher with ring and cursors;

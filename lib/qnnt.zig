@@ -21,6 +21,9 @@ pub const Atomic64 = @import("atomic64.zig");
 // "internal surface"; what this file uses from it is only the four calls named there.
 const federation = @import("federation.zig");
 const resolve = @import("resolve.zig");
+// The wire vocabulary shared with the planned microcontroller core: fed-entry lines,
+// endpoint URIs, node ids and the line conventions. Pure text, no I/O.
+const proto = @import("proto/proto.zig");
 
 const allocator = @import("alloc.zig").allocator;
 
@@ -74,23 +77,9 @@ pub const conflict_window_us: u64 = 30 * std.time.us_per_s;
 /// for a stream that will never come, while the responder waits for a request: two ends
 /// blocked on each other, which is the worst way to report a name collision.
 ///
-/// Values are on the wire (fed-entry's 7th field). Append, never renumber.
-pub const EntryKind = enum(u8) {
-    topic = 0,
-    responder = 1,
-
-    /// A kind off the wire. An unrecognised one comes from a peer newer than this build,
-    /// and degrades to `.topic` rather than being dropped: the entry is still a real
-    /// endpoint worth federating onward, and the worst that follows is that a local
-    /// requester is told the name is a topic rather than a procedure.
-    pub fn fromWire(value: u8) EntryKind {
-        return switch (value) {
-            0 => .topic,
-            1 => .responder,
-            else => .topic,
-        };
-    }
-};
+/// Values are on the wire (fed-entry's 7th field). Append, never renumber. Defined in
+/// lib/proto/fed_entry.zig with the line that carries it.
+pub const EntryKind = proto.EntryKind;
 
 pub const TopicEntry = struct {
     endpoint: net.IpAddress,
@@ -1470,13 +1459,8 @@ pub const Qnnt = struct {
 // Parse "tcp://<host>:<port>" into an address. Rejects anything else (e.g. the
 // registry's "error: ..." replies).
 fn parseTcpUri(text: []const u8) !net.IpAddress {
-    const trimmed = std.mem.trim(u8, text, " \r\n");
-    if (!std.mem.startsWith(u8, trimmed, "tcp://")) return error.MalformedUri;
-    const hostport = trimmed["tcp://".len..];
-    const colon = std.mem.lastIndexOfScalar(u8, hostport, ':') orelse return error.MalformedUri;
-    const host = hostport[0..colon];
-    const port = std.fmt.parseInt(u16, hostport[colon + 1 ..], 10) catch return error.MalformedUri;
-    return net.IpAddress.parse(host, port);
+    const hp = try proto.uri.parseTcp(text);
+    return net.IpAddress.parse(hp.host, hp.port);
 }
 
 // The registry speaks one line-oriented protocol to two very different kinds of
@@ -1491,11 +1475,11 @@ fn parseTcpUri(text: []const u8) !net.IpAddress {
 //  * failures answer with a single line starting "error: ";
 //  * the commands nodes depend on (`pub`, `sub`) answer in exactly one data line, and
 //    `sub`'s is the bare publisher URI. That shape is load-bearing — don't dress it up.
-pub const comment_prefix = "#";
+pub const comment_prefix = proto.comment_prefix;
 
 // Written after every non-empty reply. Informational, so it is invisible to machine
 // clients, and it is what lets an interactive client know a reply is complete.
-pub const response_terminator = "# end\n";
+pub const response_terminator = proto.response_terminator;
 
 // A registration is considered stale once it has missed a few refresh cycles. Only
 // ever reported, never acted on: a stale entry is still served, since a publisher that
@@ -2269,7 +2253,7 @@ fn discardReply(reader: *Io.Reader) void {
 // routing hints, and the rule for them is that the OBSERVER decides: whoever wants to
 // dial a publisher uses the address it reached that publisher's host on, paired with the
 // port from the entry. A node never has to know its own address for others to reach it.
-pub const NodeId = [16]u8;
+pub const NodeId = proto.NodeId;
 
 pub var node_id: NodeId = @splat(0);
 var node_id_set = false;
@@ -2281,7 +2265,7 @@ fn ensureNodeId() void {
 }
 
 pub fn formatNodeId(buf: *[32]u8, id: NodeId) []const u8 {
-    return std.fmt.bufPrint(buf, "{x}", .{id}) catch buf[0..0];
+    return proto.node_id.format(buf, id);
 }
 
 /// This node's id, as 32 hex characters. Stable for the process lifetime.
@@ -2478,11 +2462,7 @@ pub const LocalPath = struct {
 
 /// `unix:///absolute/path` to a path, or null for anything else.
 fn parseUnixUri(text: []const u8) ?LocalPath {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (!std.mem.startsWith(u8, trimmed, "unix://")) return null;
-    const path = trimmed["unix://".len..];
-    if (path.len == 0 or path[0] != '/') return null;
-    return LocalPath.from(path);
+    return LocalPath.from(proto.uri.parseUnixPath(text) orelse return null);
 }
 
 var local_sockets_enabled = true;

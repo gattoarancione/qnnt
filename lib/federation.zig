@@ -40,6 +40,7 @@ const TopicEntry = qnnt.TopicEntry;
 const Reply = qnnt.Reply;
 const resolve = @import("resolve.zig");
 const atomic64 = @import("atomic64.zig");
+const proto = @import("proto/proto.zig");
 
 const max_peers = 32;
 const fed_sync_interval_ms = 5_000;
@@ -200,22 +201,12 @@ pub fn enabled() bool {
 // ---------------------------------------------------------------- applying entries
 
 // One entry as it travels between hosts. `host` empty means "you decide": the receiver
-// fills in the address it reached the sender on, which is the whole NAT story.
-const RemoteEntry = struct {
-    origin: NodeId,
-    version: u64,
-    topic: []const u8,
-    host: []const u8,
-    port: u16,
-    subs: u32,
-    kind: qnnt.EntryKind = .topic,
-};
+// fills in the address it reached the sender on, which is the whole NAT story. The line
+// format, both ways, is in lib/proto/fed_entry.zig, shared with the microcontroller core.
+const RemoteEntry = proto.FedEntry;
 
-fn parseNodeId(text: []const u8, out: *NodeId) bool {
-    if (text.len != 32) return false;
-    _ = std.fmt.hexToBytes(out, text) catch return false;
-    return true;
-}
+/// The fields of a `fed-entry` line after its verb.
+const parseFedEntry = proto.FedEntry.parseFields;
 
 // Returns true if the directory changed, which is what phase 4's push-on-change will key
 // off. `observed_host` is the address we reached the sender on, used when the entry
@@ -347,7 +338,6 @@ pub fn writeFedEntries(buffer: *std.ArrayList(u8)) !void {
     qnnt.directory_mutex.lockUncancelable(qnnt.io);
     defer qnnt.directory_mutex.unlock(qnnt.io);
 
-    var id_buf: [32]u8 = undefined;
     const now_us: u64 = @intCast(qnnt.nowMicrosFn());
 
     var it = qnnt.directory.iterator();
@@ -367,7 +357,7 @@ pub fn writeFedEntries(buffer: *std.ArrayList(u8)) !void {
         const is_local = std.mem.eql(u8, &entry.origin, &qnnt.node_id);
         var host_buf: [resolve.max_host_text]u8 = undefined;
         const host: []const u8 = if (is_local)
-            (if (qnnt.advertise_len == 0) "-" else qnnt.advertiseText())
+            (if (qnnt.advertise_len == 0) "" else qnnt.advertiseText())
         else
             // Learned from someone else: pass on the address we resolved for them, since
             // our own connection address says nothing about a third party.
@@ -377,21 +367,20 @@ pub fn writeFedEntries(buffer: *std.ArrayList(u8)) !void {
             // never propagated.
             resolve.hostText(entry.endpoint, &host_buf);
 
-        const host_only = host;
-
         // The 7th field is the entry kind, appended rather than inserted: a peer running
-        // an older build reads six fields and ignores the rest, and this parser defaults a
+        // an older build reads six fields and ignores the rest, and the parser defaults a
         // missing one to `.topic`. So responders propagate to peers that understand them
         // and are simply invisible to those that do not, in both directions.
-        try buffer.print(allocator, "fed-entry {s} {d} {s} {s} {d} {d} {d}\n", .{
-            qnnt.formatNodeId(&id_buf, entry.origin),
-            entry.version,
-            kv.key_ptr.*,
-            host_only,
-            entry.endpoint.getPort(),
-            entry.peers.items.len,
-            @intFromEnum(entry.kind),
-        });
+        const line: RemoteEntry = .{
+            .origin = entry.origin,
+            .version = entry.version,
+            .topic = kv.key_ptr.*,
+            .host = host, // empty is written as "-"
+            .port = entry.endpoint.getPort(),
+            .subs = std.math.cast(u32, entry.peers.items.len) orelse std.math.maxInt(u32),
+            .kind = entry.kind,
+        };
+        try buffer.print(allocator, "{f}\n", .{line});
     }
 }
 
@@ -512,30 +501,6 @@ fn fedCommand(session: *FedSession, command: []const u8) !Reply {
     }
 
     return qnnt.ownedReply(&buffer);
-}
-
-fn parseFedEntry(it: *std.mem.TokenIterator(u8, .any)) ?RemoteEntry {
-    const origin_text = it.next() orelse return null;
-    const version_text = it.next() orelse return null;
-    const topic = it.next() orelse return null;
-    const host = it.next() orelse return null;
-    const port_text = it.next() orelse return null;
-    const subs_text = it.next() orelse return null;
-    // Optional: absent from a peer that predates procedures, which means `.topic`.
-    const kind_text = it.next() orelse "0";
-
-    var origin: NodeId = undefined;
-    if (!parseNodeId(origin_text, &origin)) return null;
-
-    return .{
-        .origin = origin,
-        .version = std.fmt.parseInt(u64, version_text, 10) catch return null,
-        .topic = topic,
-        .host = if (std.mem.eql(u8, host, "-")) "" else host,
-        .port = std.fmt.parseInt(u16, port_text, 10) catch return null,
-        .subs = std.fmt.parseInt(u32, subs_text, 10) catch return null,
-        .kind = qnnt.EntryKind.fromWire(std.fmt.parseInt(u8, kind_text, 10) catch return null),
-    };
 }
 
 fn handleFederationClient(client: Stream) !void {

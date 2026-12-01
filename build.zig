@@ -925,6 +925,29 @@ pub fn build(b: *Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
+    // lib/proto is the wire vocabulary the microcontroller core will share, so it has to
+    // stay free of the OS, threads and a heap. Built, never run, for a bare-metal Cortex-M4
+    // through exported functions that call it the way that core will; a static library
+    // rather than an object so the archive is produced, and an import of anything the
+    // target cannot provide fails here rather than on the first board.
+    {
+        const proto_check = b.addLibrary(.{
+            .linkage = .static,
+            .name = "qnnt_proto_freestanding",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("lib/proto/freestanding_check.zig"),
+                .target = b.resolveTargetQuery(.{
+                    .cpu_arch = .thumb,
+                    .os_tag = .freestanding,
+                    .abi = .eabihf,
+                    .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 },
+                }),
+                .optimize = .ReleaseSmall,
+            }),
+        });
+        test_step.dependOn(&proto_check.step);
+    }
+
     // The two LiDAR drivers: pure wire-format logic with no qnnt dependency, and the
     // endianness, offsets and distance units they pin are exactly what drifts. They need
     // their module graph, so they cannot ride the simple loop above.
