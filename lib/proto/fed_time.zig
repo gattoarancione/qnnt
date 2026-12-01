@@ -159,11 +159,15 @@ pub const Filter = struct {
         f.len = @min(f.len + 1, capacity);
     }
 
+    /// On a tie the newest wins, so a clock that really moved is followed as soon as a
+    /// sample shows it with no worse a path than the old ones had.
     pub fn best(f: *const Filter) ?Sample {
         if (f.len == 0) return null;
-        var pick = f.samples[0];
-        for (f.samples[1..f.len]) |s| {
-            if (s.delay_us < pick.delay_us) pick = s;
+        const oldest = (f.next + capacity - f.len) % capacity;
+        var pick = f.samples[oldest];
+        for (1..f.len) |i| {
+            const s = f.samples[(oldest + i) % capacity];
+            if (s.delay_us <= pick.delay_us) pick = s;
         }
         return pick;
     }
@@ -263,6 +267,10 @@ test "the filter keeps the shortest round trip and drops impossible samples" {
     f.add(.{ .offset_us = 50, .delay_us = 5000 });
     f.add(.{ .offset_us = 999, .delay_us = std.math.maxInt(u64) }); // a stepped clock
     try testing.expectEqual(@as(i64, 3), f.best().?.offset_us);
+
+    // Equal round trips: the newer sample wins.
+    f.add(.{ .offset_us = 4, .delay_us = 200 });
+    try testing.expectEqual(@as(i64, 4), f.best().?.offset_us);
 
     // Old samples age out of the window.
     for (0..Filter.capacity) |_| f.add(.{ .offset_us = 7, .delay_us = 400 });

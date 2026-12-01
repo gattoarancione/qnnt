@@ -185,6 +185,15 @@ pub fn setClusterKey(key: []const u8) bool {
     return true;
 }
 
+/// Back to "federation off, no peers, default port": for tests outside this file, which
+/// cannot reach the globals. Only while no node runs.
+pub fn resetForTests() void {
+    std.debug.assert(!qnnt.node_running);
+    cluster_key_len = 0;
+    peer_count = 0;
+    federation_port = default_port;
+}
+
 /// Add a peer to dial.
 ///
 /// `host` is an IPv4 or IPv6 literal, or a hostname -- resolved through libc, so /etc/hosts,

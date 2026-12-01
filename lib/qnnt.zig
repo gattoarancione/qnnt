@@ -5229,6 +5229,10 @@ test {
     // file, so testing it as a root would recompile and re-run the whole suite in a second
     // binary -- and both copies would race for the same test registry port.
     _ = @import("./federation.zig");
+    // The microcontroller core, and its interop test against this library. Here for the
+    // same reason: as roots of their own they would re-run everything above.
+    _ = @import("./mcu.zig");
+    _ = @import("./mcu.test.zig");
 }
 
 test "the directory epoch counts material changes and ignores refresh heartbeats" {

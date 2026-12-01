@@ -592,7 +592,7 @@ Configuration is a compile-time value, not environment variables. The same setti
 
 1. **Split out the protocol code** (done, Dec 1, 2026): `lib/proto/`, holding `fed-entry` format and parse, URIs and NodeId text, used by the host library. No behaviour change, existing tests unchanged.
 2. **Host changes** (done, Dec 1, 2026), backward compatible: `fed-sync-for`, same-origin re-take after the serve window, and the time extension. The time extension covers the gateway's side (`cn=`, the signed `ok`, `fed-time`) and a connecting host's side (measuring the offset to each peer, shown in `peers`). Interop tests with the previous release on both sides, plus tests with injected clock offsets, a tampered signature, and a replayed `ok`.
-3. **The MCU core on the POSIX port:**
+3. **The MCU core on the POSIX port** (done, Dec 1, 2026; see "Phase 3 as built" below):
    - publisher with ring and cursors;
    - federation leaf with time;
    - subscriber with incremental parsing;
@@ -610,6 +610,18 @@ Configuration is a compile-time value, not environment variables. The same setti
    - In parallel, a time-boxed spike on Espressif's QEMU (Ethernet model) and on the Wi-Fi OS-adaptation layer in Zig.
    - Then Wi-Fi, natively or through the ESP-IDF fallback, as the spike decides.
 7. **Later items** as needed: request/reply, patterns, ISR publishing, USB serial, classic ESP32/S3, IPv6.
+
+### Phase 3 as built
+
+- **Where it lives:** `lib/mcu.zig` (root), `lib/mcu/` (node, ring, parser, clock, transport, `ports/posix.zig`), `lib/mcu_c.zig` with `include/qnnt_mcu.h`. The root sits beside `lib/qnnt.zig` because Zig modules cannot import outside their root's directory, and the core shares `lib/proto/`.
+- **Measured on a Cortex-M4** (`zig build mcu-cortex-m4`, `-OReleaseSmall`, the C ABI's default configuration): 18.2 KiB code and constants, 12.5 KiB static RAM, no data section. External symbols are the `__aeabi_mem*` helpers, `__aeabi_uldivmod` and `strlen`, which any C runtime provides. The first build was 31.7 KiB: resetting the node with `self.* = .{}` stored a 13 KiB zero template of it in flash, so resets are now field by field.
+- **Differences from the text above:**
+  - `poll()` takes no argument; the node reads the clock passed in `Options.now_us`, which also timestamps the time exchange.
+  - Message callbacks get the raw bytes of a line (with its newline) or a whole TOLD frame; decoding is the application's, as `Told.decode` does it.
+  - A `latest` subscriber stalled in the middle of a message is let go when the ring needs its space, rather than torn; it reconnects as a host subscriber does.
+  - The clock filters, slews and rejects outliers, but does not estimate the crystal's frequency yet; its error bound assumes 50 ppm of drift instead.
+  - The C ABI holds one node with the default limits (the header's `QNNT_MCU_*` numbers).
+- **Tests:** 43 core tests against a mock transport (ring, parser with fuzzing against `Told.readFrame`, clock, publish policies, the leaf against a scripted gateway with a skewed clock, forged signatures, an older gateway and the `fed-sync-for` fallback), a source check that the core neither allocates nor reaches the OS, a C smoke test of the ABI, and an interop test: a real host node as gateway and an MCU node on the POSIX port, exchanging 100 frames and 20 text messages in order both ways, with the MCU's clock synchronised to the host's within the stated bound. Mutations of the allocator rule, the signature check and the endpoint substitution are each caught.
 
 ## Risks
 

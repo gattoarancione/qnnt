@@ -948,6 +948,66 @@ pub fn build(b: *Build) void {
         test_step.dependOn(&proto_check.step);
     }
 
+    // The microcontroller core (lib/mcu.zig) and its C ABI (lib/mcu_c.zig, qnnt_mcu.h). Its
+    // tests run inside lib/qnnt.zig's binary, next to the interop test against the host
+    // library. What is checked here is what that cannot show:
+    //
+    //   * the core and its C ABI build for a bare-metal Cortex-M4, which is the "no threads,
+    //     no heap, no OS" check -- std.Thread, std.posix and an OS allocator do not compile
+    //     for freestanding, so pulling any of them in fails the build;
+    //   * a C program drives the ABI as a board port would, against an in-memory transport.
+    {
+        const thumb = b.resolveTargetQuery(.{
+            .cpu_arch = .thumb,
+            .os_tag = .freestanding,
+            .abi = .eabihf,
+            .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 },
+        });
+        const mcu_freestanding_mod = b.createModule(.{
+            .root_source_file = b.path("lib/mcu_c.zig"),
+            .target = thumb,
+            .optimize = .ReleaseSmall,
+            // No unwinder on a bare board: unwind tables would only drag in its symbols.
+            .unwind_tables = .none,
+        });
+        mcu_freestanding_mod.addImport("told", b.createModule(.{
+            .root_source_file = told_dep.path("src/told.zig"),
+            .target = thumb,
+            .optimize = .ReleaseSmall,
+        }));
+        const mcu_freestanding = b.addLibrary(.{
+            .linkage = .static,
+            .name = "qnnt_mcu_cortex_m4",
+            .root_module = mcu_freestanding_mod,
+        });
+        test_step.dependOn(&mcu_freestanding.step);
+        const mcu_size_step = b.step("mcu-cortex-m4", "Build the MCU core and C ABI for a bare-metal Cortex-M4");
+        mcu_size_step.dependOn(&b.addInstallArtifact(mcu_freestanding, .{}).step);
+
+        const mcu_c_mod = b.createModule(.{
+            .root_source_file = b.path("lib/mcu_c.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        mcu_c_mod.addImport("told", told_dep.module("told"));
+        const mcu_c_static = b.addLibrary(.{
+            .linkage = .static,
+            .name = "qnnt_mcu",
+            .root_module = mcu_c_mod,
+        });
+        mcu_c_static.installHeader(b.path("include/qnnt_mcu.h"), "qnnt_mcu.h");
+        b.installArtifact(mcu_c_static);
+
+        const smoke_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        smoke_mod.addCSourceFile(.{ .file = b.path("examples/mcu/smoke.c"), .flags = c_flags });
+        smoke_mod.addIncludePath(b.path("include"));
+        smoke_mod.linkLibrary(mcu_c_static);
+        const smoke = b.addExecutable(.{ .name = "mcu-c-smoke", .root_module = smoke_mod });
+        const run_smoke = b.addRunArtifact(smoke);
+        run_smoke.expectExitCode(0);
+        test_step.dependOn(&run_smoke.step);
+    }
+
     // The two LiDAR drivers: pure wire-format logic with no qnnt dependency, and the
     // endianness, offsets and distance units they pin are exactly what drifts. They need
     // their module graph, so they cannot ride the simple loop above.
