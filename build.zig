@@ -1002,12 +1002,12 @@ pub fn build(b: *Build) void {
         // boards/<board>/ and qnnet. `zig build firmware -Dboard=mps2_an386 -Dapp=ping`,
         // run under QEMU by docker/qemu.sh. Not part of `test`: the QEMU runs need colima.
         {
-            const Board = enum { mps2_an386, mps2_an500 };
+            const Board = enum { mps2_an386, mps2_an500, teensy41 };
             const board_opt = b.option(Board, "board", "Firmware board (default mps2_an386)") orelse .mps2_an386;
             const app = b.option([]const u8, "app", "Firmware application in examples/mcu (default ping)") orelse "ping";
             const cpu: *const std.Target.Cpu.Model = switch (board_opt) {
                 .mps2_an386 => &std.Target.arm.cpu.cortex_m4,
-                .mps2_an500 => &std.Target.arm.cpu.cortex_m7,
+                .mps2_an500, .teensy41 => &std.Target.arm.cpu.cortex_m7,
             };
             const fw_target = b.resolveTargetQuery(.{
                 .cpu_arch = .thumb,
@@ -1015,17 +1015,22 @@ pub fn build(b: *Build) void {
                 .abi = .eabihf,
                 .cpu_model = .{ .explicit = cpu },
             });
-            // Both MPS2 images share the UART and LAN9118 addresses: one board package.
-            const board_dir = "boards/mps2_an386";
+            // Both MPS2 images share one board package; Teensy 4.1 has its own.
+            const board_dir = switch (board_opt) {
+                .mps2_an386, .mps2_an500 => "boards/mps2_an386",
+                .teensy41 => "boards/teensy41",
+            };
             const qnnet_mod = b.createModule(.{
                 .root_source_file = b.path("lib/mcu/net/qnnet.zig"),
                 .target = fw_target,
                 .optimize = .ReleaseSmall,
+                .unwind_tables = .none,
             });
             const board_mod = b.createModule(.{
-                .root_source_file = b.path(board_dir ++ "/board.zig"),
+                .root_source_file = b.path(b.fmt("{s}/board.zig", .{board_dir})),
                 .target = fw_target,
                 .optimize = .ReleaseSmall,
+                .unwind_tables = .none,
             });
             const app_mod = b.createModule(.{
                 .root_source_file = b.path(b.fmt("examples/mcu/{s}.zig", .{app})),
@@ -1037,10 +1042,12 @@ pub fn build(b: *Build) void {
             board_config.addOption([]const u8, "name", switch (board_opt) {
                 .mps2_an386 => "mps2-an386",
                 .mps2_an500 => "mps2-an500",
+                .teensy41 => "teensy41",
             });
             board_config.addOption(usize, "eth_base", switch (board_opt) {
                 .mps2_an386 => 0x4020_0000,
                 .mps2_an500 => 0xa000_0000,
+                .teensy41 => 0x402D_8000, // unused: the Teensy package has its own driver
             });
             board_mod.addOptions("board_config", board_config);
             app_mod.addImport("board", board_mod);
@@ -1050,11 +1057,13 @@ pub fn build(b: *Build) void {
                 .root_source_file = b.path("lib/mcu.zig"),
                 .target = fw_target,
                 .optimize = .ReleaseSmall,
+                .unwind_tables = .none,
             });
             fw_mcu_mod.addImport("told", b.createModule(.{
                 .root_source_file = told_dep.path("src/told.zig"),
                 .target = fw_target,
                 .optimize = .ReleaseSmall,
+                .unwind_tables = .none,
             }));
             app_mod.addImport("mcu", fw_mcu_mod);
 
@@ -1079,14 +1088,22 @@ pub fn build(b: *Build) void {
                     .flags = &.{ "-std=gnu99", "-ffreestanding", "-Wno-unused-parameter" },
                 });
             }
+            // Symbols kept in the ELF, for objdump and a debugger; none of them reach a HEX.
+            app_mod.strip = false;
             const fw = b.addExecutable(.{
                 .name = b.fmt("{s}-{s}", .{ @tagName(board_opt), app }),
                 .root_module = app_mod,
             });
-            fw.setLinkerScript(b.path(board_dir ++ "/link.ld"));
+            fw.setLinkerScript(b.path(b.fmt("{s}/link.ld", .{board_dir})));
             fw.entry = .{ .symbol_name = "resetHandler" };
             const install_fw = b.addInstallArtifact(fw, .{ .dest_dir = .{ .override = .{ .custom = "firmware" } } });
-            b.step("firmware", "Build a firmware image into zig-out/firmware").dependOn(&install_fw.step);
+            const fw_step = b.step("firmware", "Build a firmware image into zig-out/firmware");
+            fw_step.dependOn(&install_fw.step);
+            // The Teensy loader takes Intel HEX.
+            if (board_opt == .teensy41) {
+                const hex = b.addObjCopy(fw.getEmittedBin(), .{ .format = .hex });
+                fw_step.dependOn(&b.addInstallFileWithDir(hex.getOutput(), .{ .custom = "firmware" }, b.fmt("teensy41-{s}.hex", .{app})).step);
+            }
 
             // The Linux side of the QEMU scenarios: a qnnt gateway that checks what the
             // firmware sends. Static musl, for the container's architecture.

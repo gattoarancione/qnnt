@@ -36,6 +36,11 @@ jobs:
           zig build firmware -Dboard=mps2_an386 -Dapp=leaf_lwip
           zig build qemu-gateway -Dqemu-arch=x86_64
 
+      - name: Teensy 4.1 images (built only; there is no emulator for the RT1062)
+        run: |
+          for app in blink usb_hello ping leaf; do zig build firmware -Dboard=teensy41 -Dapp=$app; done
+          ls -l zig-out/firmware/teensy41-*.hex
+
       - name: ping, both boards
         run: |
           bash docker/qemu.sh ping --board mps2-an386
