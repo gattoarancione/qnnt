@@ -147,7 +147,7 @@ lwIP stays behind the same transport interface, so the plan never depends on qnn
 - **Scripted segment tests:** each test feeds a qnnet instance a sequence of segments and checks what it sends back, run on the host in the style of packetdrill. They cover the handshake, retransmission timing, fast retransmit, zero window, RST, keepalive, and a FIN from either side.
 - **qnnet against itself and against real stacks:**
   - two qnnet instances on a simulated wire with loss, duplication, reordering and delay;
-  - in QEMU, qnnet against the host's own TCP. On Linux CI that goes over a TAP device, and slirp user networking is the zero-setup option for developers.
+  - in QEMU, qnnet against a real Linux TCP stack, over a TAP device in the colima/Alpine container (see [Running QEMU in colima](#running-qemu-in-colima)), with `netem` injecting loss, reordering, duplication and delay.
 - **Fuzzing** of every input parser: Ethernet, ARP, IPv4, TCP header and options, DHCP.
 - **Conformance against lwIP:** the same qnnt scenarios through both stacks, comparing delivery, throughput and recovery time after injected loss.
 
@@ -333,11 +333,82 @@ QEMU emulates Arm's MPS2 FPGA boards. The AN386 image is a Cortex-M4 with an SMS
 - **Why it comes first:** every scenario in this plan can run in CI on real Thumb code, with nothing on a desk.
 - **Same core as Teensy:** the AN500 image (Cortex-M7, also with LAN9118) is the second CI target, so the Teensy's core architecture is exercised before a Teensy is on the desk.
 - **LAN9118:** a programmed-I/O controller with TX and RX FIFOs and no DMA, the simplest Ethernet device there is to write a driver for. It is the right place to bring qnnet up.
-- **Networking in QEMU:**
-  - *User networking* (slirp) needs no setup: the firmware reaches the host at 10.0.2.2, and `hostfwd` forwards the MCU's publisher ports to the host. That covers the full interop suite against a qnnt node on the host.
-  - *TAP on Linux CI* puts the firmware on a bridge with the runner's own TCP stack, for the qnnet conformance tests. slirp terminates TCP itself, so it is too forgiving for those.
+- **Networking:** QEMU runs in an Alpine container in colima, with the firmware's LAN9118 on a TAP device bridged to real Linux networking. See [Running QEMU in colima](#running-qemu-in-colima).
 - **Limits:** QEMU isn't cycle-accurate, so it gives no performance figures, and its models have no TRNG. Both are left to the boards.
-- **To verify first:** QEMU isn't installed on this Mac yet (Homebrew has 11.1.3). The first step is to boot a minimal Zig image on `mps2-an386` and get one frame through the LAN9118 model.
+
+#### Running QEMU in colima
+
+macOS has no simple TAP device, and QEMU's user networking (slirp) terminates TCP inside QEMU itself, which is too forgiving for testing a TCP stack. So QEMU runs inside a Linux container in colima. There the emulated board sits on a bridge with a real Linux TCP stack, and the same image runs unchanged on Linux CI.
+
+**Checked on this Mac on Dec 1, 2026:**
+- **colima VM:** macOS Virtualization framework, aarch64, kernel 6.8, 4 CPUs, 6 GB. It has `/dev/net/tun`, TUN built in (`CONFIG_TUN=y`), the bridge module loaded, and `netem` available (`CONFIG_NET_SCH_NETEM=m`).
+- **QEMU:** `alpine:3.22` (13.4 MB base) with `apk add qemu-system-arm` gives QEMU 10.0.0, with `mps2-an386` (Cortex-M4) and `mps2-an500` (Cortex-M7).
+- **Networking:** a container run with `--cap-add NET_ADMIN --device /dev/net/tun` created `tap0`, bridged it to `br0`, and QEMU attached the board's built-in LAN9118 to it. `info qtree` shows `lan9118 → netdev n0`, and `info network` shows `n0: type=tap, ifname=tap0`.
+- **Fault injection:** `tc qdisc … netem loss 1% delay 2ms 1ms reorder 5% duplicate 0.5%` applies inside the container.
+- **Debian too:** `debian:trixie-slim` (QEMU 10.0.13) gave the same result. Alpine is chosen for size.
+
+**It joins the existing harnesses in `docker/`.**
+- **colima setup:** `docker/colima.sh` already prepares the VM, its CAN modules and the Docker context for the CAN and federation harnesses. It gains one line: `modprobe bridge sch_netem`.
+  - Like `vcan`, these modules don't survive a VM restart, and the run above may have relied on them being loaded on demand.
+  - TUN is built into the kernel and needs nothing.
+- **Docs and scripts:** `docker/README.md` gets a QEMU section, and the scenarios sit beside `can.sh` and `federation.sh`.
+
+**The image**, `docker/qemu/Dockerfile`:
+
+```dockerfile
+FROM alpine:3.22
+RUN apk add --no-cache qemu-system-arm iproute2 iproute2-tc dnsmasq tcpdump
+COPY run.sh /usr/local/bin/qnnt-qemu
+ENTRYPOINT ["qnnt-qemu"]
+```
+
+**The network inside the container:**
+
+```
+ container (Alpine, NET_ADMIN, /dev/net/tun)
+ ┌──────────────────────────────────────────────────────────────────────┐
+ │  host qnnt nodes (linux-musl builds)       dnsmasq (DHCP for qnnet)  │
+ │  gateway: federation :2223, cluster key    tcpdump -w capture.pcap   │
+ │        │ 192.168.77.1                            │                   │
+ │  ══════╧═════════════════ br0 ═══════════════════╧═════════════      │
+ │        │ tap0  (netem: loss/delay/reorder)   │ tap1                  │
+ │  qemu-system-arm -M mps2-an386          qemu-system-arm -M mps2-an500│
+ │  firmware A (LAN9118, DHCP .10–.50)     firmware B                   │
+ │  UART → container stdout, prefixed [A]  UART → stdout, prefixed [B]  │
+ └──────────────────────────────────────────────────────────────────────┘
+```
+
+**What `run.sh` does, in order:**
+1. **Bridge:** creates `br0` at 192.168.77.1/24, then one TAP device per firmware image, attached to it.
+2. **Faults (optional):** applies any `netem` settings to the TAP devices (`--netem "loss 1% reorder 5%"`).
+3. **DHCP:** starts `dnsmasq` on `br0`, so qnnet's DHCP client is exercised. A `--static` flag skips it.
+4. **Host side:** starts the qnnt nodes the scenario needs: a gateway with federation on 2223 and a test key, and the publishers and subscribers it talks to. They are the normal qnnt programs built for Linux musl by `zig build` on the Mac and mounted from `zig-out/`.
+5. **Firmware:** boots each image with `qemu-system-arm -M <board> -nographic -kernel <elf> -netdev tap,ifname=tapN,script=no,downscript=no -net nic,netdev=n0`. UART output goes to the container's stdout, prefixed with the image's name.
+6. **Capture:** with `--pcap`, records `br0` to `zig-out/qemu/capture.pcap`, which opens in Wireshark on the Mac.
+7. **Result:** waits for the scenario's pass or fail line from the firmware or the host side, and exits with that status.
+
+**How it's run:**
+
+```sh
+zig build qemu -Dboard=mps2_an386 -Dapp=interop            # one firmware against a host gateway
+zig build qemu -Dscenario=mcu-to-mcu                        # an386 publishes, an500 subscribes, via the gateway
+zig build qemu -Dscenario=conformance -Dnetem="loss 1%"     # qnnet's TCP under injected faults
+```
+
+- **What the build step does:** it builds the firmware and the Linux musl host programs for the container's architecture (aarch64 on this Mac, x86_64 on most CI runners), then runs:
+  ```sh
+  docker run --rm --cap-add NET_ADMIN --device /dev/net/tun -v ./zig-out:/work qnnt-qemu …
+  ```
+- **Which Docker:** under colima on macOS, prepared by `docker/colima.sh`, as for the CAN and federation harnesses. A `-Dqemu-net=user` option runs a Homebrew QEMU natively over slirp instead, for a quick boot check with no container.
+- **On CI:** the same image and command. GitHub's hosted Linux runners allow `NET_ADMIN` and `/dev/net/tun` in containers. The image is built for both architectures from the same Dockerfile.
+
+**Why this setup:**
+- **Two firmware images on one bridge** test MCU-to-MCU delivery through a host gateway, the path a real robot with two boards would use.
+- **The real Linux TCP stack** is what qnnet must interoperate with.
+- **`netem`** makes loss, reordering, duplication and delay reproducible, which the qnnet conformance tests need.
+- **The capture** makes any failure inspectable after the fact.
+
+**Still to do:** boot a minimal Zig image on `mps2-an386` in this container and get one frame through the LAN9118 into `br0`. The networking is proven; the firmware side isn't yet.
 
 ### 2. Teensy 4.1
 
@@ -511,7 +582,9 @@ Configuration is a compile-time value, not environment variables. The same setti
   - Federation with an old gateway (no `fed-sync-for`, no time extension).
 - **qnnet on the host, every commit:** the scripted segment tests, two instances over a lossy simulated wire, and fuzzers for every input parser.
 - **Fuzzing of the core's parsers:** the incremental TOLD and line parsers, and the federation line reader, fed arbitrary splits of valid and invalid streams. They must agree byte-for-byte with `Told.readFrame` on the same input.
-- **QEMU, every commit:** firmware for `mps2-an386` and `mps2-an500` running the interop suite against a host qnnt node over slirp. On Linux runners, the qnnet conformance tests run over TAP.
+- **QEMU, every commit:** firmware for `mps2-an386` and `mps2-an500` in the Alpine QEMU container, on a TAP bridge with host qnnt nodes.
+  - It runs the interop suite, MCU-to-MCU delivery through a host gateway, and the qnnet conformance tests under `netem`.
+  - The same container runs locally under colima and on CI.
 - **Static checks:** a build step that fails if the MCU core or qnnet links `std.Thread`, `std.Io.Threaded`, an allocator other than the arena, or anything from `std.posix`.
 - **Boards, before each release:** Teensy 4.1 and ESP32-C6 run the interop suite and the benchmarks against a host. Results go to `bench/`, and any departure from the QEMU results is a bug.
 
@@ -527,7 +600,7 @@ Configuration is a compile-time value, not environment variables. The same setti
    - host interop tests and fuzzers;
    - the static "no threads, no heap" check.
 4. **qnnet and the QEMU board:**
-   - First, prove the toolchain: a minimal Zig image booting on `mps2-an386`, with one frame through the LAN9118 model.
+   - First, prove the toolchain: the `docker/qemu` Alpine image, and a minimal Zig image booting on `mps2-an386` inside it, with one frame through the LAN9118 into `br0`. The container networking is already proven.
    - Then qnnet (ARP, IPv4, ICMP, DHCP, TCP), with its scripted tests and fuzzers on the host.
    - Then the `mps2-an386` and `an500` board support, and the interop suite in QEMU in CI.
    - lwIP as a second transport on the same QEMU board, for the comparison.
@@ -543,7 +616,8 @@ Configuration is a compile-time value, not environment variables. The same setti
 | Risk | Mitigation |
 |---|---|
 | qnnet's TCP takes longer than planned, or misbehaves against some peer stacks | lwIP sits behind the same transport interface from phase 4, so boards can ship on lwIP while qnnet catches up; the conformance tests are run on both |
-| QEMU's LAN9118 model or slirp behaves unlike real hardware | the AN500 and Teensy runs cross-check; TAP on Linux removes slirp from conformance tests |
+| QEMU's LAN9118 model behaves unlike real hardware | the AN500 and Teensy runs cross-check; TAP in the container keeps slirp out of every test, so only the device model is emulated, not the network |
+| colima's VM kernel loses `tun`, `bridge` or `netem` after an upgrade | `run.sh` checks for all three at start and fails with the missing one named; CI runs the same image on a stock Linux kernel |
 | The RT1062's boot and clock setup is fiddly, and a wrong FlexSPI block bricks nothing but boots nothing | the Teensy's bootloader chip always recovers the board; start from known-good register values cross-checked against Teensy's core and NXP's SDK |
 | Espressif's Wi-Fi binaries change their OS-adaptation interface | pin one binary version per release; the ESP-IDF fallback stays available |
 | Zig compiler changes (0.16 → next) break bare-metal builds | board images are built in CI on every commit; `minimum_zig_version` pins as today |
