@@ -1051,8 +1051,10 @@ pub fn build(b: *Build) void {
                 .optimize = .ReleaseSmall,
                 .unwind_tables = .none,
             });
+            // The Teensy's live-update loader is board code with its own image, not an app.
+            const is_loader = board_opt == .teensy41 and std.mem.eql(u8, app, "loader");
             const app_mod = b.createModule(.{
-                .root_source_file = b.path(b.fmt("examples/mcu/{s}.zig", .{app})),
+                .root_source_file = b.path(if (is_loader) "boards/teensy41/loader.zig" else b.fmt("examples/mcu/{s}.zig", .{app})),
                 .target = fw_target,
                 .optimize = .ReleaseSmall,
                 .unwind_tables = .none,
@@ -1068,12 +1070,21 @@ pub fn build(b: *Build) void {
                 .mps2_an500 => 0xa000_0000,
                 .teensy41 => 0x402D_8000, // unused: the Teensy package has its own driver
             });
+            // A slot image for the live update (Teensy): booted by the loader, linked into RAM.
+            const slot = b.option(bool, "slot", "Build a live-update slot image, booted by the loader (teensy41)") orelse false;
+            board_config.addOption(bool, "slot", slot);
             board_mod.addOptions("board_config", board_config);
             // Network settings for apps that join a gateway: its address, and a static
             // address to fall back on where nothing answers DHCP (a bench network).
             const app_config = b.addOptions();
             app_config.addOption([]const u8, "gateway", b.option([]const u8, "gateway", "Gateway address for firmware apps (default 192.168.77.1)") orelse "192.168.77.1");
             app_config.addOption([]const u8, "static_ip", b.option([]const u8, "static-ip", "Static address when no DHCP answers (default: wait for DHCP)") orelse "");
+            // For update_leaf, the live update on a board.
+            app_config.addOption(u64, "fw_version", b.option(u64, "fw-version", "Firmware version, for update_leaf (default 1)") orelse 1);
+            app_config.addOption([]const u8, "update_pubkey", b.option([]const u8, "update-pubkey", "Public key update_leaf trusts, hex from qnnt-image keygen") orelse "");
+            app_config.addOption([]const u8, "cluster_key", b.option([]const u8, "cluster-key", "Federation key for update_leaf (default qemu-federation-key)") orelse "qemu-federation-key");
+            app_config.addOption([]const u8, "node_name", b.option([]const u8, "node-name", "Topic prefix for update_leaf's update topics (default teensy41)") orelse "teensy41");
+            app_config.addOption([]const u8, "misbehave", b.option([]const u8, "misbehave", "update_leaf: none, hang or no-confirm, to see a rollback") orelse "none");
             app_mod.addImport("board", board_mod);
             app_mod.addOptions("app_config", app_config);
             app_mod.addImport("qnnet", qnnet_mod);
@@ -1116,16 +1127,25 @@ pub fn build(b: *Build) void {
             // Symbols kept in the ELF, for objdump and a debugger; none of them reach a HEX.
             app_mod.strip = false;
             const fw = b.addExecutable(.{
-                .name = b.fmt("{s}-{s}", .{ @tagName(board_opt), app }),
+                .name = b.fmt("{s}-{s}{s}", .{ @tagName(board_opt), app, if (slot) "-slot" else "" }),
                 .root_module = app_mod,
             });
-            fw.setLinkerScript(b.path(b.fmt("{s}/link.ld", .{board_dir})));
-            fw.entry = .{ .symbol_name = "resetHandler" };
+            if (is_loader) {
+                fw.setLinkerScript(b.path("boards/teensy41/link_loader.ld"));
+                fw.entry = .{ .symbol_name = "loaderReset" };
+            } else if (slot) {
+                // Signed into a slot image by qnnt-image (`make --elf`); no HEX of its own.
+                fw.setLinkerScript(b.path(b.fmt("{s}/link_slot.ld", .{board_dir})));
+                fw.entry = .{ .symbol_name = "slotReset" };
+            } else {
+                fw.setLinkerScript(b.path(b.fmt("{s}/link.ld", .{board_dir})));
+                fw.entry = .{ .symbol_name = "resetHandler" };
+            }
             const install_fw = b.addInstallArtifact(fw, .{ .dest_dir = .{ .override = .{ .custom = "firmware" } } });
             const fw_step = b.step("firmware", "Build a firmware image into zig-out/firmware");
             fw_step.dependOn(&install_fw.step);
             // The Teensy loader takes Intel HEX.
-            if (board_opt == .teensy41) {
+            if (board_opt == .teensy41 and !slot) {
                 const hex = b.addObjCopy(fw.getEmittedBin(), .{ .format = .hex });
                 fw_step.dependOn(&b.addInstallFileWithDir(hex.getOutput(), .{ .custom = "firmware" }, b.fmt("teensy41-{s}.hex", .{app})).step);
             }

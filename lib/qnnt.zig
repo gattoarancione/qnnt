@@ -401,6 +401,17 @@ fn untrackSocketFor(token: *TopicToken, socket: net.Socket) void {
     }
 }
 
+/// Break this node's subscriptions to `topic`, so each re-resolves and dials whatever the
+/// directory now says: federation calls it when a remote publisher has moved. Costs a
+/// reconnect at most -- a subscriber that was already dialling just carries on.
+pub fn breakSubscriptionsTo(topic: []const u8) void {
+    topic_tokens_mutex.lockUncancelable(io);
+    defer topic_tokens_mutex.unlock(io);
+    for (topic_tokens.items) |token| {
+        if (token.kind == .subscriber and std.mem.eql(u8, token.topic, topic)) breakTopicSockets(token);
+    }
+}
+
 /// Break the blocking calls this token's workers are in. Held under the token's lock for
 /// the reason `breakLiveSockets` is: a worker untracks before it closes, so an entry seen
 /// under the lock is still open and its handle cannot have been reused.

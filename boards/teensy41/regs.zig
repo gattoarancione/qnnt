@@ -164,3 +164,58 @@ pub const ENET_MRBR = enet + 0x188;
 pub const ENET_RSFL = enet + 0x190;
 pub const ENET_TACC = enet + 0x1C0;
 pub const ENET_RACC = enet + 0x1C4;
+
+// Live update: system reset, data cache maintenance, the watchdog, and FlexSPI IP commands.
+pub const SCB_AIRCR = 0xE000ED0C;
+pub const AIRCR_SYSRESETREQ: u32 = 0x05FA0004;
+pub const DCIMVAC = 0xE000EF5C; // invalidate one data cache line by address
+pub const CCGR3 = ccm + 0x074;
+
+pub fn reg16(addr: usize) *volatile u16 {
+    return @ptrFromInt(addr);
+}
+pub const wdog1 = 0x400B8000;
+pub const WDOG1_WCR = wdog1 + 0x0; // 16-bit
+pub const WDOG1_WSR = wdog1 + 0x2;
+pub const WDOG1_WRSR = wdog1 + 0x4;
+pub const WDOG1_WMCR = wdog1 + 0x8;
+pub const WDOG_WCR_WDBG: u16 = 1 << 1; // suspended while the debugger (the bootloader) halts the core
+pub const WDOG_WCR_WDE: u16 = 1 << 2;
+pub const WDOG_WCR_SRS: u16 = 1 << 4; // 1: no software reset
+pub const WDOG_WCR_WDA: u16 = 1 << 5; // 1: no WDOG_B assertion
+pub fn WDOG_WCR_WT(half_seconds: u16) u16 {
+    return (half_seconds - 1) << 8;
+}
+
+pub const flexspi = 0x402A8000;
+pub const FLEXSPI_MCR0 = flexspi + 0x000;
+pub const FLEXSPI_INTR = flexspi + 0x014;
+pub const FLEXSPI_LUTKEY = flexspi + 0x018;
+pub const FLEXSPI_LUTCR = flexspi + 0x01C;
+pub const FLEXSPI_IPCR0 = flexspi + 0x0A0;
+pub const FLEXSPI_IPCR1 = flexspi + 0x0A4;
+pub const FLEXSPI_IPCMD = flexspi + 0x0B0;
+pub const FLEXSPI_IPRXFCR = flexspi + 0x0B8;
+pub const FLEXSPI_IPTXFCR = flexspi + 0x0BC;
+pub const FLEXSPI_RFDR0 = flexspi + 0x100;
+pub const FLEXSPI_TFDR0 = flexspi + 0x180;
+pub const FLEXSPI_LUT60 = flexspi + 0x2F0;
+pub const FLEXSPI_MCR0_SWRESET: u32 = 1 << 0;
+pub const FLEXSPI_INTR_IPCMDDONE: u32 = 1 << 0;
+pub const FLEXSPI_INTR_IPTXWE: u32 = 1 << 6;
+pub const FLEXSPI_LUTKEY_VALUE: u32 = 0x5AF05AF0;
+pub const FLEXSPI_LUTCR_UNLOCK: u32 = 1 << 1;
+pub fn FLEXSPI_IPCR1_ISEQID(n: u32) u32 {
+    return (n & 0xF) << 16;
+}
+pub const FLEXSPI_IPCMD_TRG: u32 = 1 << 0;
+pub const FLEXSPI_IPRXFCR_CLRIPRXF: u32 = 1 << 0;
+pub const FLEXSPI_IPTXFCR_CLRIPTXF: u32 = 1 << 0;
+/// One LUT instruction: opcode, pad count (0: one pad, 2: four), operand.
+pub fn lut(opcode: u32, pads: u32, operand: u32) u32 {
+    return ((opcode & 0x3F) << 10) | ((pads & 3) << 8) | (operand & 0xFF);
+}
+pub const LUT_CMD_SDR = 0x01;
+pub const LUT_RADDR_SDR = 0x02;
+pub const LUT_WRITE_SDR = 0x08;
+pub const LUT_READ_SDR = 0x09;

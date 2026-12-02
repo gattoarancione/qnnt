@@ -246,21 +246,28 @@ const parseFedEntry = proto.FedEntry.parseFields;
 /// things that poll for CHANGE -- a pattern subscription, a standby's mirror -- quietly
 /// never see it.
 fn applyRemoteEntry(entry: RemoteEntry, observed_host: []const u8) !bool {
-    const changed = try applyRemoteEntryLocked(entry, observed_host);
+    const outcome = try applyRemoteEntryLocked(entry, observed_host);
     // Outside the lock. It only bumps a counter today, but the directory mutex is the one
     // lock everything here contends for and nothing that can be done outside it should be
     // done inside it.
-    if (changed) qnnt.bumpDirectoryEpoch();
-    return changed;
+    if (outcome != .unchanged) qnnt.bumpDirectoryEpoch();
+    // The topic's publisher is somewhere else now. A publisher that restarts cleanly has
+    // closed its connections, so this node's subscribers are already re-resolving; one that
+    // rebooted -- a microcontroller after a reset, a host after a power cut -- never said
+    // so, and a subscriber blocked reading a half-open connection would wait for ever.
+    if (outcome == .moved) qnnt.breakSubscriptionsTo(entry.topic);
+    return outcome != .unchanged;
 }
 
-fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !bool {
+const Outcome = enum { unchanged, changed, moved };
+
+fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !Outcome {
     // Never take our own entries back from a peer: we are authoritative for them, and
     // accepting them would let a stale copy overwrite the live one.
-    if (std.mem.eql(u8, &entry.origin, &qnnt.node_id)) return false;
+    if (std.mem.eql(u8, &entry.origin, &qnnt.node_id)) return .unchanged;
 
     const host = if (entry.host.len == 0) observed_host else entry.host;
-    var endpoint = resolve.parseLiteral(host, entry.port) catch return false;
+    var endpoint = resolve.parseLiteral(host, entry.port) catch return .unchanged;
     endpoint.setPort(entry.port);
 
     const now_us: u64 = @intCast(qnnt.nowMicrosFn());
@@ -294,10 +301,11 @@ fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !bool {
         // peer list with placeholders. Detail stays with the host that owns it and is
         // fetched on demand, rather than multiplying every sync by the subscriber count.
         try setRemoteSubCount(gop.value_ptr, entry.subs, endpoint);
-        return true;
+        return .changed;
     }
 
     const held = gop.value_ptr;
+    const moved = !std.meta.eql(held.endpoint, endpoint);
 
     // Same origin: accept only a newer version. Comparing versions from one origin is
     // safe whatever the clock skew between hosts, and it is also what stops an update
@@ -312,14 +320,14 @@ fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !bool {
     // renew a dead publisher's lease hop after hop, which is what expiry exists to end.
     if (std.mem.eql(u8, &held.origin, &entry.origin)) {
         const restarted = entry.version < held.version and !entryIsServable(held, now_us);
-        if (entry.version <= held.version and !restarted) return false;
+        if (entry.version <= held.version and !restarted) return .unchanged;
         held.endpoint = endpoint;
         held.version = entry.version;
         held.last_us = now_us;
         held.learned_us = now_us;
         held.kind = entry.kind;
         try setRemoteSubCount(held, entry.subs, endpoint);
-        return true;
+        return if (moved) .moved else .changed;
     }
 
     // A different origin already holds this topic. First registration wins -- but only
@@ -339,13 +347,13 @@ fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !bool {
         held.local = false;
         held.kind = entry.kind;
         try setRemoteSubCount(held, entry.subs, endpoint);
-        return true;
+        return if (moved) .moved else .changed;
     }
 
     // Both are live: first wins, and the clash is recorded so `list` shows it rather than
     // silently hiding a publisher.
     held.conflict_us = now_us;
-    return false;
+    return .unchanged;
 }
 
 // The count is all that federates, so the list is filled with placeholders carrying the

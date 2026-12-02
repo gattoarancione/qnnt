@@ -17,7 +17,7 @@ C enters only where it can't be avoided, as with Espressif's Wi-Fi firmware, and
 **Targets, in order:**
 1. **A Cortex-M that QEMU emulates** (`mps2-an386`, Cortex-M4, with LAN9118 Ethernet), so every scenario runs in CI without hardware.
 2. **Teensy 4.1**, an i.MX RT1062 Cortex-M7 with on-chip Ethernet and hardware timestamps.
-3. **Live update on the Teensy:** new firmware delivered over qnnt while the node runs, written to a spare slot in flash, verified, signed, switched to with one reboot, and rolled back by itself if it does not come up healthy.
+3. **Live update on the Teensy** (done, Dec 2, 2026): new firmware delivered over qnnt while the node runs, written to a spare slot in flash, verified, signed, switched to with one reboot, and rolled back by itself if it does not come up healthy.
 
 Espressif's boards -- the ESP32-S3 first, then the ESP32-C6 -- are among the later items.
 
@@ -777,7 +777,16 @@ Then the update over the bus, end to end on the host:
 - **With the tools as separate processes:** 450 kB written and verified in 1.0 s, the simulated board rebooted on trial and confirmed; an image signed with another key refused (`bad_signature`), an older version refused (`downgrade`).
 - The state message now says whether the running firmware is on trial, which is how `qnnt-flash` tells confirmed from pending. Waiting matters when `qnnt-flash` is the gateway: the node proves itself healthy by joining it, so a tool that left at the reboot would leave the trial to roll back.
 
-Next: the Teensy -- stage 1 (the loader in its own flash region, `boot.choose`, then jump), FlexSPI erase and program from ITCM, the watchdog, a `qnnt-image` path from ELF to slot, and an update and a rollback on the board.
+Then the Teensy, Dec 2, 2026 -- the live update on the board, update and rollback both (details in boards/teensy41/README.md, "Live update"):
+
+- **Loader** (`boards/teensy41/loader.zig`): the ROM's image, 18 KiB; runs from OCRAM, `boot.choose`, FlexRAM split 256/256 KiB, the slot copied into ITCM and DTCM, a handoff record at the top of OCRAM, WDOG1 at 8 s (paused under the bootloader), jump.
+- **Slot firmware** (`-Dslot`, `link_slot.ld`): nothing linked to flash, so flash is programmed in the background while the node runs (`flexspi.zig`: PJRC's sequences, start and poll). The image is the same whichever slot it is written to.
+- **`qnnt-image make --elf`** splits a slot firmware's ELF into code (ITCM) and data (DTCM) and refuses anything else; **`qnnt-image hex`** makes the factory HEX, loader plus slot A.
+- **`update_leaf`**: the leaf with the update service; `-Dmisbehave=hang|no-confirm` for rollbacks.
+- **On the board:** v1 → v2 → v3 over the bus, 83 kB in 0.9-1.0 s each, each confirmed and reported by `qnnt-flash`; v4 that hangs reset by the watchdog three times, then the loader back on v3 by itself, and `qnnt-flash` reporting the rollback.
+- **Two bugs the board found:** the loader's code, copied into OCRAM, was still in the data cache when the core fetched it (now cleaned, and the instruction cache invalidated); and a host subscriber stayed on a half-open connection to the rebooted board for ever -- federation now breaks subscriptions to a topic whose remote publisher moved, and the end-to-end test leaks the simulated board's sockets on reset to keep it covered.
+
+Phase 6 is done. Left for later: the update as request/reply once the node has it, delta images, encrypting images, and a key rotation story (the public key is compiled into the firmware today; a new one comes with an update signed by the old).
 
 ## Risks
 

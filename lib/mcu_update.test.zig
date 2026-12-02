@@ -80,6 +80,11 @@ var node: Node = undefined;
 var updater_state: U = undefined;
 var service: Service = undefined;
 
+/// A board that resets says nothing to its peers: its connections are left open here, as a
+/// rebooted microcontroller leaves them half-open on the host, and freed only at the end.
+var dead_ports: [8]PosixPort(16) = undefined;
+var dead_count: usize = 0;
+
 const BootResult = struct { version: u64, trial: bool, reset: bool, confirmed: bool };
 
 /// One boot of the simulated board: choose, run the node and the update service, and the
@@ -87,8 +92,9 @@ const BootResult = struct { version: u64, trial: bool, reset: bool, confirmed: b
 /// runs out.
 fn runBoot(ff: *mcu.FileFlash, img: ?[]const u8, auto_confirm: bool, seconds: u64, until: *const fn () bool) !BootResult {
     const choice = try update.boot.choose(ff.flash(), layout);
-    var port: PosixPort(16) = .{};
-    defer port.deinit();
+    const port = &dead_ports[dead_count];
+    port.* = .{};
+    dead_count += 1;
     try node.init(.{
         .node_id = node_id,
         .gateway_host = "127.0.0.1",
@@ -168,6 +174,7 @@ test "an MCU node takes an update over the bus, confirms it, and rolls back one 
     defer Q.deinit();
     try testing.expect(Q.runPublisher("dev/update", null, null, null));
     try testing.expect(Q.subscribeFrames("dev/update/state", onState, null));
+    defer for (dead_ports[0..dead_count]) |*p| p.deinit();
 
     var path_buf: [96]u8 = undefined;
     const path = try std.fmt.bufPrintZ(&path_buf, "/tmp/qnnt-update-test-{d}.flash", .{std.c.getpid()});

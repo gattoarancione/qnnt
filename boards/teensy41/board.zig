@@ -5,10 +5,15 @@
 //! `nowUs`, `idle`, `uart.print` (here the USB serial port), `eth` (the on-chip Ethernet
 //! with its DP83825I PHY), `uniqueId`, `startup`, `panic`.
 //!
-//! NOT YET RUN ON HARDWARE. Written against PJRC's Teensy core (teensy4/: bootdata.c,
-//! startup.c, clockspeed.c, usb.c, imxrt.h) for the values and sequences, and, for the
-//! Ethernet pins and PHY bring-up, the board facts QNEthernet's driver relies on. See
-//! boards/teensy41/README.md for the bring-up order: blink, then USB serial, then Ethernet.
+//! Written against PJRC's Teensy core (teensy4/: bootdata.c, startup.c, clockspeed.c,
+//! usb.c, imxrt.h) for the values and sequences, and, for the Ethernet pins and PHY
+//! bring-up, the board facts QNEthernet's driver relies on; run on a Teensy 4.1. See
+//! boards/teensy41/README.md.
+//!
+//! Two ways to build a firmware. The default is a whole flash image, booted by the ROM.
+//! With `-Dslot`, it is a slot image for the live update: booted by the loader
+//! (loader.zig), linked entirely into ITCM and DTCM so it never runs from flash, which is
+//! what lets it program flash in the background.
 
 const std = @import("std");
 const root = @import("root");
@@ -16,6 +21,8 @@ const r = @import("regs.zig");
 const reg = r.reg;
 pub const usb = @import("usb.zig");
 const Enet = @import("enet.zig").Enet;
+const board_config = @import("board_config");
+pub const slot_mode = board_config.slot;
 
 pub const name = "teensy41";
 pub const cpu_hz: u32 = 600_000_000;
@@ -36,13 +43,13 @@ extern var _ebss: u32;
 
 /// The boot data: where the image starts, how long it is (a linker symbol whose address is
 /// the length), no plugin.
-export const boot_data linksection(".bootdata") = [3]?*const anyopaque{ @ptrFromInt(0x6000_0000), &_flashimagelen, null };
+const boot_data linksection(".bootdata") = [3]?*const anyopaque{ @ptrFromInt(0x6000_0000), &_flashimagelen, null };
 
 /// Room for a HAB signature, which also marks the end of the image.
-export const hab_csf linksection(".csf") = @as([768]u32, @splat(0));
+const hab_csf linksection(".csf") = @as([768]u32, @splat(0));
 
 /// The image vector table the ROM looks for at 0x60001000.
-export const ivt linksection(".ivt") = [8]?*const anyopaque{
+const ivt linksection(".ivt") = [8]?*const anyopaque{
     @ptrFromInt(0x432000D1), // tag 0xD1, length 0x20, version 0x43
     @ptrCast(&resetHandler),
     null, // reserved
@@ -53,32 +60,53 @@ export const ivt linksection(".ivt") = [8]?*const anyopaque{
     null,
 };
 
-/// FlexSPI NOR configuration for the Teensy 4.1's 8 MiB QSPI flash, word for word as
-/// PJRC's bootdata.c gives it: quad I/O fast read (0xEB) at 60 MHz.
-export const flexspi_config linksection(".flashconfig") = blk: {
-    var c = [_]u32{0} ** 128;
-    c[0] = 0x42464346; // "FCFB"
-    c[1] = 0x56010000; // version 1.1.0
-    c[3] = 0x00020101; // column address width, data setup/hold, read sample clock source
-    c[17] = 0x01060401; // LUT custom sequence, 60 MHz serial clock, quad pads, NOR
-    c[20] = 0x00800000; // flash A1 size: 8 MiB
-    c[32] = 0x0A1804EB; // LUT[0]: CMD_SDR 0xEB, RADDR_SDR 24 bits on 4 pads
-    c[33] = 0x32041EFF; // LUT[1]: MODE8_SDR 0xFF, DUMMY_SDR 4
-    c[34] = 0x00002601; // LUT[2]: READ_SDR
-    c[112] = 256; // page size
-    c[113] = 4096; // sector size
-    c[114] = 1; // IP command serial clock
-    c[116] = 0x00010000; // block size
-    break :blk c;
-};
+/// FlexSPI NOR configuration for the flash, as the ROM reads it (boot_headers.zig).
+const flexspi_config linksection(".flashconfig") = @import("boot_headers.zig").flexspi_config;
 
 /// Referenced by the application so these are compiled at all; see boards/mps2_an386.
-pub const startup = .{ &ivt, &boot_data, &flexspi_config, &hab_csf, &vector_table, &resetHandler };
+pub const startup = if (slot_mode) .{ &vector_table, &slotReset } else .{ &ivt, &boot_data, &flexspi_config, &hab_csf, &vector_table, &resetHandler };
+
+// A whole flash image carries the ROM's headers and the copying reset handler; a slot image
+// carries neither -- the loader owns the start of flash, and has copied the slot into place.
+comptime {
+    if (slot_mode) {
+        @export(&slotReset, .{ .name = "slotReset" });
+    } else {
+        @export(&boot_data, .{ .name = "boot_data" });
+        @export(&hab_csf, .{ .name = "hab_csf" });
+        @export(&ivt, .{ .name = "ivt" });
+        @export(&flexspi_config, .{ .name = "flexspi_config" });
+        @export(&resetHandler, .{ .name = "resetHandler" });
+    }
+}
+
+/// A slot image's entry, jumped to by the loader with the code and data already in ITCM and
+/// DTCM and FlexRAM split for them: take the stack, clear .bss, go on.
+fn slotReset() callconv(.naked) noreturn {
+    asm volatile (
+        \\ ldr r0, =_estack
+        \\ mov sp, r0
+        \\ ldr r0, =_sbss
+        \\ ldr r2, =_ebss
+        \\ movs r3, #0
+        \\1:
+        \\ cmp r0, r2
+        \\ bhs 2f
+        \\ str r3, [r0], #4
+        \\ b 1b
+        \\2:
+        \\ dsb
+        \\ isb
+        \\ ldr r0, =start2
+        \\ bx r0
+        \\ .ltorg
+    );
+}
 
 /// Runs from flash: split FlexRAM between ITCM and DTCM, take the stack, copy the code
 /// and data into place, clear .bss, and go on in ITCM. Assembly, because until it is done
 /// there is no RAM to run anything else in.
-export fn resetHandler() linksection(".startup") callconv(.naked) noreturn {
+fn resetHandler() linksection(".startup") callconv(.naked) noreturn {
     asm volatile (
         \\ ldr r0, =0x400AC044
         \\ ldr r1, =_flexram_bank_config
@@ -139,11 +167,16 @@ fn defaultHandler() callconv(.c) void {
 export const vector_table align(1024) linksection(".vectors") = blk: {
     var t: [16 + 160]?*const anyopaque = @splat(@ptrCast(&defaultHandler));
     t[0] = &_estack;
-    t[1] = @ptrCast(&resetHandler);
+    t[1] = if (slot_mode) @ptrCast(&slotReset) else @ptrCast(&resetHandler);
     break :blk t;
 };
 
 export fn start2() callconv(.c) noreturn {
+    // What the loader chose, read before the caches come on (it wrote with them off).
+    if (slot_mode) {
+        const h: *const volatile Handoff = @ptrFromInt(handoff_addr);
+        booted_from = h.*;
+    }
     reg(r.SCB_CPACR).* = 0x00F00000; // the FPU: the build is hard-float
     asm volatile ("dsb\nisb");
     reg(r.SCB_VTOR).* = @intFromPtr(&vector_table);
@@ -341,11 +374,58 @@ pub fn nowUs() u64 {
     return gpt_high | cnt;
 }
 
-/// Service the USB serial port. Called every loop iteration; the core spins rather than
-/// sleeping until an interrupt-driven USB path exists.
+/// Service the USB serial port, and feed the watchdog the loader starts. Called every loop
+/// iteration; the core spins rather than sleeping until an interrupt-driven USB path exists.
 pub fn idle() void {
     usb.poll(nowUs());
+    feedWatchdog();
 }
+
+/// Harmless when the watchdog is off, as it is in a whole flash image.
+pub fn feedWatchdog() void {
+    r.reg16(r.WDOG1_WSR).* = 0x5555;
+    r.reg16(r.WDOG1_WSR).* = 0xAAAA;
+}
+
+/// A full system reset: the ROM runs again, and with it the loader.
+pub fn reset() noreturn {
+    asm volatile ("dsb");
+    reg(r.SCB_AIRCR).* = r.AIRCR_SYSRESETREQ;
+    while (true) {}
+}
+
+// ------------------------------------------------------------------ live update
+
+/// What the loader leaves at the top of OCRAM for the slot it boots. Shared with loader.zig.
+pub const Handoff = extern struct {
+    magic: u32,
+    slot: u32,
+    trial: u32,
+    rolled_back_from_lo: u32,
+    rolled_back_from_hi: u32,
+
+    pub const expected: u32 = 0x444C4E51; // "QNLD"
+
+    pub fn rolledBackFrom(h: Handoff) u64 {
+        return (@as(u64, h.rolled_back_from_hi) << 32) | h.rolled_back_from_lo;
+    }
+};
+pub const handoff_addr: usize = 0x2027_FFC0;
+var booted_from: Handoff = .{ .magic = 0, .slot = 0, .trial = 0, .rolled_back_from_lo = 0, .rolled_back_from_hi = 0 };
+
+/// The flash and its layout, for a slot firmware's updater; see loader.zig.
+pub const update = struct {
+    pub const flash = @import("flexspi.zig");
+    pub const table_copies = [2]u32{ 0x1_0000, 0x1_1000 };
+    pub const slots = [2]u32{ 0x2_0000, 0x32_0000 };
+    pub const slot_capacity: u32 = 0x30_0000;
+
+    /// The loader's choice for this boot, or null when not booted by it.
+    pub fn booted() ?Handoff {
+        if (!slot_mode or booted_from.magic != Handoff.expected) return null;
+        return booted_from;
+    }
+};
 
 // ------------------------------------------------------------------ LED, pin 13
 
