@@ -93,6 +93,13 @@ pub fn PosixPort(comptime max_slots: u8) type {
             if (flags < 0) return false;
             if (std.c.fcntl(fd, posix.F.SETFL, flags | @as(c_int, @bitCast(posix.O{ .NONBLOCK = true }))) < 0) return false;
             _ = std.c.fcntl(fd, posix.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+            // Nagle off, as on qnnet and lwIP: a leaf's frames are small and timely, and Nagle
+            // would hold each one until the last was acknowledged, which a receiver that
+            // delays its ACKs makes up to 40 ms. Inherited by accepted sockets; a no-op on a
+            // listener otherwise.
+            const nodelay: c_int = 1;
+            const tcp_nodelay = 1; // TCP_NODELAY, the same on Linux and the BSDs
+            _ = std.c.setsockopt(fd, std.c.IPPROTO.TCP, tcp_nodelay, &nodelay, @sizeOf(c_int));
             // A write to a peer that has gone must be an error, not a signal that kills us.
             if (comptime @hasDecl(posix.SO, "NOSIGPIPE")) {
                 const one: c_int = 1;
