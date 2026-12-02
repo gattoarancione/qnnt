@@ -1432,6 +1432,12 @@ pub const Qnnt = struct {
     pub const setCoalesce = &setCoalesceFn;
     pub const coalesce = &coalesceFn;
 
+    /// Delayed ACKs on subscribers' TCP connections (Linux), for a gateway whose
+    /// publishers have Nagle off, such as MCU leaves; off by default. Before `run()`.
+    /// See `delayAcks`.
+    pub const setDelayedAcks = &setDelayedAcksFn;
+    pub const delayedAcks = &delayedAcksFn;
+
     /// Stack for the threads that serve one connection or request and exit; see
     /// `spawnHandler`. 0 (the default) is std.Thread's 16 MiB. Before `run()`.
     pub const setHandlerStackBytes = &setHandlerStackBytesFn;
@@ -3413,6 +3419,40 @@ pub fn coalesceFn() bool {
     return coalesce_enabled.load(.monotonic);
 }
 
+var delayed_acks_enabled = std.atomic.Value(bool).init(false);
+
+/// Delayed ACKs on a subscriber's TCP connections (Linux); off by default. Refused once
+/// the node runs. See `delayAcks`.
+pub fn setDelayedAcksFn(enabled: bool) bool {
+    if (node_running) return false;
+    delayed_acks_enabled.store(enabled, .monotonic);
+    return true;
+}
+
+pub fn delayedAcksFn() bool {
+    return delayed_acks_enabled.load(.monotonic);
+}
+
+/// Linux ACKs a small pushed segment at once when the reader drains it, so a stream of
+/// small messages costs the subscriber an ACK packet for each one it receives. Leaving
+/// quick-ACK mode lets the kernel delay them: measured on a single-core i.MX6UL taking
+/// 300 messages a second from three MCU leaves, it sent half as many ACKs and the board's
+/// CPU for the bus fell from 11.6-12.0% to 10.4-10.9%. The kernel drops back into
+/// quick-ACK on its own, so this is re-armed whenever the read buffer runs dry, before
+/// the next blocking read.
+///
+/// Off by default: a publisher with Nagle on -- qnnt's own host publishers keep it, for
+/// the loopback batching `publisherSchedule` describes -- holds each small write until
+/// the last is ACKed, so delayed ACKs would add up to 40 ms to its messages. For a
+/// gateway whose publishers have Nagle off, as the MCU ports (qnnet, lwIP, POSIX) do.
+fn delayAcks(handle: net.Socket.Handle) void {
+    if (comptime @import("builtin").os.tag != .linux) return;
+    if (!delayed_acks_enabled.load(.monotonic)) return;
+    const off: c_int = 0;
+    const tcp_quickack = 12; // linux/tcp.h
+    _ = std.c.setsockopt(handle, std.c.IPPROTO.TCP, tcp_quickack, &off, @sizeOf(c_int));
+}
+
 fn flushBatch(topic: []const u8, batch: *std.ArrayList(u8), batched: *u64) void {
     if (batched.* == 0) return;
     deliver(topic, batch.items, batched.*) catch |err| {
@@ -3808,6 +3848,7 @@ fn subscribeLoop(token: *TopicToken, handler: Qnnt.MessageHandler, context: ?*an
             const msg = reader.interface.takeDelimiterInclusive('\n') catch break;
             subTouch(topic);
             handler(topic, msg, context); // delivered on this thread; msg valid only for the call
+            if (!dialed.local and reader.interface.bufferedLen() == 0) delayAcks(stream.socket.handle);
         }
 
         subMark(topic, false);
@@ -4136,6 +4177,7 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
             };
             subTouch(topic);
             handler(topic, frame, context);
+            if (!dialed.local and reader.interface.bufferedLen() == 0) delayAcks(stream.socket.handle);
         }
 
         subMark(topic, false);

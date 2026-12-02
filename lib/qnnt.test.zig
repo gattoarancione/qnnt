@@ -1711,6 +1711,16 @@ test "coalesced messages arrive whole, once each and in order" {
     try testing.expect(!qnnt.setCoalesce(false));
 }
 
+test "delayed ACKs are off by default and a pre-start knob" {
+    try testing.expect(!qnnt.delayedAcks());
+    try testing.expect(qnnt.setDelayedAcks(true));
+    defer _ = qnnt.setDelayedAcks(false);
+    try startNode();
+    defer qnnt.deinit();
+    try testing.expect(qnnt.delayedAcks());
+    try testing.expect(!qnnt.setDelayedAcks(false));
+}
+
 test "with coalescing off the stream is just as whole" {
     try testing.expect(qnnt.setCoalesce(false));
     defer _ = qnnt.setCoalesce(true);
