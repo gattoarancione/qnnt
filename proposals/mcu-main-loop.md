@@ -17,7 +17,9 @@ C enters only where it can't be avoided, as with Espressif's Wi-Fi firmware, and
 **Targets, in order:**
 1. **A Cortex-M that QEMU emulates** (`mps2-an386`, Cortex-M4, with LAN9118 Ethernet), so every scenario runs in CI without hardware.
 2. **Teensy 4.1**, an i.MX RT1062 Cortex-M7 with on-chip Ethernet and hardware timestamps.
-3. **ESP32**, the RISC-V variants natively, starting wired and then on Wi-Fi.
+3. **Live update on the Teensy:** new firmware delivered over qnnt while the node runs, written to a spare slot in flash, verified, signed, switched to with one reboot, and rolled back by itself if it does not come up healthy.
+
+Espressif's boards -- the ESP32-S3 first, then the ESP32-C6 -- are among the later items.
 
 Hosts need no change to work with an MCU node. Three small, backward-compatible host changes make it better:
 - a filtered federation sync, so the MCU doesn't download the whole directory every 5 s;
@@ -93,7 +95,7 @@ Zig 0.16 can't generate code for **Xtensa** (classic ESP32, ESP32-S3): it report
         │ tx(frame) · rx(frame) · link · mac · hw timestamps
  ┌──────┴──────────────────────────────────────────────────────────────────────┐
  │ boards/: startup.zig · link.ld · clocks · NIC driver · timer · TRNG · UART  │
- │   mps2_an386 (LAN9118) · teensy41 (ENET + DP83825I) · esp32c6 (W5500, Wi-Fi)│
+ │   mps2_an386 (LAN9118) · teensy41 (ENET + DP83825I) · later: esp32s3, esp32c6       │
  └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -315,16 +317,18 @@ Each board provides the same pieces in Zig under `boards/<name>/`:
 
 `zig build firmware -Dboard=<name> -Dapp=<example>` builds a flashable image; `zig build qemu -Dboard=mps2_an386` runs one.
 
-| Piece | mps2-an386 (QEMU) | Teensy 4.1 | ESP32-C6 (or C3) |
-|---|---|---|---|
-| CPU target in Zig | `thumb` cortex_m4, native | `thumb` cortex_m7, native | `riscv32` imac/imc, native |
-| Startup and linker script | Zig — small | Zig — moderate (FlexSPI boot header, FlexRAM split, MPU and caches) | Zig — moderate (app image header, ROM boot or ESP-IDF's 2nd-stage loader) |
-| Network hardware | LAN9118, Zig driver — small | ENET + DP83825I PHY, Zig driver with DMA descriptors — moderate | W5500 over SPI in raw-frame mode, Zig driver — small; Wi-Fi — hard (see below) |
-| Hardware timestamps | — | ENET IEEE 1588 timer — moderate | — |
-| Random numbers | none in the model: HMAC counter scheme | TRNG — small | RNG register — small |
-| Log output | UART0 to QEMU's stdio | LPUART6 (pins 0/1) | UART0 (USB-serial on dev boards) |
-| Flashing | — | `teensy_loader_cli` with a HEX that Zig emits | `esptool` (Python, host side) |
-| In CI | yes, every commit | manual, until a board is on a runner | Espressif's QEMU fork, if its Ethernet model works for the C3 (to confirm); otherwise manual |
+| Piece | mps2-an386 (QEMU) | Teensy 4.1 |
+|---|---|---|
+| CPU target in Zig | `thumb` cortex_m4, native | `thumb` cortex_m7, native |
+| Startup and linker script | Zig — small | Zig — moderate (FlexSPI boot header, FlexRAM split, MPU and caches) |
+| Network hardware | LAN9118, Zig driver — small | ENET + DP83825I PHY, Zig driver with DMA descriptors — moderate |
+| Hardware timestamps | — | ENET IEEE 1588 timer — moderate |
+| Random numbers | none in the model: HMAC counter scheme | TRNG — small |
+| Log output | UART0 to QEMU's stdio | USB serial (a CDC stack in Zig) |
+| Flashing | — | `teensy_loader_cli` with a HEX that Zig emits; later, live update over qnnt |
+| In CI | yes, every commit | images built; runs manual, until a board is on a runner |
+
+Espressif's boards, with their own column of answers, are under [Later: Espressif boards](#later-espressif-boards).
 
 ### 1. QEMU: `mps2-an386`
 
@@ -460,35 +464,118 @@ The same facts make the **optional Arduino package** possible: a precompiled `li
 - **Latency:** sub-millisecond publish → host callback on a wired LAN.
 - **CPU:** measured with the DWT cycle counter around `poll`.
 
-### 3. ESP32
+## Live update on the Teensy
 
-The ESP32 family splits along the CPU, and that decides what can be native:
+The Teensy should take new firmware the way it takes data: over qnnt, while it runs, without a USB cable, and without the risk that a bad image or a power cut leaves it unreachable.
 
-| Variant | CPU | Zig native? | Wired Ethernet | Wi-Fi |
-|---|---|---|---|---|
-| **ESP32-C6, ESP32-C3** | RISC-V (RV32IMAC / RV32IMC) | **yes**: 13.2 KiB for TOLD + HMAC, measured | none on chip; W5500 over SPI | binary firmware from Espressif |
-| ESP32-P4 | RISC-V, dual core, 400 MHz | yes | on-chip MAC | none on chip |
-| ESP32 (classic), ESP32-S3 | Xtensa LX6 / LX7 | **no LLVM backend in Zig 0.16**; Zig's C backend + Espressif's gcc works for the core | classic only: on-chip MAC | binary firmware |
+### What makes it easy here
 
-**Recommendation: ESP32-C6 first** (the C3 works the same way, with less RAM).
+The Teensy port copies all of its code into ITCM and its data into DTCM at reset (boards/teensy41/link.ld), and nothing executes from flash afterwards. So the running firmware can erase and program flash freely, even the region it was loaded from, without stalling and without the RAM-resident flash routines other designs need. And a firmware's address in flash does not matter, because it runs from fixed RAM addresses wherever it is stored: any slot can hold any image.
 
-- **Wired first, fully native: W5500.**
-  - A W5500 on SPI, used in raw-frame mode (MACRAW), is just another NIC under qnnet. The driver is small: SPI transfers, a TX and RX buffer, and an interrupt pin.
-  - This puts the ESP32 on the bus with no Espressif binaries and the same qnnet already proven on the other two boards. ESP32-C6 boards with a W5500 are common and cheap.
-- **Then Wi-Fi.** It is the reason most people pick an ESP32, and the hard part.
-  - **No Zig-only option.** Espressif ships the Wi-Fi MAC and PHY only as binary libraries, which call into an OS adaptation layer: about a hundred functions for tasks, queues, semaphores, timers, interrupts and memory, normally provided by ESP-IDF and FreeRTOS.
-  - **Preferred: provide that layer in Zig.** The binaries' calls would run on a small cooperative scheduler, with qnnet carrying TCP/IP on top of the Wi-Fi driver's frame interface.
-    - The Rust embedded project did exactly this (esp-wifi, without ESP-IDF), so it is feasible.
-    - It is the largest single item after qnnet, and it is tied to one binary version per release.
-  - **Fallback:** an ESP-IDF component. Zig builds the core as a static library for the RISC-V target; ESP-IDF supplies Wi-Fi, FreeRTOS and lwIP; and the core runs on the POSIX-style socket port inside one FreeRTOS task.
-    - It is less native, but it is the conventional route and a safe one.
-    - Whether to take it is decided after a time-boxed spike on the native layer.
-- **Classic ESP32 / ESP32-S3, later and only if asked for.** The core is generated as C by Zig's C backend and compiled with Espressif's Xtensa gcc.
-  - The sources stay in Zig; only the last compilation step is gcc.
-  - Wired Ethernet on the classic ESP32 (on-chip MAC, as on WT32-ETH01 or Olimex ESP32-POE boards) would then need a driver in Zig compiled the same way.
-- **Boot and tools.** `zig build` produces an ELF; `esptool elf2image` turns it into an app image, and `esptool` flashes it.
-  - The C3 and C6 can boot an app directly or through ESP-IDF's second-stage bootloader binary. Using the stock bootloader binary is acceptable: it is not linked into the firmware.
-- **Testing.** Espressif maintains a QEMU fork with ESP32 and ESP32-C3 models and an OpenCores Ethernet MAC model. If it works for the C3, a small Zig driver for that MAC gives the ESP32 CI coverage too; this is to confirm. Wi-Fi can only be tested on hardware.
+### Flash layout
+
+8 MiB of QSPI flash, of which 7936 KiB is usable; above that, from 0x607C0000, Teensy's EEPROM emulation and reserved area are left alone.
+
+| Region | Size | Contents | Written by updates? |
+| --- | --- | --- | --- |
+| 0x60000000 | 64 KiB | the boot structures the ROM reads (FlexSPI block, IVT, boot data) and **stage 1**, a small loader | never |
+| 0x60010000 | 2 × 4 KiB | the **slot table**, two copies | yes, alternately |
+| 0x60020000 | 3 MiB | **slot A** | when B runs |
+| 0x60320000 | 3 MiB | **slot B** | when A runs |
+| 0x60620000 to 0x607C0000 | about 1.6 MiB | spare | no |
+
+**Stage 1** runs from flash: it reads the slot table, picks the slot to boot, checks its image, splits FlexRAM for that image's code size, copies the image's code and data into ITCM and DTCM, and jumps to it -- what the reset handler does today, with the source chosen at run time. It is never updated over the network, so it is kept small and simple; changing it is a USB job.
+
+**A slot image** is a signed header and a payload. The header holds the version, the code and data lengths and their load addresses, the entry point, the FlexRAM split, a SHA-256 of the payload, and an Ed25519 signature over all of that. The payload is the code bytes followed by the data bytes. A build step turns an application's ELF into a slot image; the application is linked without boot structures, which now belong to stage 1.
+
+**The slot table** records, for each slot, its header's digest and its state (empty, trial, confirmed), plus which slot to boot and how many times a trial slot has been tried. Each update writes the copy not written last, with a sequence number and a CRC, so a power cut during a table write leaves the other copy intact and current.
+
+### Delivery over qnnt
+
+The image travels as ordinary qnnt traffic, on two topics per node:
+
+- `<node>/update`, published by the host tool, subscribed by the node: TOLD frames `begin` (the signed header), `chunk` (offset and up to 1 KiB of payload) and `apply`;
+- `<node>/update/state`, published by the node: its phase (idle, receiving, verifying, ready, applying, confirmed, rolled back, failed), the offset written so far, the target slot, the running version, and an error if any.
+
+The host tool, `qnnt-flash <node> image.slot`, sends chunks only up to a window (8 KiB) beyond the offset the node last reported. That paces the transfer to flash speed rather than network speed: qnnet's receive window is constant, so pacing has to come from the application, and the state topic provides it. A dropped link is resumed, not restarted: a `begin` with the same digest continues from the reported offset.
+
+Topics rather than request/reply because the microcontroller node has no request/reply yet (a later item). When it has, the transfer can move to it without changing anything below.
+
+### Programming in the background
+
+Writes go to the slot not running, through FlexSPI IP commands: write enable (0x06), sector erase (0x20, 4 KiB) and quad page program (0x32, 256 B), with status reads (0x05) -- the sequences PJRC's teensy4/eeprom.c uses for its EEPROM emulation. Teensy's code waits for each erase; here an erase is started and its status polled from the main loop, one flash operation per `poll`, so a 30-400 ms sector erase never stalls the node. Normal topics keep flowing throughout; only the switch interrupts service.
+
+The node hashes the payload as it writes it, then reads the slot back from flash and hashes it again, which catches programming errors as well as transfer ones.
+
+### Trust
+
+The update topic is ordinary data-plane traffic, which SECURITY.txt describes as unauthenticated, and the cluster key only says "one of ours". So every image is **signed with Ed25519** by the operator, whose private key never leaves the machine that builds releases (`qnnt-image --sign key`). The public key is compiled into the firmware and into stage 1. The node refuses a header whose signature does not verify, and stage 1 refuses to boot a slot whose image does not match its signed header. Versions must increase; going back to an older one takes a signed header that says so. Ed25519 and SHA-512 come from `std.crypto`, which builds for bare metal; their size is to be measured, estimated at 10-15 KiB.
+
+### Switching, and getting back
+
+1. Verified, the slot is written into the table as **trial**, and the node reports `ready`.
+2. On `apply` (or at once, if the tool asks), the node reboots.
+3. Stage 1 boots the trial slot, counting the attempt in the table first, with the watchdog (RT1062 RTWDOG) armed.
+4. The new firmware **confirms** itself once it is healthy: gateway up, time synchronised, and an application hook if one is given, within a minute. Confirming marks the slot confirmed in the table.
+5. If it hangs, the watchdog reboots it; if it never confirms, it reboots itself. After three unconfirmed attempts, stage 1 boots the previous confirmed slot instead, and that firmware reports `rolled back` with the failed version.
+
+A power cut anywhere in this leaves a confirmed slot and a readable table. The worst case is a lost update, never a board that does not boot.
+
+USB stays the recovery path for anything else: the Teensy's bootloader chip can always be reached with the button and `teensy_loader_cli`. The first installation is also by USB: stage 1 and slot A as one HEX.
+
+### Downtime
+
+The download costs no downtime. The switch is one reboot. Stage 1 copies an image of a few hundred KiB from flash in milliseconds; then come DHCP and the federation handshake. The estimate is 1-3 s before the node publishes again, and host subscribers reconnect by themselves, as they do after any publisher restart. Requesting the previous address straight away (DHCP INIT-REBOOT, a small addition to qnnet) would shorten it.
+
+Changing code without a reboot -- swapping functions in ITCM under a running node -- is not attempted. Every connection, ring and clock would have to carry across into a new layout, for a saving of seconds.
+
+### Testing
+
+- **On the host, every commit:**
+  - the slot table and stage 1's choice, as pure Zig against a simulated flash, with a power cut injected after every single erase and program step: the result must always boot a complete, verified image;
+  - signatures with test keys, tampered headers and payloads;
+  - the transfer state machine against a scripted host, including resume after a cut link.
+- **Host interop:** the node on the POSIX port with a file standing in for flash, updated by `qnnt-flash` through a real qnnt gateway, killed and resumed midway.
+- **QEMU, in CI:** stage 1 and two slots on `mps2-an386`, with a region of SSRAM that the ELF does not cover acting as flash. The scenario updates the leaf, reboots into it (SYSRESETREQ), confirms, then updates to a deliberately broken image and checks the rollback. Whether QEMU's system reset leaves that region intact is to be checked first.
+- **On the Teensy,** after bring-up: real flash programming, then the same scenario, and power pulled during each step.
+
+## Later: Espressif boards
+
+Not scheduled: these follow live update on the Teensy, in this order. The plan for them is kept here so it is ready when they come.
+
+### ESP32-S3
+
+The ESP32-S3 comes first among the ESP32s. It is an Xtensa LX7, dual core at 240 MHz, with 512 KiB of SRAM, a hardware USB Serial/JTAG port and Wi-Fi, and no Ethernet MAC. The RISC-V ESP32-C6, which upstream Zig compiles natively, moves to the later items.
+
+**Compiler.** Upstream Zig 0.16 has no Xtensa backend ("compiler backend unavailable", checked). There are two ways to keep the code in Zig, and a time-boxed spike chooses between them:
+
+- **An Xtensa-enabled Zig fork.** `kassane/zig-espressif-bootstrap` builds Zig on Espressif's LLVM fork, which has the Xtensa backend, with `-Dtarget=xtensa-freestanding-none -Dcpu=esp32s3`. This is native Zig codegen, the preference throughout this plan. Its risk is that it is unofficial and must track the Zig version qnnt pins: it has a 0.16 tag and a newer development line, and which of them is current needs checking.
+- **Zig's C backend plus Espressif's gcc.** `-ofmt=c` turns the core into C (checked: about 9,700 lines for TOLD and HMAC), and Espressif's official `xtensa-esp32s3-elf-gcc` compiles it. The sources stay Zig; only the last step is gcc. It keeps qnnt on upstream Zig, at the cost of a second compiler in the build and inline assembly written in gcc's syntax.
+
+The spike builds the core both ways, boots each in QEMU, and compares correctness, size and build friction. The fork is taken if it builds qnnt unmodified on the pinned Zig version; the C backend is the dependable fallback.
+
+**Boot.** The ROM loads an image straight from flash offset 0, with no second-stage bootloader: `esptool elf2image --ram-only-header`, the way NuttX's "simple boot" does it on the S3. The first version links everything, code and data, into internal SRAM, which the leaf fits with room to spare, so the ROM copies it all in and the startup needs no flash MMU or cache setup. Executing from flash comes later, if the code ever outgrows RAM.
+
+**Board package** (`boards/esp32s3/`), in Zig:
+- startup: the ROM leaves watchdogs running (the RTC watchdog, the super watchdog and the timer-group watchdogs), so they are disabled first; then the CPU clock to 240 MHz, the stack, and Xtensa's windowed-register exception vectors. Only core 0 runs; the second core stays in reset, as the ROM leaves it.
+- clock: SYSTIMER's 52-bit counter at 16 MHz, for microseconds;
+- console: UART0, which is QEMU's serial port, and on boards the built-in USB Serial/JTAG, a FIFO with registers rather than a USB stack;
+- randomness: the RNG register, with the SAR ADC noise source enabled when Wi-Fi is not running to feed it;
+- identity: the MAC address in eFuse, for the node id.
+
+**Networking, in order:**
+1. **`open_eth` in QEMU.** Espressif's QEMU emulates the OpenCores Ethernet MAC, a simple DMA-descriptor controller, and a Zig driver for it is small. It puts the S3 through the same `ping`, `leaf` and fault scenarios as the MPS2 boards, in the same container and in CI.
+2. **W5500 over SPI on boards.** In raw-frame mode (MACRAW) it is just another NIC under qnnet: SPI transfers, a TX and RX buffer and an interrupt pin. This gives a wired S3 on the bus with no Espressif binaries.
+3. **Wi-Fi.** It is the reason most people pick an ESP32, and the hard part.
+   - **No Zig-only option.** Espressif ships the Wi-Fi MAC and PHY only as binary libraries, built for Xtensa on the S3, which call into an OS adaptation layer: about a hundred functions for tasks, queues, semaphores, timers, interrupts and memory, normally provided by ESP-IDF and FreeRTOS.
+   - **Preferred: provide that layer in Zig.** The binaries' calls would run on a small cooperative scheduler, with qnnet carrying TCP/IP on top of the Wi-Fi driver's frame interface. The Rust embedded project did exactly this (esp-wifi, now esp-radio, without ESP-IDF, the S3 included), so it is feasible. It is the largest single item after qnnet, and it is tied to one binary version per release.
+   - **Fallback:** an ESP-IDF component. The core is built for Xtensa as above, ESP-IDF supplies Wi-Fi, FreeRTOS and lwIP, and the core runs on the POSIX-style socket port inside one FreeRTOS task. Less native, but conventional and safe. Whether to take it is decided after a time-boxed spike on the native layer.
+
+**Testing.** Espressif's QEMU fork has an `esp32s3` machine (`qemu-system-xtensa -M esp32s3`). It is not in Alpine's packages, so the QEMU image gains Espressif's prebuilt Linux release. A third-party ESP-IDF component runs that QEMU with `-nic ...,model=open_eth` on the S3 machine, but no Espressif source seen so far confirms it, so checking it is the spike's first step. If it does not hold, the S3's network scenarios are manual on a board with a W5500, and CI keeps building the images. Wi-Fi can only be tested on hardware.
+
+### ESP32-C6
+
+RISC-V (RV32IMAC), compiled by upstream Zig natively (TOLD and HMAC measured at 13.2 KiB). Most of the S3 work carries over: the W5500 driver, the console approach, and the Wi-Fi OS layer, which is architecture-neutral Zig, with the C6's RISC-V Wi-Fi binaries. What it adds is its own startup, and an Espressif QEMU machine if one exists by then.
 
 ## API
 
@@ -562,14 +649,16 @@ Configuration is a compile-time value, not environment variables. The same setti
 - events and counters;
 - the C ABI;
 - qnnet;
-- board support for `mps2-an386`/`an500`, Teensy 4.1 and ESP32-C6 (wired, then Wi-Fi).
+- board support for `mps2-an386`/`an500` and Teensy 4.1;
+- live update for the Teensy: signed images over qnnt, A/B slots, automatic rollback.
 
 **Later:**
 - Request/reply. A responder is a listener plus a parser, so it's small, but it's not needed first.
 - Pattern subscriptions, which become easy once `fed-sync-for` exists.
 - A `keep_last(n)` subscriber.
 - Publishing from an ISR, through an SPSC queue drained by `poll`.
-- The Arduino package; USB serial on Teensy; classic ESP32/ESP32-S3 through the C backend; IPv6.
+- Espressif's boards: the ESP32-S3, then the ESP32-C6, then the classic ESP32 and its on-chip Ethernet MAC.
+- The Arduino package; IPv6; request/reply on the microcontroller, which the update transfer would then use.
 
 **Out:** holding or mirroring a registry; Unix sockets and shared-memory rings; relaying third-party federation entries; `QNNT_*` environment configuration; the tools (`qnnt-ls`, `-cat`, `-perf` run on hosts and already see MCU topics).
 
@@ -586,7 +675,7 @@ Configuration is a compile-time value, not environment variables. The same setti
   - It runs the interop suite, MCU-to-MCU delivery through a host gateway, and the qnnet conformance tests under `netem`.
   - The same container runs locally under colima and on CI.
 - **Static checks:** a build step that fails if the MCU core or qnnet links `std.Thread`, `std.Io.Threaded`, an allocator other than the arena, or anything from `std.posix`.
-- **Boards, before each release:** Teensy 4.1 and ESP32-C6 run the interop suite and the benchmarks against a host. Results go to `bench/`, and any departure from the QEMU results is a bug.
+- **Boards, before each release:** Teensy 4.1 runs the interop suite and the benchmarks against a host. Results go to `bench/`, and any departure from the QEMU results is a bug.
 
 ## Phases
 
@@ -605,11 +694,15 @@ Configuration is a compile-time value, not environment variables. The same setti
    - Then the `mps2-an386` and `an500` board support, and the interop suite in QEMU in CI.
    - lwIP as a second transport on the same QEMU board, for the comparison.
 5. **Teensy 4.1** (written and building, Dec 2, 2026; not yet run on a board -- see boards/teensy41/README.md): boot header, clocks, FlexRAM, MPU and caches, ENET and PHY driver, IEEE 1588 timestamps, TRNG and UART. Then the interop suite and the benchmarks on the board, budgets written back here, and the optional Arduino package.
-6. **ESP32-C6:**
-   - Startup and image, and the W5500 driver; the interop suite and benchmarks over wired Ethernet.
-   - In parallel, a time-boxed spike on Espressif's QEMU (Ethernet model) and on the Wi-Fi OS-adaptation layer in Zig.
-   - Then Wi-Fi, natively or through the ESP-IDF fallback, as the spike decides.
-7. **Later items** as needed: request/reply, patterns, ISR publishing, USB serial, classic ESP32/S3, IPv6.
+6. **Live update on the Teensy** (see "Live update on the Teensy"):
+   - **The slot logic first, on the host:** slot image format, slot table, stage 1's choice, with the power-cut tests against a simulated flash; Ed25519 signing and checking.
+   - **The tools:** `qnnt-image` (ELF to signed slot image) and `qnnt-flash` (the transfer, with resume).
+   - **The node side:** the update topics, background programming as a state machine, the confirm and rollback flow; tested on the POSIX port against a real gateway, with a file as flash.
+   - **QEMU:** stage 1 and slots on `mps2-an386`, the update and rollback scenario in CI.
+   - **Teensy:** stage 1 in Zig (the reset handler, choosing its source), FlexSPI programming, the watchdog; then the scenario on the board, with power cuts. This needs phase 5's bring-up first.
+7. **Later items** as needed:
+   - **Espressif boards** (see "Later: Espressif boards"): the ESP32-S3 first -- a spike choosing the Xtensa compiler route and checking Espressif's QEMU, its board package, `open_eth` in QEMU, a W5500 for wired boards, then Wi-Fi -- then the ESP32-C6, reusing the S3's W5500 driver and Wi-Fi layer, then the classic ESP32;
+   - request/reply on the microcontroller, patterns, ISR publishing, IPv6.
 
 ### Phase 3 as built
 
@@ -659,11 +752,18 @@ Values come from PJRC's Teensy core and, for the Ethernet wiring, the board fact
 | colima's VM kernel loses `tun`, `bridge` or `netem` after an upgrade | `run.sh` checks for all three at start and fails with the missing one named; CI runs the same image on a stock Linux kernel |
 | The RT1062's boot and clock setup is fiddly, and a wrong FlexSPI block bricks nothing but boots nothing | the Teensy's bootloader chip always recovers the board; start from known-good register values cross-checked against Teensy's core and NXP's SDK |
 | Espressif's Wi-Fi binaries change their OS-adaptation interface | pin one binary version per release; the ESP-IDF fallback stays available |
+| A bad image or a power cut during an update leaves a Teensy unreachable | A/B slots with a never-updated stage 1, alternating table copies, trial boots under the watchdog with automatic rollback, power-cut tests at every step; USB recovery always remains |
+| A stolen or careless push installs foreign code | Ed25519-signed images, key kept off the bus and off the devices; monotonic versions |
+| The Xtensa-enabled Zig fork lags the Zig version qnnt pins, or stops | the C-backend route builds the same Zig sources with Espressif's gcc; the spike proves both before either is relied on |
+| Espressif's QEMU lacks `open_eth` on the S3 machine | the S3's network scenarios run manually on a board with a W5500; CI still builds the images |
 | Zig compiler changes (0.16 → next) break bare-metal builds | board images are built in CI on every commit; `minimum_zig_version` pins as today |
 
 ## Open questions
 
-- **ESP32 variant.** The plan proposes the C6, which is RISC-V and native: is that right, or is an Xtensa part (classic ESP32, S3) already in use and needed sooner?
+- **What "healthy" means before an update is confirmed.** Gateway up and time synchronised is the proposal; should applications be required to add their own check?
+- **Who holds the signing key,** and should there be more than one (a release key and a development key the firmware accepts only in development builds)?
+- **Apply at once, or on command?** The tool can do either; which should be its default?
+- **Later, the ESP32-S3:** which board, and whether either Xtensa compiler route (the unofficial Zig fork, or the C backend with Espressif's gcc) is unacceptable before a spike measures them.
 - **Wi-Fi route.** A native OS-adaptation layer in Zig is the preferred route, with ESP-IDF as the fallback. Is the fallback acceptable if the spike shows the native layer is too costly?
 - **Require the gateway's proof?** Should an MCU refuse a gateway that can't sign its time, which means refusing older gateways, or accept it with a warning event? Refusing is safer on shared networks; accepting eases mixed-version rollouts.
 - **Should hosts adjust anything from peer offsets?** The proposal only reports them. Using them to correct latency figures between hosts is possible, but it is a separate decision.
