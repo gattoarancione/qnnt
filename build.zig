@@ -981,6 +981,25 @@ pub fn build(b: *Build) void {
             .root_module = mcu_freestanding_mod,
         });
         test_step.dependOn(&mcu_freestanding.step);
+
+        // The live-update loader path for the Teensy's Cortex-M7: what stage 1 will link.
+        const update_check = b.addLibrary(.{
+            .linkage = .static,
+            .name = "qnnt_update_cortex_m7",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("lib/mcu/update/freestanding_check.zig"),
+                .target = b.resolveTargetQuery(.{
+                    .cpu_arch = .thumb,
+                    .os_tag = .freestanding,
+                    .abi = .eabihf,
+                    .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m7 },
+                }),
+                .optimize = .ReleaseSmall,
+                .unwind_tables = .none,
+            }),
+        });
+        test_step.dependOn(&update_check.step);
+        b.step("update-cortex-m7", "Build the live-update loader path for a Cortex-M7").dependOn(&b.addInstallArtifact(update_check, .{}).step);
         const mcu_size_step = b.step("mcu-cortex-m4", "Build the MCU core and C ABI for a bare-metal Cortex-M4");
         mcu_size_step.dependOn(&b.addInstallArtifact(mcu_freestanding, .{}).step);
 

@@ -39,6 +39,8 @@ pub const QnnetPort = @import("mcu/ports/qnnet.zig").QnnetPort;
 /// lwIP, the comparison stack. Only firmware built with lwIP may reference this: it needs
 /// lwIP's headers and sources, which `zig build firmware -Dapp=<name>_lwip` adds.
 pub const lwip = @import("mcu/ports/lwip.zig");
+/// Live update: signed slot images, the A/B slot table, the loader's choice of slot.
+pub const update = @import("mcu/update/update.zig");
 /// The codec, for encoding what the node publishes.
 pub const Told = @import("told");
 
@@ -57,6 +59,10 @@ test "the core neither allocates nor reaches the OS" {
         .{ "mcu/net/tcp.zig", @embedFile("mcu/net/tcp.zig") },
         .{ "mcu/net/checksum.zig", @embedFile("mcu/net/checksum.zig") },
         .{ "mcu/ports/qnnet.zig", @embedFile("mcu/ports/qnnet.zig") },
+        .{ "mcu/update/image.zig", @embedFile("mcu/update/image.zig") },
+        .{ "mcu/update/table.zig", @embedFile("mcu/update/table.zig") },
+        .{ "mcu/update/boot.zig", @embedFile("mcu/update/boot.zig") },
+        .{ "mcu/update/flash.zig", @embedFile("mcu/update/flash.zig") },
         .{ "mcu_c.zig", @embedFile("mcu_c.zig") },
         .{ "proto/fed_entry.zig", @embedFile("proto/fed_entry.zig") },
         .{ "proto/fed_time.zig", @embedFile("proto/fed_time.zig") },
@@ -93,4 +99,5 @@ test {
     _ = @import("mcu/node.test.zig");
     _ = qnnet;
     _ = @import("mcu/ports/qnnet.zig");
+    _ = update;
 }

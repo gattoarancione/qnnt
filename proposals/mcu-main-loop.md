@@ -509,7 +509,7 @@ The node hashes the payload as it writes it, then reads the slot back from flash
 
 ### Trust
 
-The update topic is ordinary data-plane traffic, which SECURITY.txt describes as unauthenticated, and the cluster key only says "one of ours". So every image is **signed with Ed25519** by the operator, whose private key never leaves the machine that builds releases (`qnnt-image --sign key`). The public key is compiled into the firmware and into stage 1. The node refuses a header whose signature does not verify, and stage 1 refuses to boot a slot whose image does not match its signed header. Versions must increase; going back to an older one takes a signed header that says so. Ed25519 and SHA-512 come from `std.crypto`, which builds for bare metal; their size is to be measured, estimated at 10-15 KiB.
+The update topic is ordinary data-plane traffic, which SECURITY.txt describes as unauthenticated, and the cluster key only says "one of ours". So every image is **signed with Ed25519** by the operator, whose private key never leaves the machine that builds releases (`qnnt-image --sign key`). The public key is compiled into the firmware. The running firmware checks the signature once, when an image arrives, and only then records the header's digest in the slot table. Stage 1 checks integrity, not authenticity: it boots a slot only if its header matches the recorded digest and its payload matches the header's SHA-256. That split keeps the never-updated loader small -- measured on the Cortex-M7, Ed25519 verification with SHA-256 is 40.5 KiB, the loader's path without it 8.7 KiB -- and loses nothing: code already running on the board could write the table regardless, so a loader check would not stop it. Versions must increase; going back to an older one takes a signed header that says so.
 
 ### Switching, and getting back
 
@@ -694,8 +694,8 @@ Configuration is a compile-time value, not environment variables. The same setti
    - Then the `mps2-an386` and `an500` board support, and the interop suite in QEMU in CI.
    - lwIP as a second transport on the same QEMU board, for the comparison.
 5. **Teensy 4.1** (written and building, Dec 2, 2026; not yet run on a board -- see boards/teensy41/README.md): boot header, clocks, FlexRAM, MPU and caches, ENET and PHY driver, IEEE 1588 timestamps, TRNG and UART. Then the interop suite and the benchmarks on the board, budgets written back here, and the optional Arduino package.
-6. **Live update on the Teensy** (see "Live update on the Teensy"):
-   - **The slot logic first, on the host:** slot image format, slot table, stage 1's choice, with the power-cut tests against a simulated flash; Ed25519 signing and checking.
+6. **Live update on the Teensy** (in progress; see "Live update on the Teensy" and "Phase 6 so far"):
+   - **The slot logic first, on the host** (done, Dec 2, 2026): slot image format, slot table, stage 1's choice, with the power-cut tests against a simulated flash; Ed25519 signing and checking.
    - **The tools:** `qnnt-image` (ELF to signed slot image) and `qnnt-flash` (the transfer, with resume).
    - **The node side:** the update topics, background programming as a state machine, the confirm and rollback flow; tested on the POSIX port against a real gateway, with a file as flash.
    - **QEMU:** stage 1 and slots on `mps2-an386`, the update and rollback scenario in CI.
@@ -742,6 +742,18 @@ Found on the way, for later:
 Without a board yet, phase 5 has been taken as far as building and static checks go. `boards/teensy41/` holds the whole board support in Zig: the boot image (FlexSPI configuration block, image vector table, boot data), the reset path into ITCM and DTCM, MPU and caches, the 600 MHz clock with its voltage step, a GPT1 microsecond clock, the LED, the TRNG, the fused MAC, a polled USB CDC serial port (with the 134-baud reboot into the bootloader), and the Ethernet MAC with the DP83825I PHY. `zig build firmware -Dboard=teensy41 -Dapp=…` builds `blink`, `usb_hello`, `ping` and `leaf` to Intel HEX for `teensy_loader_cli`, and CI builds them.
 
 Values come from PJRC's Teensy core and, for the Ethernet wiring, the board facts QNEthernet relies on (AGPL; no code used). The boot structures were checked word for word against PJRC's, and the alignments the hardware needs against the linked image. Decisions made for this first version: logs over USB serial (no adapter needed), polling rather than interrupts, legacy Ethernet descriptors -- the enhanced ones, with IEEE 1588 timestamps, wait until their layout can be verified on the board. Bring-up order and what each failure points to: boards/teensy41/README.md.
+
+### Phase 6 so far
+
+Done, Dec 2, 2026 -- the slot logic, in `lib/mcu/update/`, pure Zig over a `Flash` interface:
+
+- `image.zig`: the 256-byte signed header (magic, board, version, code and data lengths and load addresses, entry, board parameter, payload SHA-256, Ed25519 signature over the first 192 bytes); signing, and checking signature, board, version and size.
+- `table.zig`: the two-copy slot table with sequence numbers and CRC; writes alternate copies; reading takes the newest intact one, across the u32 wrap.
+- `boot.zig`: stage 1's decision -- trial boots counted before they happen, rollback after three or on a damaged image, a confirmed slot only booted when header and payload match what the table recorded -- plus `beginTrial` and `confirm` for the running firmware.
+- `flash.zig`: the interface, and a simulated NOR flash that keeps NOR's rules (programming only clears bits) and cuts the power during any chosen operation, leaving it half done.
+- **16 tests.** The central one runs a device's whole update life -- factory image, first boot and confirm, the update written and put on trial, the boot into it, the confirmation -- and cuts the power at each of its 64 flash operations in turn, plus a second cut during the recovery: every boot is of a complete image, and every run ends on the new version, confirmed. Others: rollback after three unconfirmed boots, a damaged trial never booted, a complete but unrecorded image never booted, tampered headers, another key, another board, a downgrade.
+- **Mutations caught:** writing the table to one copy only, not counting trial attempts, skipping the header-digest check. The last one first went unnoticed, which is how the unrecorded-image test came to be written.
+- **Bare metal:** the loader path builds for a Cortex-M7 at 8.7 KiB; `zig build test` builds it.
 
 ## Risks
 
