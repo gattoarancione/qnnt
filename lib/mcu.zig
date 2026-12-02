@@ -46,6 +46,8 @@ pub fn parseIp4(text: []const u8) ?[4]u8 {
 pub const lwip = @import("mcu/ports/lwip.zig");
 /// Live update: signed slot images, the A/B slot table, the loader's choice of slot.
 pub const update = @import("mcu/update/update.zig");
+/// The live update's messages on the bus, for the node and the host tool.
+pub const update_wire = @import("mcu/update_wire.zig");
 /// The codec, for encoding what the node publishes.
 pub const Told = @import("told");
 
@@ -68,6 +70,7 @@ test "the core neither allocates nor reaches the OS" {
         .{ "mcu/update/table.zig", @embedFile("mcu/update/table.zig") },
         .{ "mcu/update/boot.zig", @embedFile("mcu/update/boot.zig") },
         .{ "mcu/update/flash.zig", @embedFile("mcu/update/flash.zig") },
+        .{ "mcu/update/updater.zig", @embedFile("mcu/update/updater.zig") },
         .{ "mcu_c.zig", @embedFile("mcu_c.zig") },
         .{ "proto/fed_entry.zig", @embedFile("proto/fed_entry.zig") },
         .{ "proto/fed_time.zig", @embedFile("proto/fed_time.zig") },
@@ -105,4 +108,5 @@ test {
     _ = qnnet;
     _ = @import("mcu/ports/qnnet.zig");
     _ = update;
+    _ = update_wire;
 }

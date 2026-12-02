@@ -757,6 +757,17 @@ Done, Dec 2, 2026 -- the slot logic, in `lib/mcu/update/`, pure Zig over a `Flas
 - **Mutations caught:** writing the table to one copy only, not counting trial attempts, skipping the header-digest check. The last one first went unnoticed, which is how the unrecorded-image test came to be written.
 - **Bare metal:** the loader path builds for a Cortex-M7 at 8.7 KiB; `zig build test` builds it.
 
+Done next, the same day -- the node-side updater and its messages:
+
+- `flash.zig` gained `AsyncFlash`: an erase or program is started and `busy` polled, so the main loop never waits on a sector erase. The simulation takes a chosen number of polls per operation, and can have a weak cell that loses a bit while reporting success.
+- `updater.zig`: `begin`, `chunk`, `apply` in, one flash operation per `poll`, `status` out. The header is checked (signature, board, version, size) before anything is erased; nothing is written while the running firmware is itself still on trial, since the other slot is its fallback; sectors are erased as the payload reaches them, the header's page left blank; the payload is read back and hashed; only then is the header programmed, read back, and the slot recorded as the trial. A cut anywhere before that leaves an erased header. A `begin` with the same digest resumes from what is in flash. Chunks beyond the staging buffer (4 KiB here) are refused as `busy`, which is the flow control: the sender keeps a window beyond the reported `written`.
+- `update_wire.zig`: the messages as TOLD objects -- `{"op":"begin","header":…}`, `{"op":"chunk","at":n,"data":…}`, `{"op":"apply"}`, and the state object -- for both the node and the host tool.
+- **10 more tests.** A transfer through the window to a booted trial; a sender that ignores the window still ends with a correct image; forged, misdirected and old images refused with no flash operation at all; no update while on trial; a dropped link resumed without rewriting; a corrupted transfer caught at verification with the header never written; a weak cell in the header caught by its read back; the power cut at every flash operation of a transfer, each followed by a reboot that boots a whole image and a resend that succeeds; the codec round trip and 2000 random inputs.
+- **Mutations caught, six of six:** no digest check, no trial check, no staging limit, the header written first, no header read back (which survived until the weak cell was added), a resume that restarts from zero.
+- **Bare metal:** the updater builds for a Cortex-M7 at 40 KiB of code, almost all of it Ed25519 -- in the application, not the loader.
+
+Next: the node integration on the POSIX port with a file as flash, the host tools `qnnt-image` and `qnnt-flash`, then the Teensy's stage 1 and FlexSPI programming.
+
 ## Risks
 
 | Risk | Mitigation |
