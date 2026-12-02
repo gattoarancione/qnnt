@@ -7,7 +7,7 @@
 //!   {"op": "apply"}
 //!
 //!   {"phase": "receiving", "written": n, "total": n, "slot": 0|1, "version": n,
-//!    "digest": <32-byte buffer>, "fault": "none"}
+//!    "digest": <32-byte buffer>, "fault": "none", "trial": false}
 //!
 //! Unknown keys are ignored in both directions, so either side can grow fields.
 
@@ -138,13 +138,19 @@ pub fn encodeStatus(out: []u8, s: updater.Status) EncodeError![]u8 {
             try e.writeBuffer(&st.digest);
             try e.writeKey("fault");
             try e.writeString(@tagName(st.fault));
+            try e.writeKey("trial");
+            try e.writeBool(st.trial);
         }
     }.f, s);
 }
 
 /// The host tool's view of a state message.
 pub fn decodeStatus(bytes: []const u8) DecodeError!updater.Status {
-    const frame = Told.decode(bytes) catch return error.Malformed;
+    return statusFromFrame(Told.decode(bytes) catch return error.Malformed);
+}
+
+/// The same, from a frame a host subscriber was handed already decoded.
+pub fn statusFromFrame(frame: Told.Frame) DecodeError!updater.Status {
     var it = frame.objectIterator() catch return error.Malformed;
     var s: updater.Status = .{ .phase = .idle, .written = 0, .total = 0, .slot = 0, .running_version = 0, .digest = @splat(0), .fault = .none };
     while (it.next() catch return error.Malformed) |kv| {
@@ -162,6 +168,8 @@ pub fn decodeStatus(bytes: []const u8) DecodeError!updater.Status {
             s.slot = std.math.cast(u1, v.asUint() catch return error.Malformed) orelse return error.Malformed;
         } else if (std.mem.eql(u8, k, "version")) {
             s.running_version = v.asUint() catch return error.Malformed;
+        } else if (std.mem.eql(u8, k, "trial")) {
+            s.trial = v.asBool() catch return error.Malformed;
         } else if (std.mem.eql(u8, k, "digest")) {
             const d = v.asBytes() catch return error.Malformed;
             if (d.len != 32) return error.Malformed;
@@ -194,7 +202,7 @@ test "every message round-trips, and the state too" {
     }
     try testing.expectEqual(Message.apply, try decode(try encodeApply(&buf)));
 
-    const st: updater.Status = .{ .phase = .verifying, .written = 40_000, .total = 40_000, .slot = 1, .running_version = 7, .digest = @splat(0xAB), .fault = .none };
+    const st: updater.Status = .{ .phase = .verifying, .written = 40_000, .total = 40_000, .slot = 1, .running_version = 7, .digest = @splat(0xAB), .fault = .none, .trial = true };
     try testing.expectEqualDeep(st, try decodeStatus(try encodeStatus(&buf, st)));
 }
 

@@ -766,7 +766,18 @@ Done next, the same day -- the node-side updater and its messages:
 - **Mutations caught, six of six:** no digest check, no trial check, no staging limit, the header written first, no header read back (which survived until the weak cell was added), a resume that restarts from zero.
 - **Bare metal:** the updater builds for a Cortex-M7 at 40 KiB of code, almost all of it Ed25519 -- in the application, not the loader.
 
-Next: the node integration on the POSIX port with a file as flash, the host tools `qnnt-image` and `qnnt-flash`, then the Teensy's stage 1 and FlexSPI programming.
+Then the update over the bus, end to end on the host:
+
+- `update_service.zig`: the updater bound to a node -- subscribes `<name>/update`, publishes `<name>/update/state` on every change and every half second, resets after an `apply` once the state has gone out. It confirms a trial itself when the node is healthy (joined, gateway proven, clock synchronised: the default answer to the plan's open question, which an application can replace) and resets a trial that is not healthy within a deadline, so the loader counts the attempt. On a board's first boot it writes the slot table, without which no update is accepted.
+- `update_sender.zig`: the sending side as a pure state machine, shared by the tool and the tests. A `begin` is repeated until the node's state shows the image; chunks go out within the window; a stall resends from `written`.
+- `ports/file_flash.zig`: a file as NOR flash, operations busy for a few polls.
+- **Tools** (`zig build mcu-tools`): `qnnt-image keygen | make | show` makes Ed25519 keys and signed slot images and inspects them; `qnnt-flash <node> image.slot` sends one, applies it, and waits for the node to report the new version confirmed -- or the old one back. With `--key` and `--federation-port` it is the gateway itself. `qnnt-update-node` is a simulated board on a flash file, for trying them.
+- **End-to-end test** (`lib/mcu_update.test.zig`), real sockets, a host gateway and an MCU node on the POSIX port: v1 boots on a fresh board; v2 (100 kB) arrives over the bus while the node runs, is applied, boots on trial, confirms; v3 arrives the same way, never confirms, and after three boots the loader is back on v2 by itself. The transfer itself takes 24 ms; joining the bus takes 2.2 s.
+- **A bug the test found:** the sender kept a chunk's *start* inside the window but not its end, so the last chunk of each window overran the node's staging buffer, was refused, and cost a one-second stall: 12 s for 100 kB. With whole chunks inside the window, 24 ms, no stalls; a unit test pins the rule.
+- **With the tools as separate processes:** 450 kB written and verified in 1.0 s, the simulated board rebooted on trial and confirmed; an image signed with another key refused (`bad_signature`), an older version refused (`downgrade`).
+- The state message now says whether the running firmware is on trial, which is how `qnnt-flash` tells confirmed from pending. Waiting matters when `qnnt-flash` is the gateway: the node proves itself healthy by joining it, so a tool that left at the reboot would leave the trial to roll back.
+
+Next: the Teensy -- stage 1 (the loader in its own flash region, `boot.choose`, then jump), FlexSPI erase and program from ITCM, the watchdog, a `qnnt-image` path from ELF to slot, and an update and a rollback on the board.
 
 ## Risks
 

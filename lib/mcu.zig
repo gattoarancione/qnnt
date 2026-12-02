@@ -48,6 +48,12 @@ pub const lwip = @import("mcu/ports/lwip.zig");
 pub const update = @import("mcu/update/update.zig");
 /// The live update's messages on the bus, for the node and the host tool.
 pub const update_wire = @import("mcu/update_wire.zig");
+pub const UpdateService = @import("mcu/update_service.zig").UpdateService;
+pub const UpdateSender = @import("mcu/update_sender.zig").Sender;
+/// A file as NOR flash, for running the live update on a host.
+pub const FileFlash = @import("mcu/ports/file_flash.zig").FileFlash;
+/// The node's transport on POSIX sockets, for host programs and tests.
+pub const PosixPort = @import("mcu/ports/posix.zig").PosixPort;
 /// The codec, for encoding what the node publishes.
 pub const Told = @import("told");
 
@@ -109,4 +115,6 @@ test {
     _ = @import("mcu/ports/qnnet.zig");
     _ = update;
     _ = update_wire;
+    _ = @import("mcu/update_sender.zig");
+    _ = @import("mcu/update_service.zig");
 }

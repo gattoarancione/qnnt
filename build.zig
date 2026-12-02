@@ -1175,6 +1175,22 @@ pub fn build(b: *Build) void {
             host_gw_mod.addImport("qnnt", qnnt_lib_mod);
             const host_gw = b.addExecutable(.{ .name = "qnnt-gateway-check", .root_module = host_gw_mod });
             b.step("mcu-gateway", "Build qnnt-gateway-check for this machine").dependOn(&b.addInstallArtifact(host_gw, .{}).step);
+
+            // Live-update tools for this machine: qnnt-image makes and signs slot images,
+            // qnnt-flash sends one to a node over the bus.
+            const tools_step = b.step("mcu-tools", "Build qnnt-image, qnnt-flash and the simulated board qnnt-update-node");
+            inline for (.{ .{ "qnnt-image", "tools/qnnt_image.zig" }, .{ "qnnt-flash", "tools/qnnt_flash.zig" }, .{ "qnnt-update-node", "examples/mcu/update_node.zig" } }) |t| {
+                const m = b.createModule(.{
+                    .root_source_file = b.path(t[1]),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                });
+                m.addImport("qnnt", qnnt_lib_mod);
+                const exe = b.addExecutable(.{ .name = t[0], .root_module = m });
+                tools_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+                b.getInstallStep().dependOn(&b.addInstallArtifact(exe, .{}).step);
+            }
         }
 
         const smoke_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });

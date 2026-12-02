@@ -71,6 +71,8 @@ pub const Status = struct {
     /// resumes instead of starting over.
     digest: [32]u8,
     fault: Fault,
+    /// The running firmware is on trial, not yet confirmed.
+    trial: bool = false,
 };
 
 pub const Config = struct {
@@ -80,6 +82,8 @@ pub const Config = struct {
     /// The slot the firmware runs from, and its version.
     running_slot: u1,
     running_version: u64,
+    /// Booted on trial: reported until `markConfirmed`.
+    running_trial: bool = false,
 };
 
 pub const ChunkResult = enum {
@@ -143,7 +147,13 @@ pub fn Updater(comptime buffer_pages: u32) type {
                 .running_version = self.cfg.running_version,
                 .digest = self.digest,
                 .fault = self.fault,
+                .trial = self.cfg.running_trial,
             };
+        }
+
+        /// The running firmware has confirmed itself.
+        pub fn markConfirmed(self: *Self) void {
+            self.cfg.running_trial = false;
         }
 
         fn fail(self: *Self, fault: Fault) void {
@@ -156,6 +166,10 @@ pub fn Updater(comptime buffer_pages: u32) type {
         pub fn begin(self: *Self, header_bytes: *const [image.header_size]u8) void {
             if (self.phase == .applying) return;
             const h = image.Header.decode(header_bytes) catch return self.fail(.bad_signature);
+            // A refusal names the image it refused, so its sender can tell it from an old one.
+            defer if (self.phase == .failed) {
+                self.digest = h.digest();
+            };
             if (self.phase != .idle and self.phase != .failed and std.mem.eql(u8, &h.digest(), &self.digest)) {
                 // The same image again: keep going from what is durable.
                 if (self.phase == .receiving) self.received = self.written + self.in_flight;

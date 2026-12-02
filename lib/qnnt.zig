@@ -10,6 +10,9 @@ const Stream = net.Stream;
 /// The TOLD binary framing (deps/told), re-exported so users get the encoder and decoder
 /// without a second import. See `subscribeFrames` for how it meets the pub/sub data path.
 pub const Told = @import("told");
+/// The microcontroller node's core and the live update's host side (slot images, the
+/// sender, the wire format), for tools built against the host library.
+pub const mcu = @import("mcu.zig");
 /// qnnt's release version, from build.zig.zon. Not the wire format's: that is
 /// `Told.version`, and the two move independently.
 pub const release_version: []const u8 = @import("build_options").version;
@@ -5233,6 +5236,7 @@ test {
     // same reason: as roots of their own they would re-run everything above.
     _ = @import("./mcu.zig");
     _ = @import("./mcu.test.zig");
+    _ = @import("./mcu_update.test.zig");
 }
 
 test "the directory epoch counts material changes and ignores refresh heartbeats" {
