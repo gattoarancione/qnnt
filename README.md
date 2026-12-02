@@ -336,7 +336,7 @@ lib/          the library: qnnt.zig, federation.zig, topics.zig, env.zig
 lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids, signed time), free of the OS
 lib/mcu/      the microcontroller core: a main-loop leaf node, no threads or heap (mcu.zig),
               and qnnet, its Zig TCP/IP stack (lib/mcu/net)
-boards/       firmware board support: MPS2 AN386/AN500 under QEMU, Teensy 4.1 (not yet run)
+boards/       firmware board support: MPS2 AN386/AN500 under QEMU, Teensy 4.1
 deps/told/    the TOLD codec, a git submodule
 deps/lwip/    lwIP, a git submodule: the comparison stack for the microcontroller firmware
 src/          the tools: qnnt-ls, qnnt-cat

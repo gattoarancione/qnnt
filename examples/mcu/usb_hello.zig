@@ -27,7 +27,7 @@ pub fn appMain() noreturn {
                 board.name, m[0], m[1], m[2], m[3], m[4], m[5], board.random64(),
             });
             if (board.eth_error) |err| {
-                board.uart.print("ethernet: {s}\r\n", .{@errorName(err)});
+                board.uart.print("ethernet: {s} (PHY id {x:0>4}:{x:0>4})\r\n", .{ @errorName(err), board.eth.phy_id1, board.eth.phy_id2 });
             } else {
                 board.uart.print("ethernet: PHY found, link {s}\r\n", .{if (board.eth.linkUp()) "up" else "down"});
             }

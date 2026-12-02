@@ -16,7 +16,8 @@ comptime {
     _ = board.startup;
 }
 
-const gateway = "192.168.77.1";
+const app_config = @import("app_config");
+const gateway = app_config.gateway;
 const cluster_key = "qemu-federation-key";
 
 const Net = qnnet.Stack(.{});
@@ -69,8 +70,15 @@ pub fn appMain() noreturn {
     dhcp.init(&net, seed ^ 0x5bd1e995);
     port = .{ .tcp = &tcp };
 
-    // An address first: the node has nothing to say until it can be reached.
+    // An address first: the node has nothing to say until it can be reached. With a static
+    // fallback configured, DHCP gets eight seconds.
+    const fallback = mcu.parseIp4(app_config.static_ip);
+    const dhcp_deadline = board.nowUs() + 8_000_000;
     while (!dhcp.bound()) {
+        if (fallback != null and board.nowUs() > dhcp_deadline) {
+            net.configure(fallback.?, .{ 255, 255, 255, 0 }, @splat(0));
+            break;
+        }
         while (board.eth.receive(&rx)) |f| {
             if (f.len > 0) net.input(f, board.nowUs());
         }
@@ -80,7 +88,7 @@ pub fn appMain() noreturn {
         board.idle();
     }
     const a = net.ip;
-    board.uart.print("dhcp: bound {d}.{d}.{d}.{d}, router {d}.{d}.{d}.{d}\r\n", .{ a[0], a[1], a[2], a[3], net.gateway[0], net.gateway[1], net.gateway[2], net.gateway[3] });
+    board.uart.print("{s}: bound {d}.{d}.{d}.{d}, router {d}.{d}.{d}.{d}\r\n", .{ if (dhcp.bound()) "dhcp" else "static", a[0], a[1], a[2], a[3], net.gateway[0], net.gateway[1], net.gateway[2], net.gateway[3] });
 
     node.init(.{
         .node_id = board.uniqueId(),

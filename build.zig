@@ -1069,7 +1069,13 @@ pub fn build(b: *Build) void {
                 .teensy41 => 0x402D_8000, // unused: the Teensy package has its own driver
             });
             board_mod.addOptions("board_config", board_config);
+            // Network settings for apps that join a gateway: its address, and a static
+            // address to fall back on where nothing answers DHCP (a bench network).
+            const app_config = b.addOptions();
+            app_config.addOption([]const u8, "gateway", b.option([]const u8, "gateway", "Gateway address for firmware apps (default 192.168.77.1)") orelse "192.168.77.1");
+            app_config.addOption([]const u8, "static_ip", b.option([]const u8, "static-ip", "Static address when no DHCP answers (default: wait for DHCP)") orelse "");
             app_mod.addImport("board", board_mod);
+            app_mod.addOptions("app_config", app_config);
             app_mod.addImport("qnnet", qnnet_mod);
             // The microcontroller core itself, with its codec, for firmware that runs a node.
             const fw_mcu_mod = b.createModule(.{
@@ -1158,6 +1164,17 @@ pub fn build(b: *Build) void {
             const gw = b.addExecutable(.{ .name = "qnnt-gateway-check", .root_module = gw_mod });
             const install_gw = b.addInstallArtifact(gw, .{ .dest_dir = .{ .override = .{ .custom = "firmware" } } });
             b.step("qemu-gateway", "Build the Linux gateway for the QEMU scenarios").dependOn(&install_gw.step);
+
+            // The same gateway for this machine, for boards on a bench network.
+            const host_gw_mod = b.createModule(.{
+                .root_source_file = b.path("examples/mcu/gateway_check.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            host_gw_mod.addImport("qnnt", qnnt_lib_mod);
+            const host_gw = b.addExecutable(.{ .name = "qnnt-gateway-check", .root_module = host_gw_mod });
+            b.step("mcu-gateway", "Build qnnt-gateway-check for this machine").dependOn(&b.addInstallArtifact(host_gw, .{}).step);
         }
 
         const smoke_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });

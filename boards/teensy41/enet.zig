@@ -50,6 +50,10 @@ const pad_gpio_output: u32 = 0x0038;
 const pad_mdio: u32 = 0xF829;
 const pad_rmii: u32 = 0xB0E9;
 const pad_rmii_clock: u32 = 0x0031;
+// Pull-ups and pull-downs that hold the PHY's strap pins while it comes out of reset: the
+// DP83825I reads its address and mode from its RX pins then.
+const pad_strap_pullup: u32 = 0xF038;
+const pad_strap_pulldown: u32 = 0x3038;
 const mux_gpio: u32 = 5;
 const mux_mdio: u32 = 0;
 const mux_rmii: u32 = 3;
@@ -68,6 +72,9 @@ pub const Enet = struct {
     tx_next: usize = 0,
     rx_errors: u32 = 0,
     tx_full: u32 = 0,
+    /// What the PHY's ID registers read during init, for diagnosing a NoPhy.
+    phy_id1: u16 = 0,
+    phy_id2: u16 = 0,
 
     /// Clocks, pads, PHY power and reset, then the MAC. Fails when no PHY answers, which
     /// on a Teensy 4.0 or a 4.1 without its PHY populated is the expected outcome.
@@ -88,7 +95,16 @@ pub const Enet = struct {
         // The MAC drives the reference clock out to the PHY.
         reg(r.GPR1).* = (reg(r.GPR1).* & ~r.GPR1_ENET1_CLK_SEL) | r.GPR1_ENET_IPG_CLK_S_EN | r.GPR1_ENET1_TX_CLK_DIR;
 
-        // PHY power and reset lines: off and held in reset while the pads are set.
+        // Strap pins first, pads only (their mux stays as reset left it): RXD0, CRS_DV and
+        // RX_ER low, RXD1 high, held while the PHY powers up and comes out of reset. The
+        // RMII function goes onto these pins only afterwards, or the PHY latches whatever
+        // the RMII pads' pulls say instead -- another address, another mode.
+        r.padMux(r.PAD_B1_04).* = pad_strap_pulldown;
+        r.padMux(r.PAD_B1_06).* = pad_strap_pulldown;
+        r.padMux(r.PAD_B1_05).* = pad_strap_pullup;
+        r.padMux(r.PAD_B1_11).* = pad_strap_pulldown;
+
+        // PHY power and reset lines: off, and reset not asserted, while the rest is set.
         r.padMux(r.PAD_B0_15).* = pad_gpio_output;
         r.padMux(r.PAD_B0_14).* = pad_gpio_output;
         r.padMux(r.MUX_B0_15).* = mux_gpio;
@@ -97,20 +113,14 @@ pub const Enet = struct {
         reg(r.GPIO7_DR_CLEAR).* = 1 << 15;
         reg(r.GPIO7_DR_SET).* = 1 << 14;
 
+        // MDIO open drain with a pull-up; MDC push-pull.
         r.padMux(r.PAD_B1_15).* = pad_mdio;
-        r.padMux(r.PAD_B1_14).* = pad_mdio;
+        r.padMux(r.PAD_B1_14).* = pad_rmii;
         r.padMux(r.MUX_B1_15).* = mux_mdio;
         r.padMux(r.MUX_B1_14).* = mux_mdio;
         r.padMux(r.SEL_ENET_MDIO).* = 2;
-        inline for (.{ r.PAD_B1_04, r.PAD_B1_05, r.PAD_B1_06, r.PAD_B1_07, r.PAD_B1_08, r.PAD_B1_09, r.PAD_B1_11 }) |p| r.padMux(p).* = pad_rmii;
-        inline for (.{ r.MUX_B1_04, r.MUX_B1_05, r.MUX_B1_06, r.MUX_B1_07, r.MUX_B1_08, r.MUX_B1_09, r.MUX_B1_11 }) |m| r.padMux(m).* = mux_rmii;
         r.padMux(r.PAD_B1_10).* = pad_rmii_clock;
         r.padMux(r.MUX_B1_10).* = mux_rmii_clock;
-        r.padMux(r.SEL_ENET_IPG_CLK_RMII).* = 1;
-        r.padMux(r.SEL_ENET0_RXDATA).* = 1;
-        r.padMux(r.SEL_ENET1_RXDATA).* = 1;
-        r.padMux(r.SEL_ENET_RXEN).* = 1;
-        r.padMux(r.SEL_ENET_RXERR).* = 1;
 
         // Reset the MAC (which also clears MSCR), then the MDIO clock, then the PHY:
         // power on, a 25 µs reset pulse, and time to wake.
@@ -123,7 +133,19 @@ pub const Enet = struct {
         waitUs(now_us, 25);
         reg(r.GPIO7_DR_SET).* = 1 << 14;
         waitUs(now_us, 2_000);
-        if (mdioRead(phy_idr1) != 0x2000 or mdioRead(phy_idr2) & 0xFFF0 != 0xA140) return error.NoPhy;
+        self.phy_id1 = mdioRead(phy_idr1);
+        self.phy_id2 = mdioRead(phy_idr2);
+        if (self.phy_id1 != 0x2000 or self.phy_id2 & 0xFFF0 != 0xA140) return error.NoPhy;
+
+        // Now the RMII function onto the data pins.
+        inline for (.{ r.PAD_B1_04, r.PAD_B1_05, r.PAD_B1_06, r.PAD_B1_07, r.PAD_B1_08, r.PAD_B1_09, r.PAD_B1_11 }) |p| r.padMux(p).* = pad_rmii;
+        inline for (.{ r.MUX_B1_04, r.MUX_B1_05, r.MUX_B1_06, r.MUX_B1_07, r.MUX_B1_08, r.MUX_B1_09, r.MUX_B1_11 }) |m| r.padMux(m).* = mux_rmii;
+        r.padMux(r.SEL_ENET_IPG_CLK_RMII).* = 1;
+        r.padMux(r.SEL_ENET0_RXDATA).* = 1;
+        r.padMux(r.SEL_ENET1_RXDATA).* = 1;
+        r.padMux(r.SEL_ENET_RXEN).* = 1;
+        r.padMux(r.SEL_ENET_RXERR).* = 1;
+
         // RMII with the 50 MHz reference, short elastic buffer; link LED active high.
         mdioWrite(phy_rcsr, (1 << 7) | 1);
         mdioWrite(phy_ledcr, (1 << 9) | (1 << 7));

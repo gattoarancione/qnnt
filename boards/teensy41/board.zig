@@ -374,20 +374,31 @@ fn faultBlink() noreturn {
 
 // ------------------------------------------------------------------ randomness
 
-/// 64 bits from the TRNG: program mode with defaults, start, wait for entropy, read.
+/// 64 bits from the TRNG. The sequence QNEthernet's entropy code uses on this chip (a fact
+/// about the hardware): reset to defaults in program mode with any error cleared, start
+/// the generator, then read ENT15 once to throw away whatever was there -- that is what
+/// clears ENT_VAL and starts a fresh generation -- and wait for it. Without that discard
+/// the same stale value comes back on every boot.
 pub fn random64() u64 {
     reg(r.CCGR6).* |= 3 << 12;
     const mctl = reg(r.TRNG_MCTL);
-    mctl.* = (1 << 16) | (1 << 6); // PRGM, RST_DEF
-    mctl.* = mctl.* & ~@as(u32, 1 << 16); // run
-    while (mctl.* & (1 << 10) == 0) {} // ENT_VAL
-    var v: u64 = 0;
-    var i: usize = 0;
-    while (i < 16) : (i += 1) {
-        const w = reg(r.TRNG_ENT0 + i * 4).*;
-        if (i < 2) v = (v << 32) | w; // reading all sixteen restarts generation
+    const prgm: u32 = 1 << 16;
+    const err: u32 = 1 << 12;
+    const ent_val: u32 = 1 << 10;
+    const rst_def: u32 = 1 << 6;
+    mctl.* = prgm | err | rst_def;
+    mctl.* = 2; // run; sample mode: von Neumann with the raw checker
+    while (true) {
+        _ = reg(r.TRNG_ENT0 + 15 * 4).*;
+        while (mctl.* & (ent_val | err) == 0) {}
+        if (mctl.* & err != 0) {
+            mctl.* = err | 2; // clear the error and go again
+            continue;
+        }
+        const hi = reg(r.TRNG_ENT0).*;
+        const lo = reg(r.TRNG_ENT0 + 4).*;
+        return (@as(u64, hi) << 32) | lo;
     }
-    return v;
 }
 
 // ------------------------------------------------------------------ identity

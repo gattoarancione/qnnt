@@ -693,7 +693,7 @@ Configuration is a compile-time value, not environment variables. The same setti
    - Then qnnet (ARP, IPv4, ICMP, DHCP, TCP), with its scripted tests and fuzzers on the host.
    - Then the `mps2-an386` and `an500` board support, and the interop suite in QEMU in CI.
    - lwIP as a second transport on the same QEMU board, for the comparison.
-5. **Teensy 4.1** (written and building, Dec 2, 2026; not yet run on a board -- see boards/teensy41/README.md): boot header, clocks, FlexRAM, MPU and caches, ENET and PHY driver, IEEE 1588 timestamps, TRNG and UART. Then the interop suite and the benchmarks on the board, budgets written back here, and the optional Arduino package.
+5. **Teensy 4.1** (running on the board, Dec 2, 2026 -- see boards/teensy41/README.md): boot header, clocks, FlexRAM, MPU and caches, ENET and PHY driver, IEEE 1588 timestamps, TRNG and UART. Then the interop suite and the benchmarks on the board, budgets written back here, and the optional Arduino package.
 6. **Live update on the Teensy** (in progress; see "Live update on the Teensy" and "Phase 6 so far"):
    - **The slot logic first, on the host** (done, Dec 2, 2026): slot image format, slot table, stage 1's choice, with the power-cut tests against a simulated flash; Ed25519 signing and checking.
    - **The tools:** `qnnt-image` (ELF to signed slot image) and `qnnt-flash` (the transfer, with resume).
@@ -737,9 +737,11 @@ Found on the way, for later:
 
 - **Host-side liveness timeouts end MCU connections under heavy loss.** At 10% loss both ways, the host closed some federation and subscription connections during long retransmission stalls (lwIP reported no error of its own). qnnet recovered before anything was lost, but the host's thresholds deserve a look before boards on lossy links (Wi-Fi) depend on them.
 
-### Phase 5 so far
+### Phase 5 as built
 
-Without a board yet, phase 5 has been taken as far as building and static checks go. `boards/teensy41/` holds the whole board support in Zig: the boot image (FlexSPI configuration block, image vector table, boot data), the reset path into ITCM and DTCM, MPU and caches, the 600 MHz clock with its voltage step, a GPT1 microsecond clock, the LED, the TRNG, the fused MAC, a polled USB CDC serial port (with the 134-baud reboot into the bootloader), and the Ethernet MAC with the DP83825I PHY. `zig build firmware -Dboard=teensy41 -Dapp=…` builds `blink`, `usb_hello`, `ping` and `leaf` to Intel HEX for `teensy_loader_cli`, and CI builds them.
+On the board, Dec 2, 2026: every bring-up step passed, through the qnnt node itself -- `leaf` against a gateway on a Mac, with time synchronised (bound ±327 µs, the gateway proven) and 301 frames out and 150 in, in order. Pings: 0.46-1.1 ms, no loss. Two bugs only the board could show, both fixed: the PHY's strap pins were muxed to RMII before its reset, so it latched another address; and the TRNG returned stale entropy until a read of ENT15 cleared ENT_VAL. Details and figures in boards/teensy41/README.md. Still to do: IEEE 1588 timestamps, interrupts and sleeping, benchmarks, the optional Arduino package.
+
+Before the board arrived, phase 5 had been taken as far as building and static checks go. `boards/teensy41/` holds the whole board support in Zig: the boot image (FlexSPI configuration block, image vector table, boot data), the reset path into ITCM and DTCM, MPU and caches, the 600 MHz clock with its voltage step, a GPT1 microsecond clock, the LED, the TRNG, the fused MAC, a polled USB CDC serial port (with the 134-baud reboot into the bootloader), and the Ethernet MAC with the DP83825I PHY. `zig build firmware -Dboard=teensy41 -Dapp=…` builds `blink`, `usb_hello`, `ping` and `leaf` to Intel HEX for `teensy_loader_cli`, and CI builds them.
 
 Values come from PJRC's Teensy core and, for the Ethernet wiring, the board facts QNEthernet relies on (AGPL; no code used). The boot structures were checked word for word against PJRC's, and the alignments the hardware needs against the linked image. Decisions made for this first version: logs over USB serial (no adapter needed), polling rather than interrupts, legacy Ethernet descriptors -- the enhanced ones, with IEEE 1588 timestamps, wait until their layout can be verified on the board. Bring-up order and what each failure points to: boards/teensy41/README.md.
 
