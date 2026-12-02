@@ -30,6 +30,8 @@
 //!   QNNT_LOCAL_SOCKETS     1 (default) or 0: same-host traffic over Unix sockets
 //!   QNNT_SOCKET_DIR        where those sockets go (default /tmp/qnnt-<uid>)
 //!   QNNT_COALESCE          1 (default) or 0: a scheduled publisher's small messages share writes
+//!   QNNT_DELAYED_ACKS      0 (default) or 1: subscribers delay their TCP ACKs (Linux), for
+//!                          publishers with Nagle off, such as MCU leaves
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -154,6 +156,12 @@ pub fn configureFromEnvironment() void {
         if (parseBool(text)) |on| {
             _ = qnnt.setCoalesceFn(on);
         } else reject("QNNT_COALESCE", text);
+    }
+
+    if (get("QNNT_DELAYED_ACKS")) |text| {
+        if (parseBool(text)) |on| {
+            _ = qnnt.setDelayedAcksFn(on);
+        } else reject("QNNT_DELAYED_ACKS", text);
     }
 
     if (get("QNNT_SOCKET_DIR")) |text| {
