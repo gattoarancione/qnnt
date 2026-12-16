@@ -940,6 +940,56 @@ test "removeSubscriber takes every subscription on the topic" {
     try testing.expect(!qnnt.removeSubscriber("test/remove/twice"));
 }
 
+/// Descriptors open in this process. Publisher and subscriber both live here, so a
+/// connection either side fails to close shows up in the count.
+fn openDescriptors() usize {
+    var n: usize = 0;
+    var fd: std.c.fd_t = 0;
+    while (fd < 4096) : (fd += 1) {
+        if (std.c.fcntl(fd, std.c.F.GETFD) != -1) n += 1;
+    }
+    return n;
+}
+
+test "a subscriber that leaves does not leak the publisher's descriptor" {
+    try startNode();
+    defer qnnt.deinit();
+
+    // No source: the test publishes itself, so it knows when the failed write happens.
+    try testing.expect(qnnt.runPublisher("test/leak/feed", null, null, null));
+    try waitForTopic("test/leak/feed", true, 3000);
+
+    const Cycle = struct {
+        fn run() !void {
+            try testing.expect(qnnt.subscribe("test/leak/feed", &onMessage, null));
+            try testing.expect(qnnt.waitForSubscriber("test/leak/feed", 5000));
+            try testing.expect(qnnt.removeSubscriber("test/leak/feed"));
+            // The publisher learns of the departure only by writing: keep publishing
+            // until the failed write drops the subscriber (deliver, in qnnt.zig).
+            var waited: usize = 0;
+            while (qnnt.subscriberCount("test/leak/feed") != 0) : (waited += 10) {
+                if (waited > 5000) return error.SubscriberNeverDropped;
+                qnnt.publish("test/leak/feed", "tick\n") catch {};
+                qnnt.sleepMs(10);
+            }
+        }
+    };
+
+    // One cycle first, so whatever the library opens once and keeps is in the baseline.
+    try Cycle.run();
+    const before = openDescriptors();
+    const cycles = 20;
+    for (0..cycles) |_| try Cycle.run();
+    const after = openDescriptors();
+
+    // Without the close in deliver, one descriptor per cycle. A little slack for a socket
+    // still being torn down when the count is taken.
+    if (after > before + 2) {
+        std.debug.print("descriptors: {d} before {d} cycles, {d} after\n", .{ before, cycles, after });
+        return error.DescriptorLeak;
+    }
+}
+
 test "a publisher can be removed and the topic published again" {
     try startNode();
     defer qnnt.deinit();
