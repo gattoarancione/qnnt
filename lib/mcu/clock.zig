@@ -102,10 +102,19 @@ pub const Clock = struct {
     fn advance(c: *Clock, now_us: u64) void {
         if (!c.synced) return;
         const elapsed = now_us -| c.slewed_local_us;
-        c.slewed_local_us = @max(c.slewed_local_us, now_us);
         const max_step: i64 = @intCast(@min(elapsed * max_slew_ppm / 1_000_000, std.math.maxInt(i32)));
         const gap = c.target_us - c.offset_us;
-        c.offset_us += std.math.clamp(gap, -max_step, max_step);
+        const step = std.math.clamp(gap, -max_step, max_step);
+        c.offset_us += step;
+        if (step == gap) {
+            // Caught up: nothing owed, so the time is spent.
+            c.slewed_local_us = @max(c.slewed_local_us, now_us);
+        } else {
+            // Spend only the time this step accounts for, and carry the rest. Spending all
+            // of it lost a correction read more often than every 2 ms: each call's step
+            // rounded to zero and took its elapsed time with it.
+            c.slewed_local_us += @abs(step) * 1_000_000 / max_slew_ppm;
+        }
     }
 };
 
@@ -140,6 +149,23 @@ test "a backward correction is slewed, never stepped, and bus time never decreas
     }
     // 50 ms at 500 ppm takes 100 s of local time; by 200 s it is done.
     try testing.expectEqual(@as(i64, 9_950_000), c.offset_us);
+}
+
+test "the correction is slewed in however often bus time is read" {
+    // Every 7 µs, as a fast main loop does: each call alone is worth no whole microsecond
+    // of slew, which once meant the correction never arrived.
+    for ([_]u64{ 7, 1_999, 250_000 }) |every| {
+        var c: Clock = .{};
+        c.addSample(smp(1_000_000, 1000), 0);
+        c.addSample(smp(1_000_400, 600), 1_000);
+        var t: u64 = 1_000;
+        while (t < 401_000) : (t += every) _ = c.busNow(t);
+        // Never faster than 500 ppm: at most 200 µs of the 400 in the first 0.4 s.
+        try testing.expect(c.offset_us <= 1_000_200);
+        if (every < 250_000) try testing.expect(c.offset_us >= 1_000_199);
+        while (t < 2_000_000) : (t += every) _ = c.busNow(t);
+        try testing.expectEqual(@as(i64, 1_000_400), c.offset_us);
+    }
 }
 
 test "a large forward error is stepped" {
