@@ -1,6 +1,6 @@
 # qnnt on microcontrollers: a main-loop node — plan
 
-Dec 1, 2026 · Claudio Russo · status: proposal
+Dec 1, 2026, updated Dec 21, 2026 · Claudio Russo · status: phases 1-6 done; phase 5 leftovers and phase 7 open
 
 ## Summary
 
@@ -693,8 +693,8 @@ Configuration is a compile-time value, not environment variables. The same setti
    - Then qnnet (ARP, IPv4, ICMP, DHCP, TCP), with its scripted tests and fuzzers on the host.
    - Then the `mps2-an386` and `an500` board support, and the interop suite in QEMU in CI.
    - lwIP as a second transport on the same QEMU board, for the comparison.
-5. **Teensy 4.1** (running on the board, Dec 2, 2026 -- see boards/teensy41/README.md): boot header, clocks, FlexRAM, MPU and caches, ENET and PHY driver, IEEE 1588 timestamps, TRNG and UART. Then the interop suite and the benchmarks on the board, budgets written back here, and the optional Arduino package.
-6. **Live update on the Teensy** (in progress; see "Live update on the Teensy" and "Phase 6 so far"):
+5. **Teensy 4.1** (running on the board, Dec 2, 2026 -- see boards/teensy41/README.md; IEEE 1588, interrupts and sleep, benchmarks and the Arduino package still open): boot header, clocks, FlexRAM, MPU and caches, ENET and PHY driver, IEEE 1588 timestamps, TRNG and UART. Then the interop suite and the benchmarks on the board, budgets written back here, and the optional Arduino package.
+6. **Live update on the Teensy** (done, Dec 2, 2026; see "Live update on the Teensy" and "Phase 6 so far"):
    - **The slot logic first, on the host** (done, Dec 2, 2026): slot image format, slot table, stage 1's choice, with the power-cut tests against a simulated flash; Ed25519 signing and checking.
    - **The tools:** `qnnt-image` (ELF to signed slot image) and `qnnt-flash` (the transfer, with resume).
    - **The node side:** the update topics, background programming as a state machine, the confirm and rollback flow; tested on the POSIX port against a real gateway, with a file as flash.

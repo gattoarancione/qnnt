@@ -1,6 +1,6 @@
 # qnnt adaptive local transport — design
 
-Nov 26, 2026, updated Nov 27, 2026 with the i.MX8M Plus results · Claudio Russo
+Nov 26, 2026, updated Nov 27, 2026 with the i.MX8M Plus results, and Dec 21, 2026 with rollout step 1 built · Claudio Russo
 
 ## Summary
 
@@ -306,8 +306,56 @@ The i.MX run set the threshold at 16 KiB and changed the downgrade; what remains
 
 ### Rollout
 
-1. Connect handshake, registry advertisement and per-message sequence numbers: the base everything else negotiates on.
+1. Connect handshake, registry advertisement and per-message sequence numbers: the base everything else negotiates on. **Done, Dec 21, 2026; see "Step 1 as built".**
 2. keep\_last on the socket and TCP paths, which removes the slow-subscriber stall on its own.
 3. The strict ring, behind `QNNT_RING_THRESHOLD`, default 0 (off), for one release.
 4. The ring on by default once the failure tests are in; the board results are.
 5. keep\_last readers on the ring.
+
+### Step 1 as built
+
+Done, Dec 21, 2026. The wire format is in `lib/proto/stream.zig`, beside the other pure protocol code, so the microcontroller core can use it later. The library's two read loops (`subscribeLoop` and `subscribeFramesLoop`) and the publisher's two accept loops use it, so every binding and tool gets it with no change of its own.
+
+- **The handshake.** A subscriber sends `QNNT/2 hello delivery=strict ring=0` as it connects, but only to a publisher the registry advertised as `v=2`. The publisher answers with a line that starts with the byte 0xFF, `welcome` or `refuse <reason>`. 0xFF can't start a text message (it isn't UTF-8) or a TOLD frame (type 0xF is the extension type, which nothing writes). So a subscriber that said `hello` to a publisher that doesn't know it tells the answer from data by its first byte, and carries on with a bare stream. That covers a stale advertisement, such as an old publisher restarted on the same address, which the table under Mixed versions doesn't.
+- **The legacy wait.** The publisher waits up to 200 ms for `hello`, in its accept loop rather than on a thread per connection: a thread per connection would leave one finished thread to join for every reconnect. A current subscriber sends `hello` at once and doesn't wait; an old one waits once per connection. A stopping loop skips the wait for its own waker, so removing a publisher isn't slowed down.
+- **Items.** After `welcome`, every write is one item: a 16-byte header (length, kind, flags, count, sequence number of the first message) and then the data.
+  - A coalesced batch is one item holding `count` messages, numbered by message, so it is still one write. Header and data go out in one `sendmsg`.
+  - Item kinds the reader doesn't know are skipped whole, which leaves room for the ring's markers.
+  - The header has no time field: nothing uses one yet, and it would cost 8 bytes per write.
+- **The advertisement.** The registration line carries `v=2`, and the `sub` reply returns it on a line of its own, which older clients ignore. Federation carries it as an optional 8th `fed-entry` field, so a subscriber on another host learns it too. A peer that predates the field drops it, and the stream between those hosts then stays version 1, which works.
+- **Differences from the design above:**
+  - **No `framing` token.** A publisher doesn't know its framing: the subscriber chooses it, with `subscribe` or `subscribeFrames`.
+  - **No `block` token,** and `delivery` is always answered `strict`: both arrive with `keep_last` in step 2. A `keep_last` hello is welcomed as `strict`, which gives that subscriber more than it asked for and never less.
+- **The subscriber's reader** takes the headers out in place, in the buffer the socket is read into, so the line and TOLD readers above it are unchanged. Large bodies go from the socket straight into the caller's memory, as on a bare stream. Gaps in the numbering are counted and printed. A strict stream never has one, so there is no event or API for them until step 2 makes them possible.
+
+**Cost.** node-3 → node-4, unpaced, ReleaseFast, on the Mac (M4 Pro); median of node-4's one-second reports, two rounds alternating builds, 21 Dec 2026. Frames per second:
+
+| Payload | Path | Before | After | Change |
+| --- | --- | --- | --- | --- |
+| 64 B | Unix socket | 11.96 M | 11.83 M | −1.1% |
+| 1 KiB | Unix socket | 2.17 M | 2.20 M | +1.4% |
+| 16 KiB | Unix socket | 179 k | 177 k | −1.1% |
+| 256 KiB | Unix socket | 13.7 k | 13.4 k | −1.5% |
+| 64 B | TCP | 10.20 M | 10.21 M | 0% |
+| 16 KiB | TCP | 180 k | 186 k | +3% (noise) |
+
+Within run-to-run noise. Two earlier versions of the reader were not:
+- a wrapper over the socket reader with a 64-byte buffer of its own refilled once per frame, and cost **22%** at 64 B;
+- with a 64 KiB buffer instead, every byte was copied once more, and it cost **7%**.
+
+Reading in place removed the copy. A wrapper over a *buffered* socket reader also hung: `Io.Reader.readVec` blocks on the socket after handing over the bytes it already holds. So the framed reader reads through an unbuffered one.
+
+**Tests.**
+- Pure: the header, `hello` and the answers round trip, and what can't be read safely is refused. A `fed-entry` with and without the new field parses, and the module builds for a bare-metal Cortex-M4.
+- The framed reader alone: a line split over two items, an unknown item kind, a body larger than the buffer, and a gap counted exactly.
+- End to end:
+  - a current subscriber is welcomed, and lines arrive exactly as on a bare stream, including a message split over two publishes;
+  - a subscriber that says nothing gets the bare stream after the wait;
+  - a raw `hello` over TCP gets numbered items from a coalescing publisher, with no gap or repeat and batches counted by message;
+  - a publisher advertised as `v=2` that doesn't answer is read as a bare stream.
+
+  The MCU interop tests cover a version-1 peer in both directions, since the MCU core doesn't speak version 2.
+- Three mutations are caught: numbering by write instead of by message, a subscriber that reads framed bytes as bare ones, and the header sent as a write of its own.
+
+**Not yet.** Skips have no event or API, since nothing produces one before step 2. `qnnt-perf` still counts misses from a field in the payload, not from the transport's numbers. The 200 ms wait isn't configurable (the open question stands). An old subscriber over the Unix socket isn't tested on its own: it goes through the same accept code as over TCP.
+

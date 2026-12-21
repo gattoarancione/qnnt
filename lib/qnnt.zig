@@ -43,6 +43,9 @@ const QnntNode = struct {
     address: net.IpAddress,
     since_us: u64, // when it connected
     messages: u64, // messages successfully written to it
+    /// Answered `hello`, so every write to it carries a transport header (proto/stream.zig).
+    /// False for a subscriber that predates the handshake: it gets the bare bytes, as always.
+    framed: bool = false,
 };
 
 // One subscriber of one topic. Only the node publishing that topic holds the
@@ -92,6 +95,10 @@ pub const TopicEntry = struct {
     local_path: LocalPath = .{},
     /// Stream or procedure. See `EntryKind`.
     kind: EntryKind = .topic,
+    /// The data-stream version the publisher speaks: 1, or 2 for one that answers `hello`
+    /// (proto/stream.zig). Advertised in `sub` replies and federated, so subscribers know
+    /// whether to say `hello`. A hint: the handshake itself decides.
+    stream: u8 = 1,
     first_us: u64, // first time this topic was registered
     last_us: u64, // most recent refresh
 
@@ -502,6 +509,7 @@ fn stopAndForget(name: []const u8, kind: TopicKind, label: []const u8) bool {
             for (list.items) |node| node.client.close(io);
             list.deinit(allocator);
         }
+        _ = topic_seq.remove(token.topic);
     }
 
     // Best effort, and deliberately after the workers are gone: the refresh loop would
@@ -973,6 +981,10 @@ pub fn sleepMsInterruptible(ms: u64) bool {
 }
 
 var subscribers: std.StringHashMap(std.ArrayList(QnntNode)) = .init(allocator);
+/// The sequence number the next message on each published topic gets, keyed and guarded
+/// like `subscribers`. One counter per topic, not per subscriber: every framed subscriber
+/// sees the same numbers, so a gap means the same messages for all of them.
+var topic_seq: std.StringHashMap(u64) = .init(allocator);
 var subscribers_mutex: Io.Mutex = .init;
 
 // ---------------------------------------------------------------- connection events
@@ -1152,6 +1164,17 @@ pub fn subscriberCountFn(topic: []const u8) usize {
     defer subscribers_mutex.unlock(io);
     if (subscribers.getPtr(topic)) |list| return list.items.len;
     return 0;
+}
+
+/// How many of `topic`'s subscribers said `hello` and get a framed stream. For tests and
+/// tools; not part of the bindings.
+pub fn framedSubscriberCountFn(topic: []const u8) usize {
+    subscribers_mutex.lockUncancelable(io);
+    defer subscribers_mutex.unlock(io);
+    const list = subscribers.getPtr(topic) orelse return 0;
+    var n: usize = 0;
+    for (list.items) |node| n += @intFromBool(node.framed);
+    return n;
 }
 
 /// Block until `topic` has at least one connected subscriber, or the timeout expires.
@@ -1543,9 +1566,19 @@ fn clientCommand(command: []const u8) !Reply {
             try buffer.print(allocator, "error: malformed uri '{s}', expected tcp://<host>:<port>\n", .{uri});
             return ownedReply(&buffer);
         };
-        // An optional `unix://` after the TCP endpoint: the same publisher, for this host.
-        const local = if (it.next()) |extra| parseUnixUri(extra) orelse LocalPath{} else LocalPath{};
-        try registerTopic(topic, endpoint, node_id, .topic, local);
+        // Optional tokens after the TCP endpoint, in any order and each ignored by a registry
+        // that predates it: `unix://` (the same publisher, for this host) and `v=2` (it
+        // answers the stream handshake, proto/stream.zig).
+        var local: LocalPath = .{};
+        var stream: u8 = 1;
+        while (it.next()) |extra| {
+            if (parseUnixUri(extra)) |path| {
+                local = path;
+            } else if (std.mem.eql(u8, extra, proto.stream.advert_token)) {
+                stream = proto.stream.version;
+            }
+        }
+        try registerTopic(topic, endpoint, node_id, .topic, local, stream);
         try buffer.print(allocator, "ok\n", .{});
     } else if (eqlAny(verb, &.{"rpc"})) {
         // "rpc <procedure> tcp://<host>:<port>" — a responder registering its endpoint.
@@ -1558,7 +1591,7 @@ fn clientCommand(command: []const u8) !Reply {
             return ownedReply(&buffer);
         };
         const local = if (it.next()) |extra| parseUnixUri(extra) orelse LocalPath{} else LocalPath{};
-        try registerTopic(name, endpoint, node_id, .responder, local);
+        try registerTopic(name, endpoint, node_id, .responder, local, 1);
         try buffer.print(allocator, "ok\n", .{});
     } else if (eqlAny(verb, &.{"rpc-find"})) {
         // `sub` for procedures, and deliberately a separate verb: it refuses to answer for
@@ -1605,6 +1638,10 @@ fn clientCommand(command: []const u8) !Reply {
                 // first and `drainReply` discards the rest.
                 if (entry.local and entry.local_path.isSet()) {
                     try buffer.print(allocator, "unix://{s}\n", .{entry.local_path.slice()});
+                }
+                // Another, read the same way: the publisher answers `hello`.
+                if (entry.stream >= proto.stream.version) {
+                    try buffer.print(allocator, "{s}\n", .{proto.stream.advert_token});
                 }
             }
         } else {
@@ -1740,8 +1777,9 @@ fn writeHelp(buffer: *std.ArrayList(u8)) !void {
         \\#   list                 registered topics: publisher, subscribers, age, state
         \\#   subs <topic>         who is subscribed to a topic: address, connected, messages
         \\#   sub <topic>          resolve a topic to its publisher URI, plus its unix://
-        \\#                        path when the publisher is on this host
-        \\#   pub <topic> <uri> [unix://path]
+        \\#                        path when the publisher is on this host, and v=2 when
+        \\#                        it answers the stream handshake
+        \\#   pub <topic> <uri> [unix://path] [v=2]
         \\#                        register or refresh a topic's publisher endpoint
         \\#   epoch                who holds the directory, and its version
         \\#   port <topic> [skip n] the port that topic should listen on, 0 for 'any'
@@ -2025,7 +2063,7 @@ fn writeStatus(buffer: *std.ArrayList(u8)) !void {
 // Record (or refresh) a topic's publisher endpoint in the discovery directory.
 // The topic key arrives in a transient network buffer, so it is heap-owned on
 // first insert and left untouched on refresh.
-fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kind: EntryKind, local_path: LocalPath) !void {
+fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kind: EntryKind, local_path: LocalPath, stream: u8) !void {
     const now_us: u64 = @intCast(nowMicrosFn());
 
     // Notified after the lock is released: waking a connector while holding the directory
@@ -2057,6 +2095,7 @@ fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kin
             .conflict_us = 0,
             .local = true,
             .kind = kind,
+            .stream = stream,
         };
         changed = true;
         return;
@@ -2076,6 +2115,7 @@ fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kin
         gop.value_ptr.version = now_us;
         gop.value_ptr.local = true;
         gop.value_ptr.kind = kind;
+        gop.value_ptr.stream = stream;
         return;
     }
 
@@ -2091,6 +2131,7 @@ fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kin
     gop.value_ptr.conflict_us = now_us;
     gop.value_ptr.local = true;
     gop.value_ptr.kind = kind;
+    gop.value_ptr.stream = stream;
     gop.value_ptr.origin = origin;
     gop.value_ptr.endpoint = endpoint;
     gop.value_ptr.local_path = local_path;
@@ -2734,6 +2775,8 @@ fn listenLocal() ?LocalListener {
 const Resolved = struct {
     endpoint: net.IpAddress,
     local: LocalPath = .{},
+    /// The data-stream version the registry advertised: 2 means say `hello`.
+    stream: u8 = 1,
 };
 
 const Dialed = struct { stream: net.Stream, local: bool };
@@ -3285,13 +3328,30 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
         defer subscribers_mutex.unlock(io);
 
         if (subscribers.getPtr(topic)) |list_ptr| {
+            // One header for every framed subscriber: the numbers are the topic's, and the
+            // batch is one item -- `count` messages, `data.len` bytes -- so still one write.
+            const seq_ptr = topic_seq.getPtr(topic);
+            const header = proto.stream.Header.encode(.{
+                .len = std.math.cast(u32, data.len) orelse return error.FrameTooLarge,
+                .count = std.math.cast(u16, count) orelse return error.FrameTooLarge,
+                .seq = if (seq_ptr) |p| p.* else 0,
+            });
+            if (seq_ptr) |p| p.* += count;
+
             // Iterate backward so a failed-write swapRemove only ever touches
             // indices we've already visited.
             var idx = list_ptr.items.len;
             while (idx > 0) {
                 idx -= 1;
                 var writer = list_ptr.items[idx].client.writer(io, &.{});
-                writer.interface.writeAll(data) catch |err| {
+                // Header and data in one vectored write, never two: a write is a wake-up of
+                // the reader, and coalescing exists to have fewer of them.
+                var vec = [_][]const u8{ &header, data };
+                const written = if (list_ptr.items[idx].framed)
+                    writer.interface.writeVecAll(&vec)
+                else
+                    writer.interface.writeAll(data);
+                written catch |err| {
                     // Named, and named as what it is. "error writing: error.WriteFailed"
                     // told the reader nothing and looked like a fault; a subscriber going
                     // away is the ordinary case, and the useful facts are which topic and
@@ -3458,6 +3518,7 @@ fn nodePublish(token: *TopicToken, source: ?Qnnt.SourceHandler, period_us: u64, 
         subscribers_mutex.lockUncancelable(io);
         defer subscribers_mutex.unlock(io);
         try subscribers.put(topic, .empty);
+        try topic_seq.put(topic, 1);
     }
 
     // The same topic on a Unix socket, for subscribers on this host. Its accept loop owns
@@ -3515,13 +3576,62 @@ fn nodePublish(token: *TopicToken, source: ?Qnnt.SourceHandler, period_us: u64, 
         // late enough that the waker's FIN has certainly arrived and the close is an
         // ordinary passive one.
 
-        try addSubscriber(topic, client, false);
+        // A stopping loop was woken by its own waker, which will never say `hello`:
+        // waiting for one would only add the legacy wait to every removal.
+        const framed = if (token.stopping()) false else acceptHandshake(client) orelse {
+            client.close(io);
+            continue;
+        };
+        try addSubscriber(topic, client, false, framed);
     }
+}
+
+/// The publisher's half of the stream handshake (proto/stream.zig): wait up to
+/// `legacy_wait_ms` for a `hello` and answer it. True when the subscriber said `hello` and
+/// was welcomed, so its writes carry headers; false for one that said nothing in time,
+/// which predates the handshake and gets the bare stream; null when it is gone or refused.
+///
+/// Done in the accept loop, not on a thread of its own: a current subscriber sends `hello`
+/// as it connects, so it costs no wait at all, and only an old one holds the loop, for at
+/// most the wait. A thread per connection would leave a finished thread to join for every
+/// reconnect, until the topic stops.
+fn acceptHandshake(client: net.Stream) ?bool {
+    var line: [proto.stream.max_line]u8 = undefined;
+    var filled: usize = 0;
+    const deadline = @as(u64, @intCast(nowMicrosFn())) + proto.stream.legacy_wait_ms * 1000;
+    while (std.mem.indexOfScalar(u8, line[0..filled], '\n') == null) {
+        if (filled == line.len) return false; // not a handshake: treat it as an old peer
+        const now: u64 = @intCast(nowMicrosFn());
+        if (now >= deadline) {
+            // Nothing, or the start of something that never finished: version 1.
+            return false;
+        }
+        const timeout: Io.Timeout = .{ .duration = .{
+            .raw = Io.Duration.fromMilliseconds(@intCast((deadline - now + 999) / 1000)),
+            .clock = .awake,
+        } };
+        const got = client.socket.receiveTimeout(io, line[filled..], timeout) catch |err| switch (err) {
+            error.Timeout => return false,
+            else => return null,
+        };
+        if (got.data.len == 0) return null; // closed before saying anything
+        filled += got.data.len;
+    }
+
+    const hello = proto.stream.Hello.parse(line[0..filled]) orelse return false;
+    // Only strict delivery exists yet. A `keep_last` subscriber is served strictly and told
+    // so: it gets more than it asked for, never less.
+    _ = hello;
+    var answer_buf: [proto.stream.max_line]u8 = undefined;
+    const answer = (proto.stream.Answer{ .welcome = .{ .delivery = .strict } }).format(&answer_buf);
+    var writer = client.writer(io, &.{});
+    writer.interface.writeAll(answer) catch return null;
+    return true;
 }
 
 /// Put an accepted connection on `topic`'s delivery list and announce it. Shared by the TCP
 /// and Unix accept loops; `local` says which, since a Unix peer has no address to show.
-fn addSubscriber(topic: []const u8, client: net.Stream, local: bool) !void {
+fn addSubscriber(topic: []const u8, client: net.Stream, local: bool, framed: bool) !void {
     const address: net.IpAddress = if (local) .{ .ip4 = .loopback(0) } else client.socket.address;
     var now_count: usize = 0;
     {
@@ -3533,6 +3643,7 @@ fn addSubscriber(topic: []const u8, client: net.Stream, local: bool) !void {
                 .address = address,
                 .since_us = @intCast(nowMicrosFn()),
                 .messages = 0,
+                .framed = framed,
             });
             now_count = list_ptr.items.len;
         }
@@ -3562,7 +3673,11 @@ fn localPublisherLoop(token: *TopicToken, listener_in: LocalListener) void {
             return;
         }
         widenBuffers(client.socket.handle);
-        addSubscriber(token.topic, client, true) catch client.close(io);
+        const framed = acceptHandshake(client) orelse {
+            client.close(io);
+            continue;
+        };
+        addSubscriber(token.topic, client, true, framed) catch client.close(io);
     }
 }
 
@@ -3609,10 +3724,12 @@ fn registerOnce(topic: []const u8, endpoint: net.IpAddress, local: LocalPath) !v
 
     var cmdbuf: [512]u8 = undefined;
 
+    // `v=2` last: an older registry reads the token after the TCP endpoint as a possible
+    // `unix://` and ignores what it is not, and reads no further.
     const cmd = if (local.isSet())
-        try std.fmt.bufPrint(&cmdbuf, "pub {s} tcp://{f} unix://{s}\n", .{ topic, endpoint, local.slice() })
+        try std.fmt.bufPrint(&cmdbuf, "pub {s} tcp://{f} unix://{s} {s}\n", .{ topic, endpoint, local.slice(), proto.stream.advert_token })
     else
-        try std.fmt.bufPrint(&cmdbuf, "pub {s} tcp://{f}\n", .{ topic, endpoint });
+        try std.fmt.bufPrint(&cmdbuf, "pub {s} tcp://{f} {s}\n", .{ topic, endpoint, proto.stream.advert_token });
     try writer.interface.writeAll(cmd);
     discardReply(&reader.interface); // ack; drained so the close stays orderly
 
@@ -3762,13 +3879,214 @@ fn resolveTopic(topic: []const u8) !Resolved {
     // The rest of the reply: a `unix://` line when the publisher is on this host, then the
     // terminator. Read to the end either way, for the reason `drainReply` gives.
     var local: LocalPath = .{};
+    var stream: u8 = 1;
     while (true) {
         const more = reader.interface.takeDelimiterInclusive('\n') catch break;
         if (std.mem.startsWith(u8, more, "# end")) break;
         if (parseUnixUri(more)) |path| local = path;
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, more, " \r\n"), proto.stream.advert_token)) stream = proto.stream.version;
     }
-    return .{ .endpoint = try parsed, .local = local };
+    return .{ .endpoint = try parsed, .local = local, .stream = stream };
 }
+
+/// How a subscription's stream turned out after the handshake.
+const Opened = enum {
+    /// Bare bytes: a publisher that predates the handshake, or was not advertised as knowing it.
+    legacy,
+    /// Welcomed: read it through a `FramedReader`.
+    framed,
+    /// Refused, or not a stream at all: reconnect later.
+    refused,
+};
+
+/// The subscriber's half of the stream handshake (proto/stream.zig). Says `hello` only to
+/// a publisher advertised as knowing it, then tells the answer from data by its first byte,
+/// so a stale advertisement -- a publisher downgraded on the same address -- still ends in
+/// a working version-1 stream rather than a hang.
+fn openStream(topic: []const u8, stream: *net.Stream, reader: *Io.Reader, advertised: u8) Opened {
+    if (advertised < proto.stream.version) return .legacy;
+    var hello_buf: [proto.stream.max_line]u8 = undefined;
+    const hello = (proto.stream.Hello{}).format(&hello_buf);
+    sendAll(stream, hello) catch return .refused;
+
+    const first = reader.peekByte() catch return .refused;
+    if (first != proto.stream.answer_marker) return .legacy;
+    const line = reader.takeDelimiterInclusive('\n') catch return .refused;
+    const answer = proto.stream.Answer.parse(line) orelse {
+        std.debug.print("subscription {s}: the publisher's answer is not one this build reads\n", .{topic});
+        return .refused;
+    };
+    switch (answer) {
+        .welcome => return .framed,
+        .refuse => |reason| {
+            std.debug.print("subscription {s}: refused by the publisher: {s}\n", .{ topic, reason });
+            return .refused;
+        },
+    }
+}
+
+/// A version-2 stream with its item headers taken out: what it yields is exactly the bytes
+/// a version-1 stream would have carried, so the line and TOLD readers above it need no
+/// change -- a message split across items, or several in one, reads as before. On the way
+/// it checks the sequence numbers. A strict stream never has a gap; one that does is
+/// reported, and later, under `keep_last`, counted.
+///
+/// The headers are taken out in place, in the buffer the socket is read into, so the data
+/// is copied no more often than on a version-1 stream. The buffer holds raw stream bytes up
+/// to `raw_end`; the reader's own `end` stops at the next header, so nothing above ever sees
+/// one. Stepping over a header moves only the unread start of a message that straddles it,
+/// usually nothing. A large body is read from the socket straight into the caller's memory,
+/// as a version-1 stream's is. The first version of this copied everything through a second
+/// buffer, and cost 7% of the 64 B frame rate on the Mac.
+const FramedReader = struct {
+    /// The socket, unbuffered: every read lands in this reader's buffer, or the caller's.
+    /// A buffered one would block in `readVec` after handing over what it held.
+    inner: *Io.Reader,
+    topic: []const u8,
+    /// Raw stream bytes in the buffer up to here.
+    raw_end: usize = 0,
+    /// Data bytes of the current item at or after `interface.end`.
+    left: u64 = 0,
+    /// Bytes of an item of unknown kind still to drop.
+    drop: u64 = 0,
+    next_seq: ?u64 = null,
+    skipped: u64 = 0,
+    interface: Io.Reader,
+
+    /// A direct read into the caller's memory is worth it from this size; below it, the
+    /// bytes go through the buffer like any others.
+    const min_read = 4096;
+
+    fn init(inner: *Io.Reader, topic: []const u8, buffer: []u8) FramedReader {
+        return .{
+            .inner = inner,
+            .topic = topic,
+            .interface = .{
+                .vtable = &.{ .stream = stream, .discard = discard, .readVec = readVec, .rebase = rebase },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    /// Bytes read from the socket before the handshake ended -- the start of the first
+    /// items, already in the handshake's buffered reader -- taken over as raw bytes.
+    fn seed(f: *FramedReader, bytes: []const u8) void {
+        @memcpy(f.interface.buffer[0..bytes.len], bytes);
+        f.raw_end = bytes.len;
+    }
+
+    /// Take `n` raw bytes out at `end`: the unread bytes before them move up over them.
+    fn cut(f: *FramedReader, n: usize) void {
+        const r = &f.interface;
+        if (r.end > r.seek) std.mem.copyBackwards(u8, r.buffer[r.seek + n .. r.end + n], r.buffer[r.seek..r.end]);
+        r.seek += n;
+        r.end += n;
+    }
+
+    /// Move everything not yet consumed, exposed or raw, to the start of the buffer.
+    fn compact(f: *FramedReader) void {
+        const r = &f.interface;
+        if (r.seek == 0) return;
+        std.mem.copyForwards(u8, r.buffer[0 .. f.raw_end - r.seek], r.buffer[r.seek..f.raw_end]);
+        r.end -= r.seek;
+        f.raw_end -= r.seek;
+        r.seek = 0;
+    }
+
+    fn readRaw(f: *FramedReader) Io.Reader.Error!void {
+        const r = &f.interface;
+        if (r.buffer.len - f.raw_end < r.buffer.len / 4) f.compact();
+        if (f.raw_end == r.buffer.len) return error.ReadFailed; // a message larger than the buffer, asked for whole
+        var bufs = [_][]u8{r.buffer[f.raw_end..]};
+        f.raw_end += try f.inner.readVec(&bufs);
+    }
+
+    /// Make progress: expose more data, or take a header or dropped bytes out. Reads the
+    /// socket only when there is nothing in the buffer to do either with.
+    fn advance(f: *FramedReader) Io.Reader.Error!void {
+        const r = &f.interface;
+        while (true) {
+            const raw = f.raw_end - r.end;
+            if (f.drop > 0) {
+                const n: usize = @intCast(@min(raw, f.drop));
+                if (n > 0) {
+                    f.cut(n);
+                    f.drop -= n;
+                    continue;
+                }
+            } else if (f.left > 0) {
+                const n: usize = @intCast(@min(raw, f.left));
+                if (n > 0) {
+                    r.end += n;
+                    f.left -= n;
+                    return;
+                }
+            } else if (raw >= proto.stream.header_len) {
+                const h = proto.stream.Header.decode(r.buffer[r.end..][0..proto.stream.header_len]);
+                f.cut(proto.stream.header_len);
+                if (h.kind != .data) {
+                    f.drop = h.len;
+                    continue;
+                }
+                if (f.next_seq) |want| {
+                    if (h.seq > want) {
+                        f.skipped += h.seq - want;
+                        std.debug.print("subscription {s}: {d} message(s) missing before #{d}\n", .{ f.topic, h.seq - want, h.seq });
+                    } else if (h.seq < want) {
+                        std.debug.print("subscription {s}: numbering went back from #{d} to #{d}\n", .{ f.topic, want, h.seq });
+                    }
+                }
+                f.next_seq = h.seq + h.count;
+                f.left = h.len;
+                if (h.len > 0) return; // progress: the header is gone
+                continue;
+            }
+            try f.readRaw();
+        }
+    }
+
+    fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const f: *FramedReader = @fieldParentPtr("interface", r);
+        // Nothing buffered, inside an item, and the caller has room: straight from the socket
+        // into its memory, at most to the item's end.
+        if (r.seek == r.end and f.raw_end == r.end and f.left > 0 and f.drop == 0 and data[0].len >= min_read) {
+            r.seek = 0;
+            r.end = 0;
+            f.raw_end = 0;
+            var bufs = [_][]u8{data[0][0..@intCast(@min(data[0].len, f.left))]};
+            const n = try f.inner.readVec(&bufs);
+            f.left -= n;
+            return n;
+        }
+        try f.advance();
+        return 0;
+    }
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const f: *FramedReader = @fieldParentPtr("interface", r);
+        while (r.seek == r.end) try f.advance();
+        const n = limit.minInt(r.end - r.seek);
+        try w.writeAll(r.buffer[r.seek..][0..n]);
+        r.seek += n;
+        return n;
+    }
+
+    fn discard(r: *Io.Reader, limit: Io.Limit) Io.Reader.Error!usize {
+        const f: *FramedReader = @fieldParentPtr("interface", r);
+        while (r.seek == r.end) try f.advance();
+        const n = limit.minInt(r.end - r.seek);
+        r.seek += n;
+        return n;
+    }
+
+    fn rebase(r: *Io.Reader, capacity: usize) Io.Reader.RebaseError!void {
+        const f: *FramedReader = @fieldParentPtr("interface", r);
+        f.compact();
+        if (r.buffer.len - r.seek < capacity) return error.EndOfStream;
+    }
+};
 
 // Resolve `topic` through the registry, connect to its publisher, and deliver every
 // message received to `handler`. Retries resolution/connection so it tolerates the
@@ -3802,10 +4120,28 @@ fn subscribeLoop(token: *TopicToken, handler: Qnnt.MessageHandler, context: ?*an
         subMark(topic, true);
         emitEvent(.publisher_connected, topic, peer, 0);
 
+        // A line is at most the buffer it is read from, 1 KiB, on either stream: the
+        // socket's for a version-1 stream, the framed reader's for version 2.
         var rbuf: [1024]u8 = undefined;
         var reader = stream.reader(io, &rbuf);
+        var line_buf: [1024]u8 = undefined;
+        var direct = stream.reader(io, &.{});
+        var framed = FramedReader.init(&direct.interface, topic, &line_buf);
+        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream)) {
+            .framed => blk: {
+                framed.seed(reader.interface.buffered());
+                break :blk &framed.interface;
+            },
+            .legacy => &reader.interface,
+            .refused => {
+                subMark(topic, false);
+                emitEvent(.publisher_disconnected, topic, peer, 0);
+                if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
+                continue;
+            },
+        };
         while (true) {
-            const msg = reader.interface.takeDelimiterInclusive('\n') catch break;
+            const msg = in.takeDelimiterInclusive('\n') catch break;
             subTouch(topic);
             handler(topic, msg, context); // delivered on this thread; msg valid only for the call
         }
@@ -4124,8 +4460,27 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
         // with this, and TCP did not move. Measured unchanged on Linux.
         var rbuf: [64 * 1024]u8 = undefined;
         var reader = stream.reader(io, &rbuf);
+        // The framed reader reads the socket into this itself, so it is the size the socket
+        // reader's is: a 64 B buffer here was refilled per frame and cost a fifth of the
+        // 64 B frame rate.
+        var framed_buf: [64 * 1024]u8 = undefined;
+        var direct = stream.reader(io, &.{});
+        var framed = FramedReader.init(&direct.interface, topic, &framed_buf);
+        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream)) {
+            .framed => blk: {
+                framed.seed(reader.interface.buffered());
+                break :blk &framed.interface;
+            },
+            .legacy => &reader.interface,
+            .refused => {
+                subMark(topic, false);
+                emitEvent(.publisher_disconnected, topic, peer, 0);
+                if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
+                continue;
+            },
+        };
         while (true) {
-            const frame = Told.readFrame(&reader.interface, allocator, &frame_buf, maxFrameBytes()) catch |err| {
+            const frame = Told.readFrame(in, allocator, &frame_buf, maxFrameBytes()) catch |err| {
                 // EndOfStream is the publisher going away, which is routine. Anything
                 // else means the stream is not what we think it is, and silence there
                 // would leave a mismatched producer looking like a dead one.
@@ -5199,6 +5554,7 @@ pub fn nodeDeinit() void {
             entry.value_ptr.deinit(allocator);
         }
         subscribers.clearAndFree();
+        topic_seq.clearAndFree();
     }
 
     {
@@ -5269,19 +5625,19 @@ test "the directory epoch counts material changes and ignores refresh heartbeats
     const before = directory_epoch.load(.monotonic);
 
     // A topic appearing is a change.
-    try registerTopic("epoch/one", first, node_id, .topic, .{});
+    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1);
     const after_insert = directory_epoch.load(.monotonic);
     try testing.expect(after_insert > before);
 
     // Refreshing it is not. This is the heartbeat every publisher sends every couple of
     // seconds, and it must be free.
-    try registerTopic("epoch/one", first, node_id, .topic, .{});
-    try registerTopic("epoch/one", first, node_id, .topic, .{});
+    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1);
+    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1);
     try testing.expectEqual(after_insert, directory_epoch.load(.monotonic));
 
     // The endpoint moving is a change: a standby holding the old address would hand
     // subscribers somewhere nothing is listening.
-    try registerTopic("epoch/one", moved, node_id, .topic, .{});
+    try registerTopic("epoch/one", moved, node_id, .topic, .{}, 1);
     const after_move = directory_epoch.load(.monotonic);
     try testing.expect(after_move > after_insert);
 
@@ -5359,4 +5715,38 @@ test "a client node declines the registry role" {
     defer nodeDeinit();
     try testing.expect(!setRegistryRoleFn(.candidate));
     try testing.expect(!setRegistryMirrorFn(false));
+}
+
+test "the framed reader yields the bare stream, however the items split it" {
+    const H = proto.stream.Header;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(std.testing.allocator);
+    const a = std.testing.allocator;
+    // A line split over two items, an item of a kind this build does not know, a message
+    // that straddles items, and a body larger than the reader's buffer after a gap.
+    try raw.appendSlice(a, &(H{ .len = 2, .seq = 1 }).encode());
+    try raw.appendSlice(a, "ab");
+    var unknown = (H{ .len = 5, .seq = 0 }).encode();
+    unknown[4] = 9;
+    try raw.appendSlice(a, &unknown);
+    try raw.appendSlice(a, "xxxxx");
+    try raw.appendSlice(a, &(H{ .len = 3, .seq = 2 }).encode());
+    try raw.appendSlice(a, "c\nd");
+    try raw.appendSlice(a, &(H{ .len = 2, .seq = 3 }).encode());
+    try raw.appendSlice(a, "\nZ");
+    try raw.appendSlice(a, &(H{ .len = 5000, .seq = 7 }).encode());
+    try raw.appendNTimes(a, 'q', 5000);
+
+    var inner: Io.Reader = .fixed(raw.items);
+    var buf: [64]u8 = undefined;
+    var f = FramedReader.init(&inner, "test", &buf);
+    const r = &f.interface;
+    try std.testing.expectEqualStrings("abc\n", try r.takeDelimiterInclusive('\n'));
+    try std.testing.expectEqualStrings("d\n", try r.takeDelimiterInclusive('\n'));
+    try std.testing.expectEqual(@as(u8, 'Z'), try r.takeByte());
+    var body: [5000]u8 = undefined;
+    try r.readSliceAll(&body);
+    for (body) |b| try std.testing.expectEqual(@as(u8, 'q'), b);
+    try std.testing.expectError(error.EndOfStream, r.takeByte());
+    try std.testing.expectEqual(@as(u64, 3), f.skipped); // #4, #5 and #6 never came
 }

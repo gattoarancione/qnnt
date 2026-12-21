@@ -1816,3 +1816,186 @@ test "the registry counts coalesced messages, not the writes that carried them" 
     }
     try testing.expectEqual(@as(u64, 10_000), msgs);
 }
+
+// ---------------------------------------------------------------- stream handshake
+//
+// proposals/adaptive-local-transport.md, rollout step 1: a current subscriber says `hello`
+// and gets numbered items; an old one, which says nothing, still gets the bare bytes.
+
+const lib = @import("./qnnt.zig");
+const wire = @import("./proto/stream.zig");
+
+/// The TCP endpoint the registry gives for `topic`, and whether it advertised `v=2`.
+fn publisherEndpoint(topic: []const u8) !struct { addr: std.Io.net.IpAddress, v2: bool } {
+    var cmd_buf: [128]u8 = undefined;
+    var reply_buf: [512]u8 = undefined;
+    const reply = try qnnt.registryCommand(try std.fmt.bufPrint(&cmd_buf, "sub {s}", .{topic}), &reply_buf);
+    var lines = std.mem.splitScalar(u8, reply, '\n');
+    const first = lines.next() orelse return error.NoReply;
+    const uri = std.mem.trim(u8, first, " \r");
+    if (!std.mem.startsWith(u8, uri, "tcp://")) return error.NotFound;
+    const hp = uri["tcp://".len..];
+    const colon = std.mem.lastIndexOfScalar(u8, hp, ':') orelse return error.NotFound;
+    const port = try std.fmt.parseInt(u16, hp[colon + 1 ..], 10);
+    var v2 = false;
+    while (lines.next()) |l| {
+        if (std.mem.eql(u8, std.mem.trim(u8, l, " \r"), wire.advert_token)) v2 = true;
+    }
+    return .{ .addr = try std.Io.net.IpAddress.parse("127.0.0.1", port), .v2 = v2 };
+}
+
+fn readExact(stream: std.Io.net.Stream, dest: []u8) !void {
+    var filled: usize = 0;
+    while (filled < dest.len) {
+        const got = try stream.socket.receiveTimeout(lib.io, dest[filled..], .{ .duration = .{
+            .raw = std.Io.Duration.fromMilliseconds(3000),
+            .clock = .awake,
+        } });
+        if (got.data.len == 0) return error.Closed;
+        filled += got.data.len;
+    }
+}
+
+fn readLine(stream: std.Io.net.Stream, buf: []u8) ![]const u8 {
+    var n: usize = 0;
+    while (n < buf.len) {
+        try readExact(stream, buf[n .. n + 1]);
+        n += 1;
+        if (buf[n - 1] == '\n') return buf[0..n];
+    }
+    return error.LineTooLong;
+}
+
+fn waitForCount(topic: []const u8, want: usize) !void {
+    var waited: usize = 0;
+    while (qnnt.subscriberCount(topic) < want) : (waited += 10) {
+        if (waited > 5000) return error.NoSubscriber;
+        qnnt.sleepMs(10);
+    }
+}
+
+const Lines = struct {
+    mutex: std.Io.Mutex = .init,
+    text: [256]u8 = undefined,
+    len: usize = 0,
+    count: std.atomic.Value(u32) = .init(0),
+
+    fn handler(_: []const u8, msg: []const u8, context: ?*anyopaque) void {
+        const self: *Lines = @ptrCast(@alignCast(context.?));
+        self.mutex.lockUncancelable(lib.io);
+        defer self.mutex.unlock(lib.io);
+        // Each message bracketed, so where one ends is checked as well as what it holds.
+        const piece = std.fmt.bufPrint(self.text[self.len..], "[{s}]", .{msg}) catch return;
+        self.len += piece.len;
+        _ = self.count.fetchAdd(1, .monotonic);
+    }
+};
+
+test "a current subscriber is welcomed, and lines arrive exactly as on a bare stream" {
+    try startNode();
+    defer qnnt.deinit();
+
+    try testing.expect(qnnt.runPublisher("test/stream/lines", null, null, null));
+    try waitForTopic("test/stream/lines", true, 3000);
+    try testing.expect((try publisherEndpoint("test/stream/lines")).v2);
+
+    var lines: Lines = .{};
+    try testing.expect(qnnt.subscribe("test/stream/lines", &Lines.handler, &lines));
+    try waitForCount("test/stream/lines", 1);
+    try testing.expectEqual(@as(usize, 1), lib.framedSubscriberCountFn("test/stream/lines"));
+
+    // Two lines in one message, and one line split over two: the items are not lines, and
+    // the subscriber must not mistake them for them.
+    try qnnt.publish("test/stream/lines", "a\nb\n");
+    try qnnt.publish("test/stream/lines", "c");
+    try qnnt.publish("test/stream/lines", "d\n");
+    var waited: usize = 0;
+    while (lines.count.load(.monotonic) < 3 and waited < 3000) : (waited += 10) qnnt.sleepMs(10);
+    try testing.expectEqualStrings("[a\n][b\n][cd\n]", lines.text[0..lines.len]);
+}
+
+test "a subscriber that says nothing gets the bare stream, after the legacy wait" {
+    try startNode();
+    defer qnnt.deinit();
+
+    try testing.expect(qnnt.runPublisher("test/stream/old", null, null, null));
+    try waitForTopic("test/stream/old", true, 3000);
+    const ep = try publisherEndpoint("test/stream/old");
+
+    var old = try ep.addr.connect(lib.io, .{ .mode = .stream });
+    defer old.close(lib.io);
+    try waitForCount("test/stream/old", 1);
+    try testing.expectEqual(@as(usize, 0), lib.framedSubscriberCountFn("test/stream/old"));
+
+    try qnnt.publish("test/stream/old", "plain\n");
+    var buf: [6]u8 = undefined;
+    try readExact(old, &buf);
+    try testing.expectEqualStrings("plain\n", &buf);
+}
+
+fn tickSource(_: []const u8, _: ?*anyopaque) ?[]const u8 {
+    return "tick\n";
+}
+
+test "after hello, every write is one numbered item, coalesced batches included" {
+    try startNode();
+    defer qnnt.deinit();
+
+    // Unpaced, so the scheduler coalesces: items of many messages, numbered by message.
+    try testing.expect(qnnt.runPublisher("test/stream/seq", &tickSource, 0, null));
+    try waitForTopic("test/stream/seq", true, 3000);
+    const ep = try publisherEndpoint("test/stream/seq");
+
+    var raw = try ep.addr.connect(lib.io, .{ .mode = .stream });
+    defer raw.close(lib.io);
+    var hello_buf: [wire.max_line]u8 = undefined;
+    var w = raw.writer(lib.io, &.{});
+    try w.interface.writeAll((wire.Hello{}).format(&hello_buf));
+
+    var line_buf: [wire.max_line]u8 = undefined;
+    const answer = wire.Answer.parse(try readLine(raw, &line_buf)) orelse return error.NotAnAnswer;
+    try testing.expect(answer == .welcome);
+
+    var next: ?u64 = null;
+    var batched = false;
+    var payload: [64 * 1024]u8 = undefined;
+    for (0..200) |_| {
+        var hb: [wire.header_len]u8 = undefined;
+        try readExact(raw, &hb);
+        const h = wire.Header.decode(&hb);
+        try testing.expectEqual(wire.Kind.data, h.kind);
+        try testing.expect(h.count >= 1);
+        try testing.expectEqual(@as(usize, h.count) * 5, h.len); // whole "tick\n"s, no more
+        try readExact(raw, payload[0..h.len]);
+        try testing.expect(std.mem.startsWith(u8, payload[0..h.len], "tick\n"));
+        if (next) |want| try testing.expectEqual(want, h.seq); // no gap, no repeat
+        next = h.seq + h.count;
+        if (h.count > 1) batched = true;
+    }
+    try testing.expect(batched);
+}
+
+test "a publisher advertised as v=2 that does not answer hello is read as a bare stream" {
+    try startNode();
+    defer qnnt.deinit();
+
+    // A stand-in for an old publisher behind a stale advertisement: it ignores what the
+    // subscriber sends and writes its lines.
+    const any: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var server = try any.listen(lib.io, .{ .reuse_address = true });
+    defer server.deinit(lib.io);
+    var cmd_buf: [128]u8 = undefined;
+    var reply_buf: [256]u8 = undefined;
+    _ = try qnnt.registryCommand(try std.fmt.bufPrint(&cmd_buf, "pub test/stream/stale tcp://127.0.0.1:{d} v=2", .{server.socket.address.getPort()}), &reply_buf);
+
+    var lines: Lines = .{};
+    try testing.expect(qnnt.subscribe("test/stream/stale", &Lines.handler, &lines));
+    var conn = try server.accept(lib.io);
+    defer conn.close(lib.io);
+    var w = conn.writer(lib.io, &.{});
+    try w.interface.writeAll("plain\n");
+
+    var waited: usize = 0;
+    while (lines.count.load(.monotonic) < 1 and waited < 3000) : (waited += 10) qnnt.sleepMs(10);
+    try testing.expectEqualStrings("[plain\n]", lines.text[0..lines.len]);
+}

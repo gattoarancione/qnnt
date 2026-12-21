@@ -296,6 +296,7 @@ fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !Outcom
             // is bound here. The publisher port allocator has to know the difference.
             .local = false,
             .kind = entry.kind,
+            .stream = entry.stream,
         };
         // Subscriber detail is not federated -- only the count, recorded by padding the
         // peer list with placeholders. Detail stays with the host that owns it and is
@@ -326,6 +327,7 @@ fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !Outcom
         held.last_us = now_us;
         held.learned_us = now_us;
         held.kind = entry.kind;
+        held.stream = entry.stream;
         try setRemoteSubCount(held, entry.subs, endpoint);
         return if (moved) .moved else .changed;
     }
@@ -346,6 +348,7 @@ fn applyRemoteEntryLocked(entry: RemoteEntry, observed_host: []const u8) !Outcom
         held.conflict_us = now_us;
         held.local = false;
         held.kind = entry.kind;
+        held.stream = entry.stream;
         try setRemoteSubCount(held, entry.subs, endpoint);
         return if (moved) .moved else .changed;
     }
@@ -436,6 +439,9 @@ fn writeFedEntriesMatching(buffer: *std.ArrayList(u8), patterns: ?[]const []cons
             .port = entry.endpoint.getPort(),
             .subs = std.math.cast(u32, entry.peers.items.len) orelse std.math.maxInt(u32),
             .kind = entry.kind,
+            // The 8th, appended the same way: an older peer drops it, and its subscribers,
+            // which would not say `hello` anyway, never miss it.
+            .stream = entry.stream,
         };
         try buffer.print(allocator, "{f}\n", .{line});
     }

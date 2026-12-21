@@ -35,3 +35,11 @@ export fn qnnt_proto_check_fed_time(key: [*]const u8, key_len: usize, sn: *const
     f.add(proto.fed_time.sample(t1, r, t4));
     return f.best().?.offset_us;
 }
+
+export fn qnnt_proto_check_stream(line: [*]const u8, len: usize, header: *const [proto.stream.header_len]u8) u64 {
+    const h = proto.stream.Header.decode(header);
+    const hello = proto.stream.Hello.parse(line[0..len]) orelse return 0;
+    var buf: [proto.stream.max_line]u8 = undefined;
+    const answer = (proto.stream.Answer{ .welcome = .{ .delivery = hello.delivery } }).format(&buf);
+    return h.seq + answer.len;
+}

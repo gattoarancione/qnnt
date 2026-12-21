@@ -333,7 +333,7 @@ docker/can.sh                       # the CAN gateway mesh on real vcan interfac
 
 ```
 lib/          the library: qnnt.zig, federation.zig, topics.zig, env.zig
-lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids, signed time), free of the OS
+lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids, signed time, the stream handshake), free of the OS
 lib/mcu/      the microcontroller core: a main-loop leaf node, no threads or heap (mcu.zig),
               qnnet, its Zig TCP/IP stack (lib/mcu/net), and live update (lib/mcu/update)
 boards/       firmware board support: MPS2 AN386/AN500 under QEMU, Teensy 4.1
