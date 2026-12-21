@@ -212,6 +212,31 @@ export fn qnnt_set_ring_max_bytes(bytes: usize) callconv(.c) Status {
     return if (qnnt.setRingMaxBytesFn(bytes)) .ok else .failed;
 }
 
+/// A topic's ring, as qnnt.h's qnnt_ring_state describes it.
+const CRingState = extern struct {
+    readers: usize,
+    capacity: u64,
+    retired: usize,
+    upgrades: u64,
+    handbacks: u64,
+};
+
+/// The ring of a topic this node publishes. All zero for a topic it does not publish, or
+/// one that has never been on a ring.
+export fn qnnt_topic_ring(topic: ?[*]const u8, topic_len: usize, out: ?*CRingState) callconv(.c) Status {
+    const name = topicSlice(topic, topic_len) orelse return .invalid_argument;
+    const dst = out orelse return .invalid_argument;
+    const info = qnnt.ringInfoFn(name);
+    dst.* = .{
+        .readers = info.readers,
+        .capacity = info.capacity,
+        .retired = info.retired,
+        .upgrades = info.upgrades,
+        .handbacks = info.handbacks,
+    };
+    return .ok;
+}
+
 /// Which subscriptions take only the newest messages: "glob[=n] ...". Before qnnt_init.
 export fn qnnt_set_keep_last(rules: ?[*:0]const u8) callconv(.c) Status {
     const text = if (rules) |p| std.mem.span(p) else "";

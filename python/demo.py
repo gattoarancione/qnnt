@@ -376,6 +376,46 @@ with qnnt.Node(registry_port=DEMO_PORT, queue_capacity=1024) as node:
 print()
 
 
+# ---------------------------------------------------------------- shared-memory rings
+#
+# Frames of 16 KiB and up between local nodes move to a shared-memory ring. Nothing changes
+# for the subscriber: the queue copies each frame out of the ring as it copies one off a
+# socket. Each frame carries its index, then that index's low byte repeated, so a frame
+# lost, reordered or damaged in the ring shows.
+#
+# Local sockets explicitly on: a ring is offered over the Unix socket, and these settings
+# outlive a Node, so the glob section's `local_sockets=False` would otherwise still hold.
+
+RING_FRAMES, RING_PAYLOAD = 40, 64 * 1024
+
+with qnnt.Node(registry_port=DEMO_PORT, queue_capacity=1024, local_sockets=True,
+               ring_threshold=16 * 1024) as node:
+    node.publisher("py/ring")
+    node.subscribe("py/ring", frames=True)
+    check("the ring subscriber connects", node.wait_for_subscriber("py/ring", timeout=5.0))
+    check("no ring before a large frame", node.ring("py/ring") == qnnt.RingState(0, 0, 0, 0, 0),
+          str(node.ring("py/ring")))
+
+    for i in range(RING_FRAMES):
+        node.publish("py/ring", told.dumps(i.to_bytes(8, "little") + bytes([i & 0xFF]) * (RING_PAYLOAD - 8)))
+    ring = node.ring("py/ring")
+    check("the topic moved to a ring", ring.readers == 1 and ring.capacity == 4 << 20 and ring.upgrades == 1,
+          str(ring))
+
+    got = []
+    deadline = time.time() + 5.0
+    while len(got) < RING_FRAMES and time.time() < deadline:
+        got += [m.value() for m in node.poll(timeout=0.1)]
+    indices = [int.from_bytes(v[:8], "little") for v in got]
+    check("every frame arrived, in order", indices == list(range(RING_FRAMES)), f"{len(got)}/{RING_FRAMES}")
+    check("and intact", all(len(v) == RING_PAYLOAD and v[8:] == bytes([n & 0xFF]) * (RING_PAYLOAD - 8)
+                            for n, v in zip(indices, got)))
+
+    check("the threshold is fixed once running", node._lib.qnnt_set_ring_threshold(0) != 0)
+
+print()
+
+
 try:
     with qnnt.Node(registry_port=DEMO_PORT) as first, qnnt.Node(registry_port=DEMO_PORT) as second:
         check('a second Node is refused', False)

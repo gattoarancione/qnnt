@@ -244,6 +244,8 @@ public:
     bool setRing(bool enabled);
     bool setRingQuietMs(quint64 ms);
     bool setRingMaxBytes(size_t bytes);
+    /// A published topic's ring: all zero when it has never been on one. See qnnt.h.
+    qnnt_ring_state ringState(const QString& topic) const;
     /// Size the poll queue before the first subscription. Optional.
     bool reserveQueue(int capacity);
     /// Apply every QNNT_* environment variable, so a Qt program configures like the others.
@@ -688,6 +690,13 @@ inline bool QnntNode::setRingQuietMs(quint64 ms) {
 
 inline bool QnntNode::setRingMaxBytes(size_t bytes) {
     return check(qnnt_set_ring_max_bytes(bytes), QStringLiteral("setRingMaxBytes"));
+}
+
+inline qnnt_ring_state QnntNode::ringState(const QString& topic) const {
+    const QByteArray name = topic.toUtf8();
+    qnnt_ring_state state{};
+    qnnt_topic_ring(name.constData(), static_cast<size_t>(name.size()), &state);
+    return state;
 }
 
 inline bool QnntNode::reserveQueue(int capacity) {

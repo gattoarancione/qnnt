@@ -1572,6 +1572,9 @@ pub const Qnnt = struct {
     pub const setRingQuietMs = &setRingQuietMsFn;
     /// The largest ring one topic may have (64 MiB).
     pub const setRingMaxBytes = &setRingMaxBytesFn;
+    /// A topic's ring as its publisher on this node sees it: all zero when this node does
+    /// not publish it, or it has never been on a ring.
+    pub const ringInfo = &ringInfoFn;
     pub const coalesce = &coalesceFn;
 
     /// Stack for the threads that serve one connection or request and exit; see

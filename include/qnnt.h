@@ -165,6 +165,21 @@ qnnt_status qnnt_set_ring(uint8_t enabled);
 qnnt_status qnnt_set_ring_quiet_ms(uint64_t ms);
 qnnt_status qnnt_set_ring_max_bytes(size_t bytes);
 
+/*
+ * A topic's ring, as its publisher on this node sees it. All zero for a topic this node
+ * does not publish, or one that has never been on a ring. A move to or from a ring is also
+ * printed on stderr as it happens.
+ */
+typedef struct {
+    size_t   readers;   /* subscribers reading the current ring */
+    uint64_t capacity;  /* bytes of data in it; 0 while the topic is on sockets */
+    size_t   retired;   /* rings handed back from that a reader has not finished */
+    uint64_t upgrades;  /* moves to a ring, growth included */
+    uint64_t handbacks; /* moves back to sockets, growth included */
+} qnnt_ring_state;
+
+qnnt_status qnnt_topic_ring(const char *topic, size_t topic_len, qnnt_ring_state *out);
+
 /* This node's identity as 32 hex characters plus a NUL: `cap` must be >= 33. Copied out,
  * so the caller owns the buffer's lifetime. */
 qnnt_status qnnt_node_id(char *out, size_t cap);

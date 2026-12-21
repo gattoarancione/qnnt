@@ -78,6 +78,35 @@ static void on_frame(const char *topic, size_t topic_len, const told_frame *fram
     atomic_fetch_add(&g_callback_frames, 1);
 }
 
+/* Shared-memory rings: frames carry their index, then its low byte as a pattern, so the
+ * callback can check order and every byte. On a ring the frame it is handed lies in shared
+ * memory, valid for the call only, as always. */
+static const char RING_TOPIC[] = "test/c-ring";
+#define RING_FRAMES 40
+#define RING_PAYLOAD (64 * 1024)
+static atomic_ullong g_ring_frames, g_ring_bad, g_ring_next;
+
+static int ring_payload_ok(const uint8_t *p, size_t n, uint64_t *index) {
+    if (n != RING_PAYLOAD) return 0;
+    memcpy(index, p, 8);
+    for (size_t i = 8; i < n; i++)
+        if (p[i] != (uint8_t)*index) return 0;
+    return 1;
+}
+
+static void on_ring_frame(const char *topic, size_t topic_len, const told_frame *frame, void *user) {
+    (void)topic; (void)topic_len; (void)user;
+    const uint8_t *p;
+    size_t n;
+    uint64_t index = UINT64_MAX; /* stays so when the frame is not one of ours */
+    if (told_as_buffer(frame, &p, &n) != TOLD_OK || !ring_payload_ok(p, n, &index) ||
+        index != atomic_load(&g_ring_next)) {
+        atomic_fetch_add(&g_ring_bad, 1);
+    }
+    atomic_store(&g_ring_next, index + 1);
+    atomic_fetch_add(&g_ring_frames, 1);
+}
+
 int main(void) {
     unsigned long long sent = 0;
 
@@ -106,7 +135,15 @@ int main(void) {
         return 1;
     }
 
+    /* Rings for local frames of 16 KiB and up; off unless asked for. */
+    if (qnnt_ring_threshold() != 0) { printf("FAIL: rings on by default\n"); return 1; }
+    CHECK(qnnt_set_ring_threshold(16384));
+
     CHECK(qnnt_init());
+    if (qnnt_set_ring_threshold(0) == QNNT_OK) {
+        printf("FAIL: ring threshold changed while running\n");
+        return 1;
+    }
     printf("registry port %u\n", qnnt_registry_port());
     printf("qnnt %s, wire format TOLD %s\n", qnnt_version(), told_version());
     if (qnnt_version()[0] < '0' || qnnt_version()[0] > '9') {
@@ -222,6 +259,76 @@ int main(void) {
         return 1;
     }
     #undef MATCHES
+
+    /* ---------------------------------------------------------------- rings */
+    {
+        CHECK(qnnt_publisher_start(RING_TOPIC, strlen(RING_TOPIC), NULL, 0, NULL));
+        CHECK(qnnt_subscribe_frames(RING_TOPIC, strlen(RING_TOPIC), on_ring_frame, NULL));
+        CHECK(qnnt_subscribe_queue(RING_TOPIC, strlen(RING_TOPIC), QNNT_QUEUE_FRAMES));
+        for (int waited = 0; qnnt_subscriber_count(RING_TOPIC, strlen(RING_TOPIC)) < 2; waited += 10) {
+            if (waited > 5000) { printf("FAIL: ring subscribers never connected\n"); return 1; }
+            qnnt_sleep_ms(10);
+        }
+
+        /* Its own encoder: g_enc belongs to the source above, which still runs on the
+         * publisher's thread. */
+        told_encoder *enc = told_encoder_create();
+        if (!enc) { printf("FAIL: encoder\n"); return 1; }
+        static uint8_t payload[RING_PAYLOAD];
+        for (uint64_t i = 0; i < RING_FRAMES; i++) {
+            memset(payload, (uint8_t)i, sizeof payload);
+            memcpy(payload, &i, 8);
+            told_encoder_reset(enc);
+            if (told_write_buffer(enc, payload, sizeof payload) != TOLD_OK) { printf("FAIL: encode\n"); return 1; }
+            size_t len;
+            const uint8_t *bytes = told_encoder_bytes(enc, &len);
+            CHECK(qnnt_publish(RING_TOPIC, strlen(RING_TOPIC), bytes, len));
+        }
+        told_encoder_destroy(enc);
+
+        qnnt_ring_state ring;
+        CHECK(qnnt_topic_ring(RING_TOPIC, strlen(RING_TOPIC), &ring));
+        printf("ring         %zu readers, %llu KiB, %llu move(s)\n", ring.readers,
+               (unsigned long long)ring.capacity / 1024, (unsigned long long)ring.upgrades);
+        if (ring.readers != 2 || ring.capacity != 4u << 20 || ring.upgrades != 1) {
+            printf("FAIL: the topic is not on a ring with both subscribers\n");
+            return 1;
+        }
+
+        /* The queue copies each frame out of the ring; check the copies as the callback
+         * checks the originals. Other topics share the queue, so filter. */
+        uint64_t queued = 0, queued_bad = 0, next = 0;
+        qnnt_message batch[64];
+        for (int waited = 0; queued < RING_FRAMES && waited < 5000; waited += 10) {
+            size_t count = 0;
+            CHECK(qnnt_poll(batch, 64, 10, &count));
+            for (size_t j = 0; j < count; j++) {
+                if (batch[j].topic_len != strlen(RING_TOPIC) ||
+                    memcmp(batch[j].topic, RING_TOPIC, batch[j].topic_len) != 0) continue;
+                told_frame frame;
+                const uint8_t *p;
+                size_t n;
+                uint64_t index = UINT64_MAX;
+                if (told_decode(batch[j].data, batch[j].data_len, &frame) != TOLD_OK ||
+                    told_as_buffer(&frame, &p, &n) != TOLD_OK || !ring_payload_ok(p, n, &index) ||
+                    index != next) {
+                    queued_bad++;
+                }
+                next = index + 1;
+                queued++;
+            }
+        }
+        for (int waited = 0; atomic_load(&g_ring_frames) < RING_FRAMES && waited < 5000; waited += 10)
+            qnnt_sleep_ms(10);
+        printf("ring         callback %llu frames (%llu bad), queue %llu (%llu bad)\n",
+               (unsigned long long)atomic_load(&g_ring_frames), (unsigned long long)atomic_load(&g_ring_bad),
+               (unsigned long long)queued, (unsigned long long)queued_bad);
+        if (atomic_load(&g_ring_frames) != RING_FRAMES || atomic_load(&g_ring_bad) != 0 ||
+            queued != RING_FRAMES || queued_bad != 0) {
+            printf("FAIL: frames lost, reordered or damaged on the ring\n");
+            return 1;
+        }
+    }
 
     qnnt_deinit();
     told_encoder_destroy(g_enc);

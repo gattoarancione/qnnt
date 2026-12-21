@@ -36,7 +36,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Iterator, Sequence
 
-from ._lib import Error, EventRecord as _CEvent, Message as _CMessage, Reply as _CReply, declare, load
+from ._lib import Error, EventRecord as _CEvent, Message as _CMessage, Reply as _CReply, RingStateC as _CRingState, declare, load
 
 
 def _import_told():
@@ -66,7 +66,7 @@ def _import_told():
 
 told = _import_told()
 
-__all__ = ["Node", "Message", "Reply", "RpcStatus", "Error", "told", "version"]
+__all__ = ["Node", "Message", "Reply", "RpcStatus", "RingState", "Error", "told", "version"]
 
 _QUEUE_TEXT = 0
 _QUEUE_FRAMES = 1
@@ -115,6 +115,17 @@ class EventKind(_enum.IntEnum):
     publisher_resumed = 5
     subscription_refused = 6
     messages_skipped = 7
+
+
+@dataclass(frozen=True)
+class RingState:
+    """A topic's ring, as its publisher sees it. Mirrors qnnt_ring_state in qnnt.h."""
+
+    readers: int  # subscribers reading the current ring
+    capacity: int  # bytes of data in it; 0 while the topic is on sockets
+    retired: int  # rings handed back from that a reader has not finished
+    upgrades: int  # moves to a ring, growth included
+    handbacks: int  # moves back to sockets, growth included
 
 
 @dataclass(frozen=True)
@@ -660,6 +671,16 @@ class Node:
     def events_dropped(self) -> int:
         """Events discarded because nothing drained the queue."""
         return int(self._lib.qnnt_events_dropped())
+
+    def ring(self, topic: str) -> "RingState":
+        """The shared-memory ring of a topic this node publishes; all zero when it has never
+        been on one. See qnnt.h, qnnt_topic_ring."""
+        raw = self._topic_bytes(topic)
+        state = _CRingState()
+        _check(self._lib, self._lib.qnnt_topic_ring(raw, len(raw), C.byref(state)), f"ring({topic!r})")
+        return RingState(readers=int(state.readers), capacity=int(state.capacity),
+                         retired=int(state.retired), upgrades=int(state.upgrades),
+                         handbacks=int(state.handbacks))
 
     def subscriber_count(self, topic: str) -> int:
         """Subscribers connected to this node's publisher for `topic`."""

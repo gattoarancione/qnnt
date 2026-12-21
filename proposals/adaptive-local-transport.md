@@ -499,6 +499,12 @@ The Mac (M4 Pro): +17% (64 KiB) and +13% (1 MiB) unpaced with one subscriber, +2
   - **A mapping is refused:** a fake publisher, a Unix socket registered as `v=2` and speaking the protocol by hand, offers a pipe instead of a segment. The subscriber prints why, hangs up, and comes back with `ring=0`. It is then served on its socket with no frame lost or out of order.
   - **The cap is exceeded:** with `QNNT_RING_MAX_BYTES` at 4 MiB, a 3 MiB frame would need a 32 MiB ring. The topic hands back and the frame goes over the socket, with a notice naming the setting. The next 64 KiB frame moves the topic to a ring again.
   - **The publisher is killed:** the fake offers a real ring, writes ten records, and then closes its socket and unmaps the ring. It never sends a hand-back record, and the segment's last descriptor goes with it. The subscriber reads all ten from its own mapping, sees the socket close, and reconnects still offering a ring, since the crash was not its failure.
+- **The bindings,** each in the program the build already runs for it. Each one publishes forty 64 KiB frames, each carrying its index, through its own API. It checks that the topic moved to a 4 MiB ring and that every frame arrived in order and intact:
+  - **C** (`examples/node_demo.c`, in `zig build test`): a callback subscriber, which reads the frame in place in the ring, and a queue subscriber, which gets a copy. It also checks that rings are off by default and that the threshold is fixed once the node runs.
+  - **Python** (`python/demo.py`, in `zig build test` and again from the installed wheel in `wheel-test`): `Node(ring_threshold=...)`, `poll`, and the new `Node.ring(topic)`.
+  - **Qt** (`examples/qt_demo.cpp`, `zig build qt-demo -Dqt=...`, so not part of `zig build test`): `setRingThreshold`, `publishPacked` and `frameAvailable`, with the new `ringState(topic)`.
+
+  All three report a topic's ring through `qnnt_topic_ring` (C), `Node.ring` (Python) and `ringState` (Qt), all mirroring the Zig `ringInfo`. With one byte of every large record corrupted in the writer, all three fail, as do the Zig tests. The C demo also passes on Linux.
 - **Linux:** the whole Zig suite in that root (252 tests) passes in the Alpine container, so `memfd`, the Linux `cmsghdr` layout and descriptor passing are covered.
 - **Nine mutations are caught:**
   - subscribers never offering;
@@ -511,10 +517,9 @@ The Mac (M4 Pro): +17% (64 KiB) and +13% (1 MiB) unpaced with one subscriber, +2
   - the cap ignored;
   - the descriptor closed before it is mapped.
 
-  The last two show as hangs rather than failures, which is worth knowing for CI.
+  A closed reader never noticed and missing bells show as hangs rather than failures, which is worth knowing for CI.
 
 **Not yet.**
-- Ring tests in the bindings.
 - A crash of a real publisher process: the test plays it in-process, which is the same to the subscriber.
 - A topic's own mode.
 - An event for each move.

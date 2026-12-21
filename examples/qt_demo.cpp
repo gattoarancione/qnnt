@@ -20,12 +20,24 @@ struct Telemetry {
     TOLD_DEFINE_MAP(name, samples, blob, mode)
 };
 
+// Large enough to move qt/ring to a shared-memory ring: an index, and that index's low byte
+// repeated, so a frame lost, reordered or damaged on the ring shows.
+struct RingFrame {
+    quint64 index{};
+    QByteArray body;
+    TOLD_DEFINE_MAP(index, body)
+};
+constexpr int kRingFrames = 40;
+constexpr int kRingBody = 64 * 1024;
+
 class Probe : public QObject {
     Q_OBJECT
 public:
     int text_seen = 0;
     int frames_seen = 0;
     bool struct_ok = false;
+    int ring_seen = 0;
+    int ring_bad = 0;
 
 public Q_SLOTS:
     void onMessage(const QString& topic, const QByteArray& data) {
@@ -33,6 +45,15 @@ public Q_SLOTS:
         if (text_seen == 1) qInfo() << "  text message on" << topic << ":" << data.trimmed();
     }
     void onFrame(const QString& topic, const QByteArray& frame) {
+        if (topic == QLatin1String("qt/ring")) {
+            const RingFrame r = qnnt::QnntNode::unpacked<RingFrame>(frame);
+            if (r.index != static_cast<quint64>(ring_seen)
+                || r.body != QByteArray(kRingBody, static_cast<char>(ring_seen & 0xFF))) {
+                ++ring_bad;
+            }
+            ++ring_seen;
+            return;
+        }
         ++frames_seen;
         const Telemetry t = qnnt::QnntNode::unpacked<Telemetry>(frame);
         if (t.name == "probe" && t.samples.size() == 3 && t.samples[2] == 3.5
@@ -65,6 +86,12 @@ int main(int argc, char** argv) {
         qCritical() << "setLocalSockets refused";
         return 1;
     }
+    // Frames of 16 KiB and up move to a shared-memory ring between local nodes. Off unless
+    // asked for, and fixed once the node starts.
+    if (!node->setRingThreshold(16 * 1024)) {
+        qCritical() << "setRingThreshold refused";
+        return 1;
+    }
     if (!node->setHandlerStackBytes(256 * 1024)) {
         qCritical() << "setHandlerStackBytes refused";
         return 1;
@@ -82,6 +109,9 @@ int main(int argc, char** argv) {
     node->addPublisher("qt/frames");
     node->addSubscriber("qt/text", qnnt::QnntNode::Delivery::Text);
     node->addSubscriber("qt/frames", qnnt::QnntNode::Delivery::Frames);
+    node->addPublisher("qt/ring");
+    node->addSubscriber("qt/ring", qnnt::QnntNode::Delivery::Frames);
+    bool ring_moved = false;
 
     Telemetry sample;
     sample.name = "probe";
@@ -95,12 +125,26 @@ int main(int argc, char** argv) {
             node->publish("qt/text", QByteArray("hello from Qt\n"));
             node->publishPacked("qt/frames", sample);
         }
+        if (!node->waitForSubscriber("qt/ring", 3000)) return;
+        for (int i = 0; i < kRingFrames; ++i) {
+            RingFrame r;
+            r.index = static_cast<quint64>(i);
+            r.body = QByteArray(kRingBody, static_cast<char>(i & 0xFF));
+            node->publishPacked("qt/ring", r);
+        }
+        const qnnt_ring_state ring = node->ringState("qt/ring");
+        qInfo() << "  qt/ring:" << ring.readers << "reader(s) on a" << ring.capacity / 1024
+                << "KiB ring," << ring.upgrades << "move(s)";
+        ring_moved = ring.readers == 1 && ring.capacity == (4u << 20) && ring.upgrades == 1;
     });
 
     QTimer::singleShot(2200, [&] {
         qInfo() << "  received" << probe.text_seen << "text and" << probe.frames_seen
                 << "frames; dropped" << node->droppedCount();
-        const bool ok = probe.text_seen >= 5 && probe.frames_seen >= 5 && probe.struct_ok;
+        qInfo() << "  ring: received" << probe.ring_seen << "of" << kRingFrames << "frames,"
+                << probe.ring_bad << "out of order or damaged";
+        const bool ok = probe.text_seen >= 5 && probe.frames_seen >= 5 && probe.struct_ok
+            && ring_moved && probe.ring_seen == kRingFrames && probe.ring_bad == 0;
         qInfo() << (ok ? "  all Qt interface checks passed" : "  FAILED");
         node->stop();
         app.exit(ok ? 0 : 1);

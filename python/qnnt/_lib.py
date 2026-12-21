@@ -101,6 +101,16 @@ class Message(C.Structure):
     ]
 
 
+class RingStateC(C.Structure):
+    _fields_ = [
+        ("readers", C.c_size_t),
+        ("capacity", C.c_uint64),
+        ("retired", C.c_size_t),
+        ("upgrades", C.c_uint64),
+        ("handbacks", C.c_uint64),
+    ]
+
+
 def declare(lib: C.CDLL) -> C.CDLL:
     """Pin argtypes/restypes so ctypes converts rather than guessing.
 
@@ -151,6 +161,8 @@ def declare(lib: C.CDLL) -> C.CDLL:
     lib.qnnt_set_ring.argtypes, lib.qnnt_set_ring.restype = [C.c_uint8], C.c_int
     lib.qnnt_set_ring_quiet_ms.argtypes, lib.qnnt_set_ring_quiet_ms.restype = [C.c_uint64], C.c_int
     lib.qnnt_set_ring_max_bytes.argtypes, lib.qnnt_set_ring_max_bytes.restype = [C.c_size_t], C.c_int
+    lib.qnnt_topic_ring.argtypes = [C.c_char_p, C.c_size_t, C.POINTER(RingStateC)]
+    lib.qnnt_topic_ring.restype = C.c_int
     lib.qnnt_registry_port.argtypes, lib.qnnt_registry_port.restype = [], C.c_uint16
     lib.qnnt_version.argtypes, lib.qnnt_version.restype = [], C.c_char_p
 
