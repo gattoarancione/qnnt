@@ -2291,3 +2291,387 @@ test "a subscriber that predates the handshake cannot stall a publisher that nev
     thread.join();
     try testing.expect(finished);
 }
+
+// ---------------------------------------------------------------- shared-memory rings
+//
+// proposals/adaptive-local-transport.md, rollout step 3. A topic moves to a ring at its
+// first message of at least the threshold; local frame subscribers then read it there, in
+// place, and everyone else stays on a socket. Every frame carries its index and a pattern
+// derived from it, so order, loss and corruption all show.
+
+const ring_threshold = 16 * 1024;
+
+/// A TOLD buffer frame of `size` payload bytes: the index, then the index's low byte.
+fn encodeIndexed(out: *std.ArrayList(u8), index: u64, size: usize) ![]const u8 {
+    out.clearRetainingCapacity();
+    const payload = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(payload);
+    @memset(payload, @truncate(index));
+    std.mem.writeInt(u64, payload[0..8], index, .little);
+    var e = told.Encoder.init(testing.allocator, out);
+    try e.writeBuffer(payload);
+    return out.items;
+}
+
+fn publishIndexed(topic: []const u8, out: *std.ArrayList(u8), index: u64, size: usize) !void {
+    try qnnt.publish(topic, try encodeIndexed(out, index, size));
+}
+
+/// Checks a frame subscription: indices consecutive from the first it sees, every payload
+/// byte as published.
+const FrameCheck = struct {
+    next: ?u64 = null,
+    got: std.atomic.Value(u64) = .init(0),
+    bad: std.atomic.Value(u64) = .init(0),
+    last: std.atomic.Value(u64) = .init(0),
+
+    fn handler(_: []const u8, frame: told.Frame, context: ?*anyopaque) void {
+        const self: *FrameCheck = @ptrCast(@alignCast(context.?));
+        const b = frame.asBuffer() catch {
+            _ = self.bad.fetchAdd(1, .monotonic);
+            return;
+        };
+        if (b.len < 8) {
+            _ = self.bad.fetchAdd(1, .monotonic);
+            return;
+        }
+        const index = std.mem.readInt(u64, b[0..8], .little);
+        if (self.next) |want| {
+            if (index != want) _ = self.bad.fetchAdd(1, .monotonic);
+        }
+        self.next = index + 1;
+        for (b[8..]) |byte| {
+            if (byte != @as(u8, @truncate(index))) {
+                _ = self.bad.fetchAdd(1, .monotonic);
+                break;
+            }
+        }
+        self.last.store(index, .monotonic);
+        _ = self.got.fetchAdd(1, .release);
+    }
+
+    fn waitFor(self: *FrameCheck, n: u64, ms: usize) bool {
+        var waited: usize = 0;
+        while (self.got.load(.acquire) < n) : (waited += 10) {
+            if (waited >= ms) return false;
+            qnnt.sleepMs(10);
+        }
+        return true;
+    }
+};
+
+fn waitForRingReaders(topic: []const u8, n: usize, ms: usize) bool {
+    var waited: usize = 0;
+    while (lib.ringInfoFn(topic).readers != n) : (waited += 10) {
+        if (waited >= ms) return false;
+        qnnt.sleepMs(10);
+    }
+    return true;
+}
+
+/// A raw strict subscriber over TCP that said `ring=1`: reads items on its own thread and
+/// checks their numbers run on with no gap. Over TCP it must never be offered a ring.
+const TcpDrain = struct {
+    conn: std.Io.net.Stream,
+    messages: std.atomic.Value(u64) = .init(0),
+    offered: std.atomic.Value(bool) = .init(false),
+    broken: std.atomic.Value(bool) = .init(false),
+
+    fn run(d: *TcpDrain) void {
+        var next: ?u64 = null;
+        const body = std.heap.page_allocator.alloc(u8, 4 << 20) catch return;
+        defer std.heap.page_allocator.free(body);
+        while (true) {
+            var hb: [wire.header_len]u8 = undefined;
+            readExact(d.conn, &hb) catch return;
+            const h = wire.Header.decode(&hb);
+            if (h.len > body.len) return d.broken.store(true, .release);
+            readExact(d.conn, body[0..h.len]) catch return;
+            switch (h.kind) {
+                .data => {
+                    if (next) |want| if (h.seq != want) d.broken.store(true, .release);
+                    next = h.seq + h.count;
+                    _ = d.messages.fetchAdd(h.count, .release);
+                },
+                .to_ring => d.offered.store(true, .release),
+                else => {},
+            }
+        }
+    }
+};
+
+test "large frames move a topic to a ring, grow it, and every reader gets every frame in order" {
+    try testing.expect(qnnt.setRingThreshold(ring_threshold));
+    defer _ = qnnt.setRingThreshold(0);
+    try startNode();
+    defer qnnt.deinit();
+
+    const topic = "test/ring/move";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+
+    var a: FrameCheck = .{};
+    var b: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &a));
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &b));
+    // A strict subscriber that offers to read a ring, over TCP: it stays on its socket.
+    var tcp_conn = try rawSubscriber(topic, .{ .delivery = .strict, .ring = true });
+    var tcp: TcpDrain = .{ .conn = tcp_conn };
+    const drain = try std.Thread.spawn(.{}, TcpDrain.run, .{&tcp});
+    defer {
+        // Shut down, join, and only then close: closing a socket another thread is reading
+        // is a bad descriptor on Linux, which Zig treats as a bug and panics on.
+        tcp_conn.shutdown(lib.io, .both) catch {};
+        drain.join();
+        tcp_conn.close(lib.io);
+    }
+    try waitForCount(topic, 3);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var index: u64 = 0;
+    // Small: sockets.
+    while (index < 50) : (index += 1) try publishIndexed(topic, &out, index, 100);
+    try testing.expectEqual(@as(u32, 0), lib.ringInfoFn(topic).capacity);
+    // The first large one moves the topic; the small ones after it stay on the ring.
+    while (index < 250) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    const moved = lib.ringInfoFn(topic);
+    try testing.expectEqual(@as(usize, 2), moved.readers);
+    try testing.expectEqual(@as(u32, 4 << 20), moved.capacity);
+    while (index < 300) : (index += 1) try publishIndexed(topic, &out, index, 100);
+    // Over half of a 4 MiB ring: hand back, and a bigger one.
+    try publishIndexed(topic, &out, index, 3 << 20);
+    index += 1;
+    while (index < 321) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    const grown = lib.ringInfoFn(topic);
+    try testing.expectEqual(@as(u32, 32 << 20), grown.capacity);
+    try testing.expectEqual(@as(u64, 2), grown.upgrades);
+    try testing.expectEqual(@as(u64, 1), grown.handbacks);
+
+    try testing.expect(a.waitFor(321, 10_000));
+    try testing.expect(b.waitFor(321, 10_000));
+    for ([_]*FrameCheck{ &a, &b }) |check| {
+        try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+        try testing.expectEqual(@as(u64, 320), check.last.load(.monotonic));
+    }
+    var waited: usize = 0;
+    while (tcp.messages.load(.acquire) < 321 and waited < 10_000) : (waited += 10) qnnt.sleepMs(10);
+    try testing.expectEqual(@as(u64, 321), tcp.messages.load(.acquire));
+    try testing.expect(!tcp.offered.load(.acquire));
+    try testing.expect(!tcp.broken.load(.acquire));
+
+    // The ring handed back from is gone once both have read past its end.
+    try publishIndexed(topic, &out, index, 64 * 1024);
+    try testing.expectEqual(@as(usize, 0), lib.ringInfoFn(topic).retired);
+}
+
+test "a quiet ring hands back to sockets, and the next large frame moves the topic again" {
+    try testing.expect(qnnt.setRingThreshold(ring_threshold));
+    defer _ = qnnt.setRingThreshold(0);
+    try testing.expect(qnnt.setRingQuietMs(150));
+    defer _ = qnnt.setRingQuietMs(60_000);
+    try startNode();
+    defer qnnt.deinit();
+
+    const topic = "test/ring/quiet";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    var check: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &check));
+    try waitForCount(topic, 1);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var index: u64 = 0;
+    while (index < 20) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    try testing.expectEqual(@as(usize, 1), lib.ringInfoFn(topic).readers);
+    try testing.expect(check.waitFor(20, 5000));
+
+    qnnt.sleepMs(300);
+    while (index < 30) : (index += 1) try publishIndexed(topic, &out, index, 100);
+    const back = lib.ringInfoFn(topic);
+    try testing.expectEqual(@as(u32, 0), back.capacity);
+    try testing.expectEqual(@as(u64, 1), back.handbacks);
+    try testing.expect(check.waitFor(30, 5000));
+    try publishIndexed(topic, &out, index, 100); // retires what the reader has finished
+    index += 1;
+    try testing.expectEqual(@as(usize, 0), lib.ringInfoFn(topic).retired);
+
+    while (index < 51) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    const again = lib.ringInfoFn(topic);
+    try testing.expectEqual(@as(u64, 2), again.upgrades);
+    try testing.expectEqual(@as(usize, 1), again.readers);
+    try testing.expect(check.waitFor(51, 5000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    try testing.expectEqual(@as(u64, 50), check.last.load(.monotonic));
+}
+
+test "a subscriber that joins a topic already on a ring is moved to it, and readers that leave free it" {
+    try testing.expect(qnnt.setRingThreshold(ring_threshold));
+    defer _ = qnnt.setRingThreshold(0);
+    try startNode();
+    defer qnnt.deinit();
+
+    const topic = "test/ring/join";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    var first: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &first));
+    try waitForCount(topic, 1);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var index: u64 = 0;
+    while (index < 10) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    try testing.expect(waitForRingReaders(topic, 1, 3000));
+
+    var late: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &late));
+    try waitForCount(topic, 2);
+    try testing.expect(waitForRingReaders(topic, 2, 3000));
+    while (index < 40) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    try testing.expect(first.waitFor(40, 5000));
+    try testing.expect(late.waitFor(30, 5000));
+    try testing.expectEqual(@as(u64, 0), first.bad.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), late.bad.load(.monotonic));
+    try testing.expectEqual(@as(u64, 39), late.last.load(.monotonic));
+
+    // Both leave. Their slots stop holding the ring at once, so 20 MB through a 4 MiB ring
+    // with nobody reading does not wait for anyone.
+    try testing.expect(qnnt.removeSubscriber(topic));
+    const start = qnnt.nowMicros();
+    while (index < 340) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    try testing.expect(qnnt.nowMicros() - start < 5_000_000);
+    // And they are no longer counted, as a socket subscriber that left is not.
+    try testing.expectEqual(@as(usize, 0), qnnt.subscriberCount(topic));
+    try testing.expectEqual(@as(usize, 0), lib.ringInfoFn(topic).readers);
+}
+
+/// The path of a publisher's Unix socket, from the registry.
+fn publisherUnixPath(topic: []const u8, buf: []u8) ![]const u8 {
+    var cmd_buf: [128]u8 = undefined;
+    var reply_buf: [512]u8 = undefined;
+    const reply = try qnnt.registryCommand(try std.fmt.bufPrint(&cmd_buf, "sub {s}", .{topic}), &reply_buf);
+    var lines = std.mem.splitScalar(u8, reply, '\n');
+    while (lines.next()) |l| {
+        const line = std.mem.trim(u8, l, " \r");
+        if (std.mem.startsWith(u8, line, "unix://")) {
+            const path = line["unix://".len..];
+            @memcpy(buf[0..path.len], path);
+            return buf[0..path.len];
+        }
+    }
+    return error.NoUnixSocket;
+}
+
+fn connectUnix(path: []const u8) !std.c.fd_t {
+    const fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) != 0) return error.ConnectFailed;
+    return fd;
+}
+
+const PublishBurst = struct {
+    topic: []const u8,
+    from: u64,
+    to: u64,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(b: *PublishBurst) void {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var i = b.from;
+        while (i < b.to) : (i += 1) publishIndexed(b.topic, &out, i, 64 * 1024) catch {};
+        b.done.store(true, .release);
+    }
+};
+
+test "a ring reader whose socket closes stops holding the ring full; until then it holds it" {
+    try testing.expect(qnnt.setRingThreshold(ring_threshold));
+    defer _ = qnnt.setRingThreshold(0);
+    try startNode();
+    defer qnnt.deinit();
+
+    const topic = "test/ring/gone";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    var check: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &check));
+    try waitForCount(topic, 1);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try publishIndexed(topic, &out, 0, 64 * 1024); // on the ring now
+
+    // A raw subscriber that takes the ring, then never reads it.
+    var path_buf: [128]u8 = undefined;
+    const fd = try connectUnix(try publisherUnixPath(topic, &path_buf));
+    var closed = false;
+    defer if (!closed) {
+        _ = std.c.close(fd);
+    };
+    var hello_buf: [wire.max_line]u8 = undefined;
+    const hello = (wire.Hello{ .delivery = .strict, .ring = true }).format(&hello_buf);
+    try testing.expectEqual(@as(isize, @intCast(hello.len)), std.c.write(fd, hello.ptr, hello.len));
+    var got_buf: [512]u8 = undefined;
+    var got: usize = 0;
+    var fds: lib.ring.Fds = .{};
+    defer fds.closeAll();
+    const want = "QNNT/2 welcome delivery=strict\n".len + 1 + wire.header_len + wire.RingOffer.len;
+    while (got < want) {
+        // With a deadline: if the topic never moves, no offer comes, and the test must
+        // fail rather than wait for it forever.
+        var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&pfd, 1, 3000) != 1) return error.NoRingOffer;
+        const n = try lib.ring.recvWithFds(fd, got_buf[got..], &fds);
+        if (n == 0) return error.Closed;
+        got += n;
+    }
+    try testing.expectEqual(@as(usize, 1), fds.len); // the descriptor came with the offer
+    try testing.expect(waitForRingReaders(topic, 2, 3000));
+
+    // 20 MB through a 4 MiB ring: it fills, and the publisher waits for the raw reader.
+    var burst: PublishBurst = .{ .topic = topic, .from = 1, .to = 321 };
+    const thread = try std.Thread.spawn(.{}, PublishBurst.run, .{&burst});
+    qnnt.sleepMs(500);
+    const held = !burst.done.load(.acquire);
+    // Gone: the publisher drops it and goes on.
+    _ = std.c.close(fd);
+    closed = true;
+    var waited: usize = 0;
+    while (!burst.done.load(.acquire) and waited < 10_000) : (waited += 10) qnnt.sleepMs(10);
+    const finished = burst.done.load(.acquire);
+    thread.join();
+    try testing.expect(held);
+    try testing.expect(finished);
+    try testing.expect(check.waitFor(321, 10_000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), lib.ringInfoFn(topic).readers);
+}
+
+test "a subscription with rings turned off stays on its socket" {
+    try testing.expect(qnnt.setRingThreshold(ring_threshold));
+    defer _ = qnnt.setRingThreshold(0);
+    try testing.expect(qnnt.setRing(false));
+    defer _ = qnnt.setRing(true);
+    try startNode();
+    defer qnnt.deinit();
+
+    const topic = "test/ring/off";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    var check: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &check));
+    try waitForCount(topic, 1);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var index: u64 = 0;
+    while (index < 30) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    try testing.expect(check.waitFor(30, 5000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), lib.ringInfoFn(topic).readers);
+    try testing.expectEqual(@as(u64, 0), lib.ringInfoFn(topic).upgrades); // nobody to move
+}

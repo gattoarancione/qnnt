@@ -1,0 +1,21 @@
+qnnt shared-memory rings (adaptive transport step 3): node-3 -> N x node-4 over the Unix socket,
+QNNT_RING_THRESHOLD=0 (off) vs 16384. ReleaseFast, macOS on an M4 Pro, 21 Dec 2026. 'flat' =
+unpaced, frames/s of the slowest subscriber (median of its 1 s reports); 'paced' = 200 MB/s, CPU =
+all processes' user+system seconds over the 8 s run. node-4 checks every payload byte.
+
+size=65536 subs=1 ring=0 flat: slowest 41750 frames/s, cpu 9.72s over 8s; [gaps 0 badpay 0]
+size=65536 subs=1 ring=0 paced: slowest 3191 frames/s, cpu 2.37s over 8s; [gaps 0 badpay 0]
+size=65536 subs=1 ring=16384 flat: slowest 48836 frames/s, cpu 10.04s over 8s; [gaps 0 badpay 0]
+size=65536 subs=1 ring=16384 paced: slowest 3190 frames/s, cpu 2.27s over 8s; [gaps 0 badpay 0]
+size=1048576 subs=1 ring=0 flat: slowest 3462 frames/s, cpu 9.10s over 8s; [gaps 0 badpay 0]
+size=1048576 subs=1 ring=0 paced: slowest 200 frames/s, cpu 3.20s over 8s; [gaps 0 badpay 0]
+size=1048576 subs=1 ring=16384 flat: slowest 3919 frames/s, cpu 8.88s over 8s; [gaps 0 badpay 0]
+size=1048576 subs=1 ring=16384 paced: slowest 200 frames/s, cpu 2.23s over 8s; [gaps 0 badpay 0]
+size=65536 subs=4 ring=0 flat: slowest 41168 frames/s, cpu 30.01s over 8s; gaps 0 badpay 0 on all four
+size=65536 subs=4 ring=0 paced: slowest 3202 frames/s, cpu 6.13s over 8s; gaps 0 badpay 0 on all four
+size=65536 subs=4 ring=16384 flat: slowest 49265 frames/s, cpu 30.55s over 8s; gaps 0 badpay 0 on all four
+size=65536 subs=4 ring=16384 paced: slowest 3200 frames/s, cpu 5.93s over 8s; gaps 0 badpay 0 on all four
+size=1048576 subs=4 ring=0 flat: slowest 3003 frames/s, cpu 30.97s over 8s; gaps 0 badpay 0 on all four
+size=1048576 subs=4 ring=0 paced: slowest 200 frames/s, cpu 8.68s over 8s; gaps 0 badpay 0 on all four
+size=1048576 subs=4 ring=16384 flat: slowest 3665 frames/s, cpu 28.52s over 8s; gaps 0 badpay 0 on all four
+size=1048576 subs=4 ring=16384 paced: slowest 200 frames/s, cpu 7.45s over 8s; gaps 0 badpay 0 on all four

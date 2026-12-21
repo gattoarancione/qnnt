@@ -1,0 +1,22 @@
+qnnt shared-memory rings (adaptive transport step 3): node-3 -> 4x node-4 over the Unix socket,
+QNNT_RING_THRESHOLD=0 (off) vs 16384. ReleaseFast aarch64-linux-musl, Alpine container in the colima
+VM (4 vCPU, kernel 6.8) on an M4 Pro, 21 Dec 2026. 'flat' = unpaced, frames/s of the slowest
+subscriber (median of its 1 s reports); 'paced' = 200 MB/s, CPU = all five processes' user+system
+seconds over the 8 s run. node-4 decodes every frame and checks every payload byte.
+
+size=16384 subs=4 ring=0 flat: slowest 86915 frames/s, cpu 18.53s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] 
+size=16384 subs=4 ring=0 paced: slowest 12790 frames/s, cpu 4.17s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] 
+size=16384 subs=4 ring=16384 flat: slowest 156074 frames/s, cpu 25.18s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] on a 4096 KiB
+size=16384 subs=4 ring=16384 paced: slowest 12793 frames/s, cpu 3.49s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] on a 4096 KiB
+size=65536 subs=4 ring=0 flat: slowest 21665 frames/s, cpu 17.74s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] 
+size=65536 subs=4 ring=0 paced: slowest 3200 frames/s, cpu 5.36s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] 
+size=65536 subs=4 ring=16384 flat: slowest 39542 frames/s, cpu 23.75s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] on a 4096 KiB
+size=65536 subs=4 ring=16384 paced: slowest 3192 frames/s, cpu 4.69s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] on a 4096 KiB
+size=262144 subs=4 ring=0 flat: slowest 5839 frames/s, cpu 16.87s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] 
+size=262144 subs=4 ring=0 paced: slowest 794 frames/s, cpu 9.35s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] 
+size=262144 subs=4 ring=16384 flat: slowest 11439 frames/s, cpu 24.09s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] on a 4096 KiB
+size=262144 subs=4 ring=16384 paced: slowest 797 frames/s, cpu 8.58s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] on a 4096 KiB
+size=1048576 subs=4 ring=0 flat: slowest 1538 frames/s, cpu 17.26s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] 
+size=1048576 subs=4 ring=0 paced: slowest 200 frames/s, cpu 8.44s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] 
+size=1048576 subs=4 ring=16384 flat: slowest 3318 frames/s, cpu 26.41s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] on a 16384 KiB
+size=1048576 subs=4 ring=16384 paced: slowest 200 frames/s, cpu 8.53s over 8s; [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] [gaps 0 badpay 0] on a 16384 KiB

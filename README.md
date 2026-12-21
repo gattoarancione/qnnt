@@ -261,6 +261,10 @@ All optional, all read by `configureFromEnvironment()` — an explicit call, nev
 | `QNNT_SOCKET_DIR` | Where those sockets go (default `/tmp/qnnt-<uid>`, created `0700`) |
 | `QNNT_COALESCE` | `1` (default) or `0` — a scheduled publisher writes its small messages up to 32 at a time, flushed before it sleeps |
 | `QNNT_KEEP_LAST` | `"glob[=n] ..."` — subscriptions to matching topics take only the newest `n` (default 1) when they fall behind, instead of slowing the publisher; skips arrive as `messages_skipped` events |
+| `QNNT_RING_THRESHOLD` | bytes — a local topic moves to a shared-memory ring at its first message this large, written once and read in place by every local TOLD-frame subscriber; `0` (default) never does, `16384` is the measured crossover |
+| `QNNT_RING` | `1` (default) or `0` — whether this node's subscriptions accept a ring |
+| `QNNT_RING_QUIET_MS` | no message above a quarter of the threshold for this long hands a ring back to sockets (default 60000) |
+| `QNNT_RING_MAX_BYTES` | the largest ring one topic may have (default 64 MiB); a message needing more stays on the socket |
 | `QNNT_NEVER_BLOCK` | `"glob ..."` — publishers of matching topics never wait for a subscriber, and refuse strict ones (`subscription_refused`) |
 
 ## Network topologies
@@ -334,7 +338,8 @@ docker/can.sh                       # the CAN gateway mesh on real vcan interfac
 ## Layout
 
 ```
-lib/          the library: qnnt.zig, federation.zig, topics.zig, env.zig
+lib/          the library: qnnt.zig, federation.zig, topics.zig, env.zig, ring.zig (the
+              shared-memory ring large local messages move to)
 lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids, signed time, the stream handshake), free of the OS
 lib/mcu/      the microcontroller core: a main-loop leaf node, no threads or heap (mcu.zig),
               qnnet, its Zig TCP/IP stack (lib/mcu/net), and live update (lib/mcu/update)

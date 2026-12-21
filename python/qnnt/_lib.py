@@ -146,6 +146,11 @@ def declare(lib: C.CDLL) -> C.CDLL:
     lib.qnnt_set_socket_dir.restype = C.c_int
     lib.qnnt_set_keep_last.argtypes, lib.qnnt_set_keep_last.restype = [C.c_char_p], C.c_int
     lib.qnnt_set_never_block.argtypes, lib.qnnt_set_never_block.restype = [C.c_char_p], C.c_int
+    lib.qnnt_set_ring_threshold.argtypes, lib.qnnt_set_ring_threshold.restype = [C.c_size_t], C.c_int
+    lib.qnnt_ring_threshold.argtypes, lib.qnnt_ring_threshold.restype = [], C.c_size_t
+    lib.qnnt_set_ring.argtypes, lib.qnnt_set_ring.restype = [C.c_uint8], C.c_int
+    lib.qnnt_set_ring_quiet_ms.argtypes, lib.qnnt_set_ring_quiet_ms.restype = [C.c_uint64], C.c_int
+    lib.qnnt_set_ring_max_bytes.argtypes, lib.qnnt_set_ring_max_bytes.restype = [C.c_size_t], C.c_int
     lib.qnnt_registry_port.argtypes, lib.qnnt_registry_port.restype = [], C.c_uint16
     lib.qnnt_version.argtypes, lib.qnnt_version.restype = [], C.c_char_p
 

@@ -145,6 +145,26 @@ uint16_t    qnnt_registry_port(void);
 qnnt_status qnnt_set_keep_last(const char *rules);
 qnnt_status qnnt_set_never_block(const char *rules);
 
+/*
+ * Shared-memory rings; all before qnnt_init, and also read from QNNT_RING_THRESHOLD,
+ * QNNT_RING, QNNT_RING_QUIET_MS and QNNT_RING_MAX_BYTES.
+ *
+ * A local topic moves to a ring at its first message of at least the threshold: the
+ * publisher writes each message once, and every local subscription to TOLD frames on it
+ * reads the message in place. Remote and line subscribers, and keep_last ones, stay on
+ * their sockets. Off by default (threshold 0); 16384 is the measured crossover.
+ *
+ * qnnt_set_ring(0) keeps this node's subscriptions on their sockets whatever the
+ * publisher does. After qnnt_set_ring_quiet_ms with no message above a quarter of the
+ * threshold, a ring hands back and its memory is returned. qnnt_set_ring_max_bytes caps
+ * one topic's ring; a message that would need more stays on the socket.
+ */
+qnnt_status qnnt_set_ring_threshold(size_t bytes);
+size_t      qnnt_ring_threshold(void);
+qnnt_status qnnt_set_ring(uint8_t enabled);
+qnnt_status qnnt_set_ring_quiet_ms(uint64_t ms);
+qnnt_status qnnt_set_ring_max_bytes(size_t bytes);
+
 /* This node's identity as 32 hex characters plus a NUL: `cap` must be >= 33. Copied out,
  * so the caller owns the buffer's lifetime. */
 qnnt_status qnnt_node_id(char *out, size_t cap);

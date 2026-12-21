@@ -226,6 +226,10 @@ class Node:
         socket_dir: str | None = None,
         keep_last: str | None = None,
         never_block: str | None = None,
+        ring_threshold: int | None = None,
+        ring: bool | None = None,
+        ring_quiet_ms: int | None = None,
+        ring_max_bytes: int | None = None,
         queue_capacity: int = 4096,
         handle_signals: bool = False,
     ) -> None:
@@ -279,6 +283,19 @@ class Node:
             # Publishers that never wait for a subscriber: "glob ...". See qnnt.h.
             _check(self._lib, self._lib.qnnt_set_never_block(never_block.encode()),
                    f"set_never_block({never_block!r})")
+        # Shared-memory rings for large local messages; a threshold of 0 (the default) is
+        # off. See qnnt.h.
+        if ring_threshold is not None:
+            _check(self._lib, self._lib.qnnt_set_ring_threshold(int(ring_threshold)),
+                   f"set_ring_threshold({ring_threshold})")
+        if ring is not None:
+            _check(self._lib, self._lib.qnnt_set_ring(1 if ring else 0), f"set_ring({ring})")
+        if ring_quiet_ms is not None:
+            _check(self._lib, self._lib.qnnt_set_ring_quiet_ms(int(ring_quiet_ms)),
+                   f"set_ring_quiet_ms({ring_quiet_ms})")
+        if ring_max_bytes is not None:
+            _check(self._lib, self._lib.qnnt_set_ring_max_bytes(int(ring_max_bytes)),
+                   f"set_ring_max_bytes({ring_max_bytes})")
         if advertise_addr:
             _check(self._lib, self._lib.qnnt_set_advertise_address(advertise_addr.encode()),
                    "set_advertise_address")

@@ -3,6 +3,8 @@ const std = @import("std");
 /// `qnnt-ls` shows, what `qnnt-cat` subscribes to, and what `subscribePattern` joins must
 /// agree, and they cannot if each carries its own copy.
 pub const topics = @import("topics.zig");
+/// The shared-memory ring a local topic of large messages moves to.
+pub const ring = @import("ring.zig");
 const Io = std.Io;
 const net = std.Io.net;
 const Stream = net.Stream;
@@ -57,6 +59,13 @@ const QnntNode = struct {
     partial_sent: usize = 0,
     /// Messages dropped for it because it was behind.
     skipped: u64 = 0,
+    /// This node's name for it, unique while the node runs: a ring knows its readers by it.
+    id: u64 = 0,
+    /// Local, strict, and said `ring=1`: moved to the topic's ring when it has one.
+    ring_capable: bool = false,
+    /// Its slot in the topic's current ring, once it has been sent `to_ring`. Its messages
+    /// are then written to the ring, not its socket.
+    ring_slot: ?u16 = null,
 };
 
 /// A write held for a `keep_last` subscriber: its bytes, header included, and how many
@@ -1015,6 +1024,10 @@ var topic_seq: std.StringHashMap(u64) = .init(allocator);
 /// Per published topic, what wakes its `keep_last` sender (`lossySender`). Keyed and guarded
 /// like `subscribers`.
 var lossy_hubs: std.StringHashMap(*LossyHub) = .init(allocator);
+/// Per published topic that has used a ring: the ring, and retired ones not yet drained.
+/// Keyed and guarded like `subscribers`.
+var ring_topics: std.StringHashMap(*RingTopic) = .init(allocator);
+var next_subscriber_id: u64 = 1;
 var subscribers_mutex: Io.Mutex = .init;
 
 const LossyHub = struct {
@@ -1068,6 +1081,7 @@ fn forgetTopicDelivery(topic: []const u8) void {
     }
     _ = topic_seq.remove(topic);
     if (lossy_hubs.fetchRemove(topic)) |entry| entry.value.destroy();
+    if (ring_topics.fetchRemove(topic)) |entry| entry.value.destroy();
 }
 
 // ---------------------------------------------------------------- connection events
@@ -1548,6 +1562,16 @@ pub const Qnnt = struct {
     pub const setKeepLast = &setKeepLastFn;
     /// Which publishers never block on a subscriber, by topic glob: `"sensors/**"`.
     pub const setNeverBlock = &setNeverBlockFn;
+    /// Move a local topic to a shared-memory ring at its first message of this many bytes;
+    /// 0, the default, never does.
+    pub const setRingThreshold = &setRingThresholdFn;
+    pub const ringThreshold = &ringThresholdFn;
+    /// Whether this node's subscriptions accept a ring (default true).
+    pub const setRing = &setRingFn;
+    /// How long a ring stays with no large message before the topic hands back (60 s).
+    pub const setRingQuietMs = &setRingQuietMsFn;
+    /// The largest ring one topic may have (64 MiB).
+    pub const setRingMaxBytes = &setRingMaxBytesFn;
     pub const coalesce = &coalesceFn;
 
     /// Stack for the threads that serve one connection or request and exit; see
@@ -3417,9 +3441,7 @@ pub fn publishAll(topic: []const u8, data: []const u8) !void {
 /// subscriber splits it exactly as if each had arrived alone.
 fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
     // Peers whose write failed, reported after the lock is released.
-    var lost: [8][64]u8 = undefined;
-    var lost_len: [8]usize = @splat(0);
-    var lost_count: usize = 0;
+    var lost: Lost = .{};
     var remaining: usize = 0;
     var wake_sender = false;
 
@@ -3440,7 +3462,12 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
                 .count = std.math.cast(u16, count) orelse return error.FrameTooLarge,
                 .seq = if (seq_ptr) |p| p.* else 0,
             });
+            const seq: u64 = if (seq_ptr) |p| p.* else 0;
             if (seq_ptr) |p| p.* += count;
+
+            // Who reads this message from the ring is settled before anyone is written to:
+            // a move to or from the ring goes in each reader's stream ahead of it.
+            const rt = ringPrepare(topic, list_ptr, data.len, seq, &lost);
 
             // Iterate backward so a failed-write swapRemove only ever touches
             // indices we've already visited.
@@ -3448,6 +3475,7 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
             while (idx > 0) {
                 idx -= 1;
                 const node = &list_ptr.items[idx];
+                if (node.ring_slot != null) continue; // reads it from the ring, below
                 const head: []const u8 = if (node.framed) &header else &.{};
                 const written: anyerror!void = if (node.keep > 0) blk: {
                     // Never blocks: sent now if the socket takes it, else held (the newest
@@ -3467,27 +3495,13 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
                     node.messages += count; // messages, not writes
                 };
                 written catch |err| {
-                    // Named, and named as what it is. "error writing: error.WriteFailed"
-                    // told the reader nothing and looked like a fault; a subscriber going
-                    // away is the ordinary case, and the useful facts are which topic and
-                    // which peer. The event below carries the same news programmatically.
-                    std.debug.print("subscriber {f} left {s} ({s})\n", .{
-                        list_ptr.items[idx].address,
-                        topic,
-                        @errorName(err),
-                    });
-                    if (lost_count < lost.len) {
-                        const text = std.fmt.bufPrint(&lost[lost_count], "{f}", .{
-                            list_ptr.items[idx].address,
-                        }) catch "?";
-                        lost_len[lost_count] = text.len;
-                        lost_count += 1;
-                    }
-                    // Close before dropping it: swapRemove alone leaked the descriptor.
-                    releaseNode(node);
-                    _ = list_ptr.swapRemove(idx);
+                    dropSubscriber(topic, list_ptr, idx, @errorName(err), &lost);
                     continue;
                 };
+            }
+            if (rt) |t| {
+                ringPublish(t, topic, list_ptr, seq, count, data, &lost);
+                t.retireDrained();
             }
             remaining = list_ptr.items.len;
             if (wake_sender) if (lossy_hubs.get(topic)) |hub| hub.poke();
@@ -3496,8 +3510,285 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
         }
     }
 
-    for (lost[0..lost_count], lost_len[0..lost_count]) |*buf, len| {
-        emitEvent(.subscriber_disconnected, topic, buf[0..len], remaining);
+    lost.emit(topic, remaining);
+}
+
+/// Subscribers dropped while the lock was held, reported once it is released: an event
+/// handler may call back into the library.
+const Lost = struct {
+    names: [8][64]u8 = undefined,
+    lens: [8]usize = @splat(0),
+    len: usize = 0,
+
+    fn add(l: *Lost, address: net.IpAddress) void {
+        if (l.len == l.names.len) return;
+        const text = std.fmt.bufPrint(&l.names[l.len], "{f}", .{address}) catch "?";
+        l.lens[l.len] = text.len;
+        l.len += 1;
+    }
+
+    fn emit(l: *Lost, topic: []const u8, remaining: usize) void {
+        for (l.names[0..l.len], l.lens[0..l.len]) |*buf, len| {
+            emitEvent(.subscriber_disconnected, topic, buf[0..len], remaining);
+        }
+    }
+};
+
+/// Drop the subscriber at `idx`: say why, give back its ring slots, close it. Under
+/// `subscribers_mutex`; the caller iterates backward, so the swap moves only one it has
+/// already visited.
+fn dropSubscriber(topic: []const u8, list: *std.ArrayList(QnntNode), idx: usize, why: []const u8, lost: *Lost) void {
+    const node = &list.items[idx];
+    // Named, and named as what it is. "error writing: error.WriteFailed" told the reader
+    // nothing and looked like a fault; a subscriber going away is the ordinary case, and
+    // the useful facts are which topic and which peer.
+    std.debug.print("subscriber {f} left {s} ({s})\n", .{ node.address, topic, why });
+    lost.add(node.address);
+    if (ring_topics.get(topic)) |rt| rt.forget(node.id);
+    // Close before dropping it: swapRemove alone leaked the descriptor.
+    releaseNode(node);
+    _ = list.swapRemove(idx);
+}
+
+// -- the ring, publisher's side -------------------------------------------------------------
+//
+// One per topic, while its messages are large. The handover follows the proposal: sockets
+// first; at the first message of at least the threshold, a ring sized 8x the largest
+// message (4 MiB at least, `ring_max_bytes` at most), offered to every ring-capable
+// subscriber with a `to_ring` item that carries its descriptor; then that message, into
+// the ring. A message over half the ring hands back and moves to a bigger one. After
+// `ring_quiet_ms` with nothing above a quarter of the threshold, a `to_socket` record hands
+// back for good and the memory is returned once every reader has passed it. The publisher
+// does not wait for that: what it writes to the sockets meanwhile waits in their buffers.
+//
+// Everything here runs under `subscribers_mutex`, inside `deliver` or `addSubscriber`.
+
+const RingTopic = struct {
+    current: ?ring.Writer = null,
+    /// Rings handed back from, kept until every reader has read to their end.
+    retired: std.ArrayList(ring.Writer) = .empty,
+    largest: usize = 0,
+    last_large_us: u64 = 0,
+    /// A notice about rings on this topic has been printed; once is enough.
+    noticed: bool = false,
+    upgrades: u64 = 0,
+    handbacks: u64 = 0,
+
+    fn destroy(rt: *RingTopic) void {
+        if (rt.current) |*w| w.destroy();
+        for (rt.retired.items) |*w| w.destroy();
+        rt.retired.deinit(allocator);
+        allocator.destroy(rt);
+    }
+
+    /// A subscriber is gone: stop holding any ring for it.
+    fn forget(rt: *RingTopic, id: u64) void {
+        if (rt.current) |*w| _ = w.free(id);
+        for (rt.retired.items) |*w| _ = w.free(id);
+    }
+
+    fn retireDrained(rt: *RingTopic) void {
+        var i = rt.retired.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (!rt.retired.items[i].drained()) continue;
+            rt.retired.items[i].destroy();
+            _ = rt.retired.swapRemove(i);
+        }
+    }
+
+    fn notice(rt: *RingTopic, topic: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (rt.noticed) return;
+        rt.noticed = true;
+        std.debug.print("publisher {s}: " ++ fmt ++ "\n", .{topic} ++ args);
+    }
+};
+
+/// Settle the ring for a message of `len` about to be published: move to one, to a bigger
+/// one, or back to sockets. Returns the topic's ring state if it has any.
+fn ringPrepare(topic: []const u8, list: *std.ArrayList(QnntNode), len: usize, seq: u64, lost: *Lost) ?*RingTopic {
+    if (ring_threshold == 0 or !ring.supported) return null;
+    const now: u64 = @intCast(nowMicrosFn());
+    var rt_opt = ring_topics.get(topic);
+    if (rt_opt) |rt| {
+        if (len > ring_threshold / 4) rt.last_large_us = now;
+        if (rt.current) |*w| {
+            if (ring.recordSpace(len) <= w.capacity / 2) {
+                if (now -| rt.last_large_us <= ring_quiet_ms * 1000) return rt; // stays
+                ringHandBack(rt, topic, list, seq, lost); // quiet: return the memory
+                return rt;
+            }
+            ringHandBack(rt, topic, list, seq, lost); // too big for it: a bigger one
+        }
+    }
+    if (len < ring_threshold) return rt_opt;
+
+    var capable = false;
+    for (list.items) |node| capable = capable or node.ring_capable;
+    if (!capable) return rt_opt;
+
+    const rt = rt_opt orelse blk: {
+        const key = subscribers.getKey(topic) orelse return null; // lives as long as the topic
+        const created = allocator.create(RingTopic) catch return null;
+        created.* = .{};
+        ring_topics.put(key, created) catch {
+            allocator.destroy(created);
+            return null;
+        };
+        rt_opt = created;
+        break :blk created;
+    };
+    rt.largest = @max(rt.largest, len);
+    rt.last_large_us = now;
+    const capacity = ring.capacityFor(rt.largest, ring_max_bytes) orelse ring.capacityFor(len, ring_max_bytes) orelse {
+        rt.notice(topic, "a {d}-byte message needs a ring over the {d}-byte limit (QNNT_RING_MAX_BYTES); it stays on the socket", .{ len, ring_max_bytes });
+        return rt;
+    };
+    rt.current = ring.Writer.create(capacity) catch {
+        rt.notice(topic, "no shared-memory segment of {d} bytes; staying on sockets", .{capacity});
+        return rt;
+    };
+    rt.upgrades += 1;
+    var idx = list.items.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (!list.items[idx].ring_capable) continue;
+        ringOffer(&rt.current.?, &list.items[idx], seq) catch |err| {
+            dropSubscriber(topic, list, idx, @errorName(err), lost);
+        };
+    }
+    std.debug.print("publisher {s}: on a {d} KiB shared-memory ring, {d} local reader(s)\n", .{ topic, capacity / 1024, rt.current.?.readers() });
+    return rt;
+}
+
+/// Move one subscriber to the ring `w`: a slot, and a `to_ring` item carrying the
+/// descriptor. With no free slot it simply stays on its socket.
+fn ringOffer(w: *ring.Writer, node: *QnntNode, seq: u64) !void {
+    const slot = w.claim(node.id) orelse return;
+    errdefer _ = w.free(node.id);
+    const offer: proto.stream.RingOffer = .{ .capacity = w.capacity, .control_bytes = w.control_bytes, .slot = slot };
+    var item: [proto.stream.header_len + proto.stream.RingOffer.len]u8 = undefined;
+    item[0..proto.stream.header_len].* = proto.stream.Header.encode(.{
+        .len = proto.stream.RingOffer.len,
+        .kind = .to_ring,
+        .count = 0,
+        .seq = seq,
+    });
+    item[proto.stream.header_len..].* = offer.encode();
+    try ring.sendWithFd(node.client.socket.handle, &item, w.fd);
+    node.ring_slot = slot;
+}
+
+/// Hand the topic back to sockets: a `to_socket` record ends the ring for its readers, who
+/// carry on over their sockets once they reach it. The ring is retired, not waited for.
+fn ringHandBack(rt: *RingTopic, topic: []const u8, list: *std.ArrayList(QnntNode), seq: u64, lost: *Lost) void {
+    var w = &rt.current.?;
+    if (ringWaitRoom(w, topic, list, 0, lost)) {
+        w.write(seq, 0, ring.flag_to_socket, &.{});
+        ringWake(w, topic, list, lost);
+    } else |_| {} // shutting down: the sockets are closing anyway
+    for (list.items) |*node| node.ring_slot = null;
+    rt.retired.append(allocator, w.*) catch w.destroy();
+    rt.current = null;
+    rt.handbacks += 1;
+    std.debug.print("publisher {s}: handed the ring back; on sockets\n", .{topic});
+}
+
+/// A topic's ring, as its publisher sees it.
+pub const RingInfo = struct {
+    /// Subscribers reading the current ring.
+    readers: usize = 0,
+    /// Bytes of data in the current ring; 0 when the topic is on sockets.
+    capacity: u32 = 0,
+    /// Rings handed back from that some reader has not finished yet.
+    retired: usize = 0,
+    upgrades: u64 = 0,
+    handbacks: u64 = 0,
+};
+
+pub fn ringInfoFn(topic: []const u8) RingInfo {
+    subscribers_mutex.lockUncancelable(io);
+    defer subscribers_mutex.unlock(io);
+    var info: RingInfo = .{};
+    if (subscribers.get(topic)) |list| {
+        for (list.items) |node| info.readers += @intFromBool(node.ring_slot != null);
+    }
+    const rt = ring_topics.get(topic) orelse return info;
+    if (rt.current) |w| info.capacity = w.capacity;
+    info.retired = rt.retired.items.len;
+    info.upgrades = rt.upgrades;
+    info.handbacks = rt.handbacks;
+    return info;
+}
+
+/// Write one publish to the ring, once for every reader on it.
+fn ringPublish(rt: *RingTopic, topic: []const u8, list: *std.ArrayList(QnntNode), seq: u64, count: u64, data: []const u8, lost: *Lost) void {
+    const w = &(rt.current orelse return);
+    if (w.readers() == 0) return;
+    ringWaitRoom(w, topic, list, data.len, lost) catch return;
+    w.write(seq, @intCast(count), 0, &.{data});
+    for (list.items) |*node| {
+        if (node.ring_slot != null) node.messages += count;
+    }
+    ringWake(w, topic, list, lost);
+}
+
+const bell_item = proto.stream.Header.encode(.{ .len = 0, .kind = .bell, .count = 0, .seq = 0 });
+
+/// Ring a bell down the socket of every reader asleep on the ring, and drop any that has
+/// said it is gone: a socket subscriber is dropped at the first publish after it leaves,
+/// and a ring reader must be too, or it would stay counted with its socket held open.
+fn ringWake(w: *ring.Writer, topic: []const u8, list: *std.ArrayList(QnntNode), lost: *Lost) void {
+    var idx = list.items.len;
+    while (idx > 0) {
+        idx -= 1;
+        const slot = list.items[idx].ring_slot orelse continue;
+        if (w.left(slot)) {
+            dropSubscriber(topic, list, idx, "left the ring", lost);
+            continue;
+        }
+        if (!w.sleeping(slot)) continue;
+        sendAll(&list.items[idx].client, &bell_item) catch |err| {
+            dropSubscriber(topic, list, idx, @errorName(err), lost);
+        };
+    }
+}
+
+/// Wait until every reader leaves room for a record of `len`: the ring's backpressure,
+/// the same a full socket exerts. While waiting it reads the readers' sockets, which
+/// carry their wake-ups for it and show which of them is gone; a gone one is dropped, so
+/// it cannot hold the ring full. Fails only when the node is shutting down.
+fn ringWaitRoom(w: *ring.Writer, topic: []const u8, list: *std.ArrayList(QnntNode), len: usize, lost: *Lost) !void {
+    while (!w.hasRoom(len)) {
+        if (shutting_down.load(.acquire)) return error.Stopped;
+        var fds: [ring.max_slots]std.c.pollfd = undefined;
+        var at: [ring.max_slots]usize = undefined;
+        var n: usize = 0;
+        for (list.items, 0..) |node, i| {
+            if (node.ring_slot == null or n == fds.len) continue;
+            fds[n] = .{ .fd = node.client.socket.handle, .events = std.c.POLL.IN, .revents = 0 };
+            at[n] = i;
+            n += 1;
+        }
+        if (n == 0) return; // nobody left to wait for
+
+        w.setPublisherSleeping(true);
+        if (!w.hasRoom(len)) _ = std.c.poll(&fds, @intCast(n), 100);
+        w.setPublisherSleeping(false);
+
+        var k = n;
+        while (k > 0) {
+            k -= 1;
+            const ev = fds[k].revents;
+            if (ev == 0) continue;
+            var gone = ev & (std.c.POLL.ERR | std.c.POLL.NVAL) != 0;
+            if (!gone and ev & (std.c.POLL.IN | std.c.POLL.HUP) != 0) {
+                var buf: [64]u8 = undefined;
+                const rc = std.c.recv(fds[k].fd, &buf, buf.len, 0);
+                gone = rc == 0 or (rc < 0 and std.posix.errno(rc) != .INTR and std.posix.errno(rc) != .AGAIN);
+            }
+            if (gone) dropSubscriber(topic, list, at[k], "closed", lost);
+        }
     }
 }
 
@@ -3840,6 +4131,53 @@ fn neverBlocks(topic: []const u8) bool {
     return never_block_rules.match(topic) != null;
 }
 
+// -- shared-memory rings ------------------------------------------------------------------
+//
+// proposals/adaptive-local-transport.md, rollout step 3: a local topic whose messages
+// reach `ring_threshold` moves to a shared-memory ring (lib/ring.zig), written once and
+// read in place by every local subscriber that can map it. Off by default (threshold 0)
+// for this release.
+
+var ring_threshold: usize = 0;
+var ring_accept: bool = true;
+var ring_quiet_ms: u64 = 60_000;
+var ring_max_bytes: usize = 64 << 20;
+
+/// A topic moves to a ring at its first message of at least `bytes`; 0 keeps every topic on
+/// sockets. The proposal's default is 16 KiB, from the i.MX8M Plus crossover.
+pub fn setRingThresholdFn(bytes: usize) bool {
+    if (node_running) return false;
+    ring_threshold = bytes;
+    return true;
+}
+
+pub fn ringThresholdFn() usize {
+    return ring_threshold;
+}
+
+/// Whether this node's subscriptions accept a ring; on by default. Off, they stay on the
+/// socket whatever the publisher does.
+pub fn setRingFn(enabled: bool) bool {
+    if (node_running) return false;
+    ring_accept = enabled;
+    return true;
+}
+
+/// How long a ring stays with no message above a quarter of the threshold before the
+/// topic hands back to sockets and the memory is returned.
+pub fn setRingQuietMsFn(ms: u64) bool {
+    if (node_running or ms == 0) return false;
+    ring_quiet_ms = ms;
+    return true;
+}
+
+/// The largest ring a topic may have. A message that needs more stays on the socket.
+pub fn setRingMaxBytesFn(bytes: usize) bool {
+    if (node_running or bytes < ring.min_capacity) return false;
+    ring_max_bytes = bytes;
+    return true;
+}
+
 const coalesce_max_messages = 32;
 const coalesce_max_bytes = 64 * 1024;
 /// Larger messages gain nothing from sharing a write and would only be copied for it.
@@ -3981,6 +4319,8 @@ const Accepted = struct {
     framed: bool = false,
     /// `keep_last` depth, 0 for strict.
     keep: u16 = 0,
+    /// Strict, and said it can map a ring: offered one if it is local and the topic has one.
+    ring: bool = false,
 };
 
 /// The publisher's half of the stream handshake (proto/stream.zig): wait up to
@@ -4034,7 +4374,7 @@ fn acceptHandshake(client: net.Stream, topic: []const u8) ?Accepted {
     const keep: u16 = if (hello.delivery == .keep_last) hello.keep else 0;
     const answer = (proto.stream.Answer{ .welcome = .{ .delivery = hello.delivery, .keep = keep } }).format(&answer_buf);
     writer.interface.writeAll(answer) catch return null;
-    return .{ .framed = true, .keep = keep };
+    return .{ .framed = true, .keep = keep, .ring = hello.ring and keep == 0 };
 }
 
 /// Put an accepted connection on `topic`'s delivery list and announce it. Shared by the TCP
@@ -4058,6 +4398,8 @@ fn addSubscriber(token: *TopicToken, client: net.Stream, local: bool, accepted: 
         subscribers_mutex.lockUncancelable(io);
         defer subscribers_mutex.unlock(io);
         if (subscribers.getPtr(topic)) |list_ptr| {
+            const id = next_subscriber_id;
+            next_subscriber_id += 1;
             try list_ptr.append(allocator, .{
                 .client = client,
                 .address = address,
@@ -4065,7 +4407,18 @@ fn addSubscriber(token: *TopicToken, client: net.Stream, local: bool, accepted: 
                 .messages = 0,
                 .framed = accepted.framed,
                 .keep = accepted.keep,
+                .id = id,
+                .ring_capable = accepted.ring and local and ring.supported and ring_threshold > 0,
             });
+            // A topic already on a ring moves its new reader there at once, under the same
+            // lock as `deliver`: everything it is sent from here on is in the ring.
+            const node = &list_ptr.items[list_ptr.items.len - 1];
+            if (node.ring_capable) if (ring_topics.get(topic)) |rt| if (rt.current) |*w| {
+                ringOffer(w, node, if (topic_seq.get(topic)) |s| s else 0) catch {
+                    _ = list_ptr.pop();
+                    return error.WriteFailed; // the caller closes it
+                };
+            };
             now_count = list_ptr.items.len;
             if (accepted.keep > 0) if (lossy_hubs.get(topic)) |hub| if (!hub.started) {
                 hub.started = true;
@@ -4333,19 +4686,27 @@ const Opened = enum {
 /// a publisher advertised as knowing it, then tells the answer from data by its first byte,
 /// so a stale advertisement -- a publisher downgraded on the same address -- still ends in
 /// a working version-1 stream rather than a hang.
-fn openStream(topic: []const u8, stream: *net.Stream, reader: *Io.Reader, advertised: u8, keep: u16, reason: *Reason) Opened {
+fn openStream(topic: []const u8, stream: *net.Stream, reader: *Io.Reader, advertised: u8, keep: u16, want_ring: bool, reason: *Reason) Opened {
     reason.len = 0;
     if (advertised < proto.stream.version) return .legacy;
     var hello_buf: [proto.stream.max_line]u8 = undefined;
     const hello = (proto.stream.Hello{
         .delivery = if (keep > 0) .keep_last else .strict,
         .keep = @max(keep, 1),
+        .ring = want_ring,
     }).format(&hello_buf);
     sendAll(stream, hello) catch return .refused;
 
-    const first = reader.peekByte() catch return .refused;
-    if (first != proto.stream.answer_marker) return .legacy;
-    const line = reader.takeDelimiterInclusive('\n') catch return .refused;
+    var exact_buf: [proto.stream.max_line]u8 = undefined;
+    const line = if (want_ring)
+        // A `to_ring` item may follow the answer at once, its descriptor attached; a
+        // buffered read would take its bytes and lose the descriptor. So: exactly the line.
+        (takeAnswerExact(stream.socket.handle, &exact_buf) catch return .refused) orelse return .legacy
+    else blk: {
+        const first = reader.peekByte() catch return .refused;
+        if (first != proto.stream.answer_marker) return .legacy;
+        break :blk reader.takeDelimiterInclusive('\n') catch return .refused;
+    };
     const answer = proto.stream.Answer.parse(line) orelse {
         std.debug.print("subscription {s}: the publisher's answer is not one this build reads\n", .{topic});
         return .refused;
@@ -4357,6 +4718,37 @@ fn openStream(topic: []const u8, stream: *net.Stream, reader: *Io.Reader, advert
             @memcpy(reason.buf[0..reason.len], why[0..reason.len]);
             return .refused;
         },
+    }
+}
+
+/// Read the publisher's answer line and nothing after it: peek until the newline is there,
+/// then take exactly that much. Null when the first byte is not an answer's -- a publisher
+/// that does not know `hello` -- with nothing taken.
+fn takeAnswerExact(fd: std.c.fd_t, buf: []u8) !?[]const u8 {
+    var waited: usize = 0;
+    while (true) {
+        const rc = std.c.recv(fd, buf.ptr, buf.len, std.c.MSG.PEEK);
+        if (rc < 0) {
+            if (std.posix.errno(rc) == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (rc == 0) return error.EndOfStream;
+        const got: usize = @intCast(rc);
+        if (buf[0] != proto.stream.answer_marker) return null;
+        if (std.mem.indexOfScalar(u8, buf[0..got], '\n')) |nl| {
+            var taken: usize = 0;
+            while (taken < nl + 1) {
+                const n = std.c.recv(fd, buf[taken..].ptr, nl + 1 - taken, 0);
+                if (n <= 0) return error.ReadFailed;
+                taken += @intCast(n);
+            }
+            return buf[0 .. nl + 1];
+        }
+        if (got == buf.len) return error.ReadFailed; // longer than any answer
+        // The line is still arriving. It is sent in one write, so this is rare and short.
+        waited += 1;
+        if (waited > 2000) return error.ReadFailed;
+        sleepMsFn(1);
     }
 }
 
@@ -4427,6 +4819,17 @@ const FramedReader = struct {
     skipped: u64 = 0,
     /// Welcomed as strict: a gap is then a fault worth printing, not a skip.
     strict: bool = true,
+    /// Set when this subscription offered to read a ring: the socket is then read with
+    /// `recvmsg`, which keeps the descriptor a `to_ring` item brings. A plain read drops it.
+    fd: ?std.c.fd_t = null,
+    fds: ring.Fds = .{},
+    /// The ring this stream has moved to, until a record there hands back.
+    ring: ?ring.Reader = null,
+    /// The ring record being read through the buffer, and how much of it already has.
+    rec: ?ring.Record = null,
+    rec_off: usize = 0,
+    /// A ring was offered and could not be mapped: the caller reconnects without rings.
+    ring_failed: bool = false,
     interface: Io.Reader,
 
     /// A direct read into the caller's memory is worth it from this size; below it, the
@@ -4444,6 +4847,23 @@ const FramedReader = struct {
                 .end = 0,
             },
         };
+    }
+
+    fn deinit(f: *FramedReader) void {
+        if (f.ring) |*rr| rr.unmap();
+        f.ring = null;
+        f.fds.closeAll();
+    }
+
+    /// Read the socket from here into `buf`: with `recvmsg` when a ring may be offered.
+    fn readSocket(f: *FramedReader, buf: []u8) Io.Reader.Error!usize {
+        const fd = f.fd orelse {
+            var bufs = [_][]u8{buf};
+            return f.inner.readVec(&bufs);
+        };
+        const n = ring.recvWithFds(fd, buf, &f.fds) catch return error.ReadFailed;
+        if (n == 0) return error.EndOfStream;
+        return n;
     }
 
     /// Bytes read from the socket before the handshake ended -- the start of the first
@@ -4475,8 +4895,152 @@ const FramedReader = struct {
         const r = &f.interface;
         if (r.buffer.len - f.raw_end < r.buffer.len / 4) f.compact();
         if (f.raw_end == r.buffer.len) return error.ReadFailed; // a message larger than the buffer, asked for whole
-        var bufs = [_][]u8{r.buffer[f.raw_end..]};
-        f.raw_end += try f.inner.readVec(&bufs);
+        f.raw_end += try f.readSocket(r.buffer[f.raw_end..]);
+    }
+
+    fn checkSeq(f: *FramedReader, seq: u64, count: u64) void {
+        if (f.next_seq) |want| {
+            if (seq > want) {
+                f.skipped += seq - want;
+                if (f.strict) std.debug.print("subscription {s}: {d} message(s) missing before #{d}\n", .{ f.topic, seq - want, seq });
+            } else if (seq < want) {
+                std.debug.print("subscription {s}: numbering went back from #{d} to #{d}\n", .{ f.topic, want, seq });
+            }
+        }
+        f.next_seq = seq + count;
+    }
+
+    // -- on a ring
+    //
+    // The records are the stream's data now. The socket carries only bells, which are
+    // dropped, and -- once the publisher has handed back -- the items that follow, which
+    // wait in the buffer, after the exposed bytes, until the ring's last record is read.
+
+    /// Map the ring a `to_ring` item offers. Its body is at `end`, whole.
+    fn enterRing(f: *FramedReader, offer: proto.stream.RingOffer) Io.Reader.Error!void {
+        const fd = f.fds.take() orelse {
+            std.debug.print("subscription {s}: a ring was offered without its descriptor; reconnecting without rings\n", .{f.topic});
+            f.ring_failed = true;
+            return error.ReadFailed;
+        };
+        defer _ = std.c.close(fd);
+        f.ring = ring.Reader.map(fd, offer.capacity, offer.control_bytes, offer.slot) catch |err| {
+            std.debug.print("subscription {s}: cannot map the ring offered ({s}); reconnecting without rings\n", .{ f.topic, @errorName(err) });
+            f.ring_failed = true;
+            return error.ReadFailed;
+        };
+    }
+
+    fn leaveRing(f: *FramedReader) void {
+        f.ring.?.unmap();
+        f.ring = null;
+        f.rec = null;
+    }
+
+    /// Let the publisher reuse the current record, and wake it if it is waiting for room.
+    fn releaseRecord(f: *FramedReader) void {
+        const rec = f.rec.?;
+        f.rec = null;
+        if (f.ring.?.release(rec.next)) {
+            const byte = [1]u8{1};
+            _ = std.c.send(f.fd.?, &byte, 1, ring_nosignal);
+        }
+    }
+
+    /// The next data record, into `rec`; or, at the hand-back, back to the socket with `ring`
+    /// null. Sleeps on the socket while the ring is empty.
+    fn ringNext(f: *FramedReader) Io.Reader.Error!void {
+        const rr = &f.ring.?;
+        while (true) {
+            const found = rr.peek() catch {
+                std.debug.print("subscription {s}: the ring holds what was never published; reconnecting\n", .{f.topic});
+                return error.ReadFailed;
+            };
+            if (found) |rec| {
+                if (rec.flags & ring.flag_to_socket != 0) {
+                    _ = rr.release(rec.next);
+                    f.leaveRing();
+                    return;
+                }
+                if (rec.flags != 0) return error.ReadFailed;
+                f.checkSeq(rec.seq, rec.count);
+                f.rec = rec;
+                f.rec_off = 0;
+                return;
+            }
+            if (!rr.sleep()) continue;
+            const waited = f.waitBell();
+            rr.wake();
+            try waited;
+        }
+    }
+
+    /// Asleep on an empty ring: wait for a bell on the socket. A bell already there is
+    /// taken; any other item means the publisher has handed back, so the ring is not empty
+    /// after all -- the caller looks again.
+    fn waitBell(f: *FramedReader) Io.Reader.Error!void {
+        const r = &f.interface;
+        if (f.raw_end - r.end >= proto.stream.header_len) {
+            const h = proto.stream.Header.decode(r.buffer[r.end..][0..proto.stream.header_len]);
+            if (h.kind == .bell) {
+                f.cut(proto.stream.header_len);
+                return;
+            }
+            // Data before the hand-back record would be out of order: never sent that way.
+            if (f.ring.?.head() == f.ring.?.pos) {
+                std.debug.print("subscription {s}: the publisher wrote to the socket before handing the ring back; reconnecting\n", .{f.topic});
+                return error.ReadFailed;
+            }
+            return;
+        }
+        try f.readRaw();
+    }
+
+    /// Put `bytes` after the exposed ones, ahead of any raw socket bytes. How many fit.
+    fn insertAtEnd(f: *FramedReader, bytes: []const u8) usize {
+        const r = &f.interface;
+        if (r.buffer.len - f.raw_end < bytes.len) f.compact();
+        const n = @min(bytes.len, r.buffer.len - f.raw_end);
+        if (n == 0) return 0;
+        if (f.raw_end > r.end) std.mem.copyBackwards(u8, r.buffer[r.end + n .. f.raw_end + n], r.buffer[r.end..f.raw_end]);
+        @memcpy(r.buffer[r.end..][0..n], bytes[0..n]);
+        r.end += n;
+        f.raw_end += n;
+        return n;
+    }
+
+    /// Expose bytes from the ring, copied: the path for a frame that straddles records.
+    /// False when the ring handed back instead.
+    fn ringExpose(f: *FramedReader) Io.Reader.Error!bool {
+        if (f.rec == null) try f.ringNext();
+        if (f.ring == null) return false;
+        const rec = f.rec.?;
+        const n = f.insertAtEnd(rec.payload[f.rec_off..]);
+        if (n == 0 and rec.payload.len > f.rec_off) return error.ReadFailed; // buffer full
+        f.rec_off += n;
+        if (f.rec_off == rec.payload.len) f.releaseRecord();
+        return true;
+    }
+
+    /// On a ring with nothing buffered: the next record, for the caller to read in place.
+    /// Null when the stream is on the socket, or bytes are buffered (a frame straddling
+    /// records), and the caller should read through the interface.
+    fn takeRecord(f: *FramedReader) Io.Reader.Error!?[]const u8 {
+        const r = &f.interface;
+        if (f.ring == null or r.seek != r.end or f.rec != null) return null;
+        try f.ringNext();
+        if (f.ring == null) return null;
+        return f.rec.?.payload;
+    }
+
+    /// The caller is done with the first `used` bytes of the record `takeRecord` gave it;
+    /// the rest, the start of a frame the next record finishes, goes through the buffer.
+    fn finishRecord(f: *FramedReader, used: usize) void {
+        if (used == f.rec.?.payload.len) {
+            f.releaseRecord();
+        } else {
+            f.rec_off = used;
+        }
     }
 
     /// Make progress: expose more data, or take a header or dropped bytes out. Reads the
@@ -4484,6 +5048,10 @@ const FramedReader = struct {
     fn advance(f: *FramedReader) Io.Reader.Error!void {
         const r = &f.interface;
         while (true) {
+            if (f.ring != null) {
+                if (try f.ringExpose()) return;
+                continue; // handed back: the socket's items again
+            }
             const raw = f.raw_end - r.end;
             if (f.drop > 0) {
                 const n: usize = @intCast(@min(raw, f.drop));
@@ -4501,20 +5069,22 @@ const FramedReader = struct {
                 }
             } else if (raw >= proto.stream.header_len) {
                 const h = proto.stream.Header.decode(r.buffer[r.end..][0..proto.stream.header_len]);
+                if (h.kind == .to_ring and f.fd != null and h.len == proto.stream.RingOffer.len) {
+                    if (raw < proto.stream.header_len + proto.stream.RingOffer.len) {
+                        try f.readRaw();
+                        continue;
+                    }
+                    const offer = proto.stream.RingOffer.decode(r.buffer[r.end + proto.stream.header_len ..][0..proto.stream.RingOffer.len]);
+                    f.cut(proto.stream.header_len + proto.stream.RingOffer.len);
+                    try f.enterRing(offer);
+                    continue;
+                }
                 f.cut(proto.stream.header_len);
                 if (h.kind != .data) {
                     f.drop = h.len;
                     continue;
                 }
-                if (f.next_seq) |want| {
-                    if (h.seq > want) {
-                        f.skipped += h.seq - want;
-                        if (f.strict) std.debug.print("subscription {s}: {d} message(s) missing before #{d}\n", .{ f.topic, h.seq - want, h.seq });
-                    } else if (h.seq < want) {
-                        std.debug.print("subscription {s}: numbering went back from #{d} to #{d}\n", .{ f.topic, want, h.seq });
-                    }
-                }
-                f.next_seq = h.seq + h.count;
+                f.checkSeq(h.seq, h.count);
                 f.left = h.len;
                 if (h.len > 0) return; // progress: the header is gone
                 continue;
@@ -4525,14 +5095,27 @@ const FramedReader = struct {
 
     fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
         const f: *FramedReader = @fieldParentPtr("interface", r);
+        // On a ring, nothing exposed, and the caller has room: from the record straight into
+        // its memory, one copy, as from the socket below.
+        if (f.ring != null and r.seek == r.end and data[0].len >= min_read) {
+            if (f.rec == null) {
+                try f.ringNext();
+                if (f.ring == null) return 0; // handed back
+            }
+            const rec = f.rec.?;
+            const n = @min(data[0].len, rec.payload.len - f.rec_off);
+            @memcpy(data[0][0..n], rec.payload[f.rec_off..][0..n]);
+            f.rec_off += n;
+            if (f.rec_off == rec.payload.len) f.releaseRecord();
+            return n;
+        }
         // Nothing buffered, inside an item, and the caller has room: straight from the socket
         // into its memory, at most to the item's end.
-        if (r.seek == r.end and f.raw_end == r.end and f.left > 0 and f.drop == 0 and data[0].len >= min_read) {
+        if (f.ring == null and r.seek == r.end and f.raw_end == r.end and f.left > 0 and f.drop == 0 and data[0].len >= min_read) {
             r.seek = 0;
             r.end = 0;
             f.raw_end = 0;
-            var bufs = [_][]u8{data[0][0..@intCast(@min(data[0].len, f.left))]};
-            const n = try f.inner.readVec(&bufs);
+            const n = try f.readSocket(data[0][0..@intCast(@min(data[0].len, f.left))]);
             f.left -= n;
             return n;
         }
@@ -4563,6 +5146,8 @@ const FramedReader = struct {
         if (r.buffer.len - r.seek < capacity) return error.EndOfStream;
     }
 };
+
+const ring_nosignal: c_int = if (@hasDecl(std.c.MSG, "NOSIGNAL")) std.c.MSG.NOSIGNAL else 0;
 
 // Resolve `topic` through the registry, connect to its publisher, and deliver every
 // message received to `handler`. Retries resolution/connection so it tolerates the
@@ -4598,7 +5183,8 @@ fn subscribeLoop(token: *TopicToken, handler: Qnnt.MessageHandler, context: ?*an
         var framed = FramedReader.init(&direct.interface, topic, &line_buf);
         const keep = keepFor(topic);
         var reason: Reason = .{};
-        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream, keep, &reason)) {
+        // Never a ring: a line is at most 1 KiB, and rings are for large messages.
+        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream, keep, false, &reason)) {
             .framed => blk: {
                 framed.seed(reader.interface.buffered());
                 framed.strict = keep == 0;
@@ -4913,6 +5499,8 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
     var frame_buf: std.ArrayList(u8) = .empty;
     defer frame_buf.deinit(allocator);
     var refusals: RefusalReport = .{};
+    // Set once a ring could not be mapped: this subscription then stays on the socket.
+    var rings_off = false;
 
     while (!token.stopping()) {
         const resolved = resolveTopic(topic) catch {
@@ -4943,12 +5531,17 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
         var framed_buf: [64 * 1024]u8 = undefined;
         var direct = stream.reader(io, &.{});
         var framed = FramedReader.init(&direct.interface, topic, &framed_buf);
+        defer framed.deinit();
         const keep = keepFor(topic);
+        // A ring only over the Unix socket, which is what carries its descriptor, and only
+        // for strict delivery: `keep_last` readers on a ring are a later step.
+        const want_ring = ring_accept and ring.supported and dialed.local and keep == 0 and !rings_off;
         var reason: Reason = .{};
-        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream, keep, &reason)) {
+        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream, keep, want_ring, &reason)) {
             .framed => blk: {
                 framed.seed(reader.interface.buffered());
                 framed.strict = keep == 0;
+                if (want_ring) framed.fd = stream.socket.handle;
                 break :blk &framed.interface;
             },
             .legacy => &reader.interface,
@@ -4969,7 +5562,35 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
         emitEvent(.publisher_connected, topic, peer, 0);
 
         var skips: SkipReport = .{};
-        while (true) {
+        read: while (true) {
+            // On a ring the loop may never touch the socket, which is what a stop closes.
+            if (token.stopping()) break;
+            // A ring record's whole frames go to the handler where they lie, in shared
+            // memory: no copy. Valid for the call, as always; the record is released after.
+            if (framed.takeRecord() catch break) |payload| {
+                var at: usize = 0;
+                while (at < payload.len) {
+                    const size = (Told.frameSize(payload[at..]) catch |err| {
+                        std.debug.print("told read error on {s}: {}\n", .{ topic, err });
+                        break :read;
+                    }) orelse break; // a frame the next record finishes
+                    if (size > payload.len - at) break;
+                    const frame = Told.decode(payload[at..][0..size]) catch |err| {
+                        std.debug.print("told read error on {s}: {}\n", .{ topic, err });
+                        break :read;
+                    };
+                    if (frame.data.len > maxFrameBytes()) {
+                        std.debug.print("told read error on {s}: {}\n", .{ topic, error.FrameTooLarge });
+                        break :read;
+                    }
+                    subTouch(topic);
+                    handler(topic, frame, context);
+                    at += size;
+                }
+                framed.finishRecord(at);
+                skips.check(topic, peer, framed.skipped, false);
+                continue;
+            }
             const frame = Told.readFrame(in, allocator, &frame_buf, maxFrameBytes()) catch |err| {
                 // EndOfStream is the publisher going away, which is routine. Anything
                 // else means the stream is not what we think it is, and silence there
@@ -4984,6 +5605,7 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
             skips.check(topic, peer, framed.skipped, false);
         }
         skips.check(topic, peer, framed.skipped, true);
+        if (framed.ring_failed) rings_off = true;
 
         subMark(topic, false);
         emitEvent(.publisher_disconnected, topic, peer, 0);
@@ -6050,6 +6672,9 @@ pub fn nodeDeinit() void {
         var hubs = lossy_hubs.valueIterator();
         while (hubs.next()) |hub| hub.*.destroy();
         lossy_hubs.clearAndFree();
+        var rings = ring_topics.valueIterator();
+        while (rings.next()) |rt| rt.*.destroy();
+        ring_topics.clearAndFree();
     }
 
     {
@@ -6090,6 +6715,7 @@ pub fn nodeDeinit() void {
 test {
     _ = @import("./qnnt.test.zig");
     _ = @import("./topics.zig");
+    _ = @import("./ring.zig");
     // Pulled in here rather than given its own build entry: federation.zig imports this
     // file, so testing it as a root would recompile and re-run the whole suite in a second
     // binary -- and both copies would race for the same test registry port.

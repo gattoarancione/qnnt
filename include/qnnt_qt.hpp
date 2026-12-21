@@ -239,6 +239,11 @@ public:
     bool setKeepLast(const QString& rules);
     /// Publishers that never wait for a subscriber, "glob ...". See qnnt.h.
     bool setNeverBlock(const QString& rules);
+    /// Shared-memory rings for large local messages; threshold 0 (default) is off. See qnnt.h.
+    bool setRingThreshold(size_t bytes);
+    bool setRing(bool enabled);
+    bool setRingQuietMs(quint64 ms);
+    bool setRingMaxBytes(size_t bytes);
     /// Size the poll queue before the first subscription. Optional.
     bool reserveQueue(int capacity);
     /// Apply every QNNT_* environment variable, so a Qt program configures like the others.
@@ -667,6 +672,22 @@ inline bool QnntNode::setKeepLast(const QString& rules) {
 
 inline bool QnntNode::setNeverBlock(const QString& rules) {
     return check(qnnt_set_never_block(rules.toUtf8().constData()), QStringLiteral("setNeverBlock"));
+}
+
+inline bool QnntNode::setRingThreshold(size_t bytes) {
+    return check(qnnt_set_ring_threshold(bytes), QStringLiteral("setRingThreshold"));
+}
+
+inline bool QnntNode::setRing(bool enabled) {
+    return check(qnnt_set_ring(enabled ? 1 : 0), QStringLiteral("setRing"));
+}
+
+inline bool QnntNode::setRingQuietMs(quint64 ms) {
+    return check(qnnt_set_ring_quiet_ms(ms), QStringLiteral("setRingQuietMs"));
+}
+
+inline bool QnntNode::setRingMaxBytes(size_t bytes) {
+    return check(qnnt_set_ring_max_bytes(bytes), QStringLiteral("setRingMaxBytes"));
 }
 
 inline bool QnntNode::reserveQueue(int capacity) {

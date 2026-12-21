@@ -1,6 +1,6 @@
 # qnnt adaptive local transport — design
 
-Nov 26, 2026, updated Nov 27, 2026 with the i.MX8M Plus results, and Dec 21, 2026 with rollout steps 1 and 2 built · Claudio Russo
+Nov 26, 2026, updated Nov 27, 2026 with the i.MX8M Plus results, and Dec 21, 2026 with rollout steps 1 to 3 built · Claudio Russo
 
 ## Summary
 
@@ -295,9 +295,9 @@ The i.MX run set the threshold at 16 KiB and changed the downgrade; what remains
 
 - [x] Run `shmbench sweep` and `shmbench handover` on the i.MX (26 Nov 2026; `bench/*-imx8mp.txt`)
 - [x] Set the default threshold from the i.MX crossover: 16 KiB
-- [ ] Downgrade and growth retire the old segment without waiting, and the publisher never stalls on a full ring
-- [ ] Library tests: upgrade, growth and downgrade ordering under the existing end-to-end suite, in every binding
-- [ ] Failure tests: subscriber killed mid-ring, mapping refused, cap exceeded, publisher killed
+- [ ] Downgrade and growth retire the old segment without waiting, and the publisher never stalls on a full ring (step 3: retiring without waiting is built and tested; a full ring blocks the publisher by design, as a full socket does)
+- [ ] Library tests: upgrade, growth and downgrade ordering under the existing end-to-end suite, in every binding (step 3: in the Zig suite, on macOS and Linux; the bindings share that code but have no ring tests of their own)
+- [ ] Failure tests: subscriber killed mid-ring, mapping refused, cap exceeded, publisher killed (step 3: a reader whose socket closes, and readers that leave; the other three are not tested yet)
 - [ ] A 32-bit build with 32-bit positions, on riscv32 under emulation
 - [ ] `qnnt-perf` and node-5/node-6 before and after on the board
 - [ ] Interop: each pair of old and new subscriber and publisher, over the socket and TCP
@@ -308,7 +308,7 @@ The i.MX run set the threshold at 16 KiB and changed the downgrade; what remains
 
 1. Connect handshake, registry advertisement and per-message sequence numbers: the base everything else negotiates on. **Done, Dec 21, 2026; see "Step 1 as built".**
 2. keep\_last on the socket and TCP paths, which removes the slow-subscriber stall on its own. **Done, Dec 21, 2026; see "Step 2 as built".**
-3. The strict ring, behind `QNNT_RING_THRESHOLD`, default 0 (off), for one release.
+3. The strict ring, behind `QNNT_RING_THRESHOLD`, default 0 (off), for one release. **Built, Dec 21, 2026; see "Step 3 as built".**
 4. The ring on by default once the failure tests are in; the board results are.
 5. keep\_last readers on the ring.
 
@@ -417,3 +417,99 @@ Done, Dec 21, 2026: `keep_last(n)` on the socket and TCP paths, publishers that 
 - The sender thread polls at most 64 backlogged subscribers per pass; more are served by the publisher's own calls and later passes.
 - The MCU core neither speaks version 2 nor refuses.
 - The 64 B unpaced gap above is unexplained beyond a guess, and unmeasured on the i.MX.
+
+### Step 3 as built
+
+Built Dec 21, 2026, off by default: a local topic moves to a shared-memory ring at its first message of at least `QNNT_RING_THRESHOLD` bytes. The ring itself is `lib/ring.zig`: segment, layout, writer, reader and descriptor passing, with no policy. The policy — when to move, grow or hand back, and what to do about a reader that is gone — is in `lib/qnnt.zig`, inside `deliver` and `addSubscriber`, under the subscriber lock they already hold.
+
+**Who reads a ring.** A subscriber that says `ring=1` in its `hello`. The library's subscriptions do that when all of these hold:
+- it is a TOLD-frame subscription;
+- it is strict;
+- it is connected over the Unix socket;
+- `QNNT_RING` is on.
+
+The publisher offers a ring only to such a subscriber that reached it over the Unix socket. Remote ones stay on TCP. So do line subscriptions, which can't carry a 16 KiB message (a line is at most 1 KiB), and `keep_last` ones, which are step 5. Up to 60 readers per ring; any beyond that stay on their sockets.
+
+**The handover, as designed:**
+- **Upgrade.** The first message at or over the threshold creates the ring, 8× the largest message, 4 MiB at least, `QNNT_RING_MAX_BYTES` (64 MiB) at most. Every ring-capable subscriber gets a `to_ring` item with the segment's descriptor attached (`SCM_RIGHTS`). Then that message goes into the ring.
+- **Late joiners.** A subscriber that joins a topic already on a ring gets its `to_ring` as it is added, under the same lock as publishing.
+- **Growth.** A message over half the ring hands back, then moves to a bigger ring.
+- **Hand-back.** After `QNNT_RING_QUIET_MS` (60 s) with nothing above a quarter of the threshold, a `to_socket` record ends the ring, and the topic carries on over the sockets at once. The old ring is retired and unmapped once every reader has passed its end, checked as later messages are published. The publisher never waits for it.
+- **Visibility.** Each move is printed: `publisher cam/front: on a 4096 KiB shared-memory ring, 2 local reader(s)`.
+
+**The segment and layout:**
+- **Creation.** `memfd_create` on Linux. `shm_open` plus an immediate unlink on Darwin. Nothing is left in `/dev/shm` or `/tmp`.
+- **Control block.** One page, not the prototype's 4 KiB. Apple Silicon pages are 16 KiB, and readers map the data read-only with only the control block writable, as Security requires. That needs the control block to be whole pages.
+- **Positions are 32-bit and wrap,** so the shared layout is the same on 32-bit targets. That bounds a ring at 2 GiB.
+- **Records** carry a count and no time field: a 24-byte header (length, flags, sequence, count). A coalesced batch is one record, as it is one item on a socket.
+
+**Wake-ups.** Each reader and the publisher has a sleeping flag. A reader with nothing to read sets its flag, looks again, and only then blocks on its socket; the publisher sends a `bell` item only to readers whose flag is set. A publisher facing a full ring sets its own flag and polls the readers' sockets, and a reader that frees room while it is set sends one byte upstream. The flags and positions use sequentially consistent atomics.
+
+**Reading in place.**
+- **The common case.** A ring record's whole frames go straight to the frame handler, decoded where they lie in the shared memory. The record is released after the handler returns, which the callback contract already allows.
+- **A straddling frame.** Only a frame that straddles records, which needs a publisher writing partial frames, goes through the reader's buffer as a copy.
+- **The descriptor.** A ring-capable subscription reads its socket with `recvmsg`, which keeps the descriptor; a plain read drops it. It also reads the publisher's answer line exactly, with a peek, because a `to_ring` and its descriptor may follow straight after.
+- **Stopping.** The frames loop checks for a stop on every record, since on a ring it may never touch the socket that a stop closes.
+
+**A reader that is gone** can't hold the ring:
+- **It leaves cleanly:** it marks its slot `left` as it unmaps. The publisher stops counting it at once and drops it at the next publish, as a socket subscriber is dropped.
+- **Its socket closes** while the publisher waits for room: the publisher sees that on the socket and drops it.
+- **Until then, a stalled reader blocks the publisher.** That is strict delivery's backpressure, as with a full socket.
+
+**Departures from the design above:**
+- **A subscriber that can't map the ring** reconnects with rings off for that subscription, rather than reporting back and staying connected. Staying connected would need the publisher to replay that subscriber's ring records onto its socket. The reconnect is visible (`publisher_disconnected`, then `publisher_connected`), not silent. Messages published in between are lost, as on any reconnect.
+- **The control block** is a page; see above.
+- **The configuration** is the four process-wide settings, without the per-topic `auto`/`always`/`never` mode. A topic's mode can be added later.
+- **No upgrade or downgrade event,** only the printed line, and `subs` and `qnnt-perf` don't show ring readers yet. Marking them in `subs` needs the node-to-registry peer report extended.
+
+**Results.** node-3 → node-4 over the Unix socket, rings off against `QNNT_RING_THRESHOLD=16384`, ReleaseFast, 21 Dec 2026. Raw lines in `bench/ring-qnnt-*.txt`. No run had a gap or a bad payload.
+
+Linux (the colima VM, 4 vCPU, kernel 6.8, aarch64 musl), four subscribers. Unpaced frames/s of the slowest subscriber, and CPU of all five processes at a paced 200 MB/s:
+
+| Payload | Frames/s, sockets | Frames/s, ring | Change | CPU paced, sockets | CPU paced, ring | Change |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16 KiB | 86.9 k | 156 k | 1.8× | 4.17 s | 3.49 s | −16% |
+| 64 KiB | 21.7 k | 39.5 k | 1.8× | 5.36 s | 4.69 s | −12% |
+| 256 KiB | 5.84 k | 11.4 k | 2.0× | 9.35 s | 8.58 s | −8% |
+| 1 MiB | 1.54 k | 3.32 k | 2.2× | 8.44 s | 8.53 s | +1% |
+
+The Mac (M4 Pro): +17% (64 KiB) and +13% (1 MiB) unpaced with one subscriber, +20% and +22% with four. Paced CPU at 1 MiB fell 30% with one subscriber and 14% with four.
+
+- **Throughput roughly doubles on Linux** with four subscribers, as the prototype found.
+- **The CPU saving is much smaller than the prototype's** (half from 64 KiB up). The prototype's subscribers only summed the bytes; node-4 decodes every frame and checks every byte. Its own work dominates, and is the same on either path. My guess is that the saving matches the prototype for a subscriber that does little per byte; that is unmeasured.
+- **Not measured on the i.MX** yet, where the proposal expects the most.
+
+**Tests.**
+- **`lib/ring.zig` on its own:**
+  - capacities;
+  - records in order across a wrap, with a reader holding the writer back when the ring is full;
+  - readers that left or were freed no longer holding it;
+  - offers that don't match the segment, refused;
+  - a corrupt length or head, refused rather than followed;
+  - a descriptor passed over a socketpair with its bytes.
+- **End to end,** with every frame carrying its index and a pattern from it:
+  - a topic moves and grows (16 KiB → 4 MiB → 32 MiB) with two readers, while a strict TCP subscriber that offered `ring=1` stays on TCP, never offered a ring, with no gap;
+  - a quiet ring hands back, the retired ring goes once read, and the topic moves again;
+  - a subscriber joining a topic already on a ring is moved at once;
+  - readers that leave free the ring and are no longer counted;
+  - a raw reader that takes the ring and never reads it holds the publisher, and closing it frees the publisher;
+  - a subscription with rings off stays on its socket.
+- **Linux:** the whole Zig suite in that root (249 tests) passes in the Alpine container, so `memfd`, the Linux `cmsghdr` layout and descriptor passing are covered.
+- **Six mutations are caught:**
+  - subscribers never offering;
+  - no hand-back record;
+  - ring readers also written on their sockets;
+  - readers that left still counted;
+  - a closed reader never noticed (hangs the test);
+  - no bells (hangs the test).
+
+  The last two show as hangs rather than failures, which is worth knowing for CI.
+
+**Not yet.**
+- Failure tests for a refused mapping, an exceeded cap and a killed publisher.
+- Ring tests in the bindings.
+- A topic's own mode.
+- An event for each move.
+- Ring readers in `subs` and `qnnt-perf`.
+- The i.MX run.
+- Whether to turn rings on by default, which stays the open question it was.

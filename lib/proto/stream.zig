@@ -27,11 +27,16 @@
 //!
 //!          offset  size  field
 //!               0     4  length of what follows, little-endian
-//!               4     1  kind: 1 data; others are for later (ring handover) and are
-//!                        skipped by a reader that does not know them
+//!               4     1  kind: 1 data, 2 bell, 3 to_ring; a reader skips a kind it
+//!                        does not know
 //!               5     1  flags, 0
 //!               6     2  count, little-endian
 //!               8     8  seq of the first message, little-endian
+//!
+//! A subscriber that said `ring=1` may be moved to a shared-memory ring (lib/ring.zig):
+//! a `to_ring` item, sent with the segment's descriptor attached (SCM_RIGHTS), carries a
+//! `RingOffer`, and from it on the topic's data is in the ring until a record there hands
+//! back. While a reader sleeps on an empty ring, `bell` items (no body) wake it.
 //!
 //! The numbers are what make dropped messages countable once a subscriber may ask for only
 //! the newest (`keep_last`): a gap in `seq` is exactly the messages it did not get. On a
@@ -62,7 +67,39 @@ pub const advert_token = "v=2";
 
 pub const Kind = enum(u8) {
     data = 1,
+    /// Something was published to the ring this reader sleeps on. No body.
+    bell = 2,
+    /// Move to the ring whose descriptor came with this item; body a `RingOffer`.
+    to_ring = 3,
     _,
+};
+
+/// The body of a `to_ring` item: how to map the segment that came with it, and which of
+/// its reader slots is this subscriber's.
+pub const RingOffer = struct {
+    /// Bytes of data after the control block: a power of two.
+    capacity: u32,
+    /// Bytes of control block at the start of the segment: whole pages.
+    control_bytes: u32,
+    slot: u16,
+
+    pub const len = 16;
+
+    pub fn encode(o: RingOffer) [len]u8 {
+        var out: [len]u8 = @splat(0);
+        std.mem.writeInt(u32, out[0..4], o.capacity, .little);
+        std.mem.writeInt(u32, out[4..8], o.control_bytes, .little);
+        std.mem.writeInt(u16, out[8..10], o.slot, .little);
+        return out;
+    }
+
+    pub fn decode(b: *const [len]u8) RingOffer {
+        return .{
+            .capacity = std.mem.readInt(u32, b[0..4], .little),
+            .control_bytes = std.mem.readInt(u32, b[4..8], .little),
+            .slot = std.mem.readInt(u16, b[8..10], .little),
+        };
+    }
 };
 
 pub const Header = struct {
@@ -236,4 +273,10 @@ test "answers round-trip, and only a line with the marker is one" {
 
     try testing.expect(Answer.parse("QNNT/2 welcome\n") == null);
     try testing.expect(Answer.parse("\xffsomething else\n") == null);
+}
+
+test "a ring offer round trips" {
+    const o: RingOffer = .{ .capacity = 4 << 20, .control_bytes = 16384, .slot = 59 };
+    const b = o.encode();
+    try testing.expectEqual(o, RingOffer.decode(&b));
 }

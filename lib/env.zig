@@ -32,6 +32,11 @@
 //!   QNNT_COALESCE          1 (default) or 0: a scheduled publisher's small messages share writes
 //!   QNNT_KEEP_LAST         "glob[=n] ...": subscriptions to these take only the newest n (1)
 //!   QNNT_NEVER_BLOCK       "glob ...": publishers of these never wait for a subscriber
+//!   QNNT_RING_THRESHOLD    bytes: a local topic moves to a shared-memory ring at its first
+//!                          message this large (default 0: never)
+//!   QNNT_RING              1 (default) or 0: this node's subscriptions accept a ring
+//!   QNNT_RING_QUIET_MS     no large message for this long hands a ring back (default 60000)
+//!   QNNT_RING_MAX_BYTES    the largest ring one topic may have (default 64 MiB)
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -164,6 +169,27 @@ pub fn configureFromEnvironment() void {
 
     if (get("QNNT_NEVER_BLOCK")) |text| {
         if (!qnnt.setNeverBlockFn(text)) reject("QNNT_NEVER_BLOCK", text);
+    }
+
+    if (get("QNNT_RING_THRESHOLD")) |text| {
+        const value = std.fmt.parseInt(usize, text, 10) catch null;
+        if (value == null or !qnnt.setRingThresholdFn(value.?)) reject("QNNT_RING_THRESHOLD", text);
+    }
+
+    if (get("QNNT_RING")) |text| {
+        if (parseBool(text)) |on| {
+            _ = qnnt.setRingFn(on);
+        } else reject("QNNT_RING", text);
+    }
+
+    if (get("QNNT_RING_QUIET_MS")) |text| {
+        const value = std.fmt.parseInt(u64, text, 10) catch null;
+        if (value == null or !qnnt.setRingQuietMsFn(value.?)) reject("QNNT_RING_QUIET_MS", text);
+    }
+
+    if (get("QNNT_RING_MAX_BYTES")) |text| {
+        const value = std.fmt.parseInt(usize, text, 10) catch null;
+        if (value == null or !qnnt.setRingMaxBytesFn(value.?)) reject("QNNT_RING_MAX_BYTES", text);
     }
 
     if (get("QNNT_SOCKET_DIR")) |text| {

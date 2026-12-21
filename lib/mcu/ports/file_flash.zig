@@ -21,9 +21,10 @@ pub const FileFlash = struct {
         const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o644));
         if (fd < 0) return error.Open;
         const self: FileFlash = .{ .fd = fd, .size = size };
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return error.Io;
-        var at: u32 = @intCast(@min(@as(u64, @intCast(st.size)), size) / S * S);
+        // lseek, not fstat: Zig's libc bindings have no fstat on Linux.
+        const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+        if (end < 0) return error.Io;
+        var at: u32 = @intCast(@min(@as(u64, @intCast(end)), size) / S * S);
         const ff: [S]u8 = @splat(0xFF);
         while (at < size) : (at += S) {
             if (std.c.pwrite(fd, &ff, S, @intCast(at)) != S) return error.Io;

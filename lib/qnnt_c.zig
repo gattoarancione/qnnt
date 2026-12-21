@@ -187,6 +187,31 @@ export fn qnnt_local_sockets() callconv(.c) u8 {
     return if (qnnt.localSocketsFn()) 1 else 0;
 }
 
+/// Move a local topic to a shared-memory ring at its first message of `bytes`; 0 (the
+/// default) never does. Before qnnt_init.
+export fn qnnt_set_ring_threshold(bytes: usize) callconv(.c) Status {
+    return if (qnnt.setRingThresholdFn(bytes)) .ok else .failed;
+}
+
+export fn qnnt_ring_threshold() callconv(.c) usize {
+    return qnnt.ringThresholdFn();
+}
+
+/// Whether this node's subscriptions accept a ring (default 1). Before qnnt_init.
+export fn qnnt_set_ring(enabled: u8) callconv(.c) Status {
+    return if (qnnt.setRingFn(enabled != 0)) .ok else .failed;
+}
+
+/// No large message for this long hands a ring back (default 60000). Before qnnt_init.
+export fn qnnt_set_ring_quiet_ms(ms: u64) callconv(.c) Status {
+    return if (qnnt.setRingQuietMsFn(ms)) .ok else .failed;
+}
+
+/// The largest ring one topic may have, at least 4 MiB (default 64 MiB). Before qnnt_init.
+export fn qnnt_set_ring_max_bytes(bytes: usize) callconv(.c) Status {
+    return if (qnnt.setRingMaxBytesFn(bytes)) .ok else .failed;
+}
+
 /// Which subscriptions take only the newest messages: "glob[=n] ...". Before qnnt_init.
 export fn qnnt_set_keep_last(rules: ?[*:0]const u8) callconv(.c) Status {
     const text = if (rules) |p| std.mem.span(p) else "";
