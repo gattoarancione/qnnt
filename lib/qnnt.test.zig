@@ -2675,3 +2675,230 @@ test "a subscription with rings turned off stays on its socket" {
     try testing.expectEqual(@as(usize, 0), lib.ringInfoFn(topic).readers);
     try testing.expectEqual(@as(u64, 0), lib.ringInfoFn(topic).upgrades); // nobody to move
 }
+
+// ---------------------------------------------------------------- ring failures
+//
+// proposals/adaptive-local-transport.md, "Failure modes": every failure ends on the socket
+// path or in a clean disconnect. A misbehaving publisher is played by hand here -- a Unix
+// socket registered as a v=2 publisher that speaks the stream protocol directly -- so the
+// subscriber's real code meets a segment it cannot map, or a publisher that dies mid-ring.
+
+const FakePublisher = struct {
+    topic: []const u8,
+    listen_fd: std.c.fd_t,
+    path_buf: [96]u8 = undefined,
+    path_len: usize = 0,
+
+    fn path(f: *const FakePublisher) []const u8 {
+        return f.path_buf[0..f.path_len];
+    }
+
+    fn start(topic: []const u8, name: []const u8) !FakePublisher {
+        var f: FakePublisher = .{ .topic = topic, .listen_fd = -1 };
+        const p = try std.fmt.bufPrintZ(&f.path_buf, "/tmp/qnnt-fake-{d}-{s}.sock", .{ std.c.getpid(), name });
+        f.path_len = p.len;
+        _ = std.c.unlink(p);
+        const fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+        if (fd < 0) return error.SocketFailed;
+        errdefer _ = std.c.close(fd);
+        var addr: std.c.sockaddr.un = .{ .path = @splat(0) };
+        @memcpy(addr.path[0..p.len], p);
+        if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) != 0) return error.BindFailed;
+        if (std.c.listen(fd, 4) != 0) return error.ListenFailed;
+        f.listen_fd = fd;
+        // The TCP endpoint is never dialled: a local subscriber takes the Unix socket.
+        var cmd_buf: [256]u8 = undefined;
+        var reply_buf: [256]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&cmd_buf, "pub {s} tcp://127.0.0.1:9 unix://{s} v=2", .{ topic, f.path() });
+        _ = try qnnt.registryCommand(cmd, &reply_buf);
+        return f;
+    }
+
+    fn stop(f: *FakePublisher) void {
+        _ = std.c.close(f.listen_fd);
+        f.path_buf[f.path_len] = 0;
+        _ = std.c.unlink(@ptrCast(&f.path_buf));
+        var cmd_buf: [256]u8 = undefined;
+        var reply_buf: [256]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "unpub {s}", .{f.topic}) catch return;
+        _ = qnnt.registryCommand(cmd, &reply_buf) catch {};
+    }
+
+    /// The next subscriber, within `ms`.
+    fn accept(f: *FakePublisher, ms: i32) !std.c.fd_t {
+        var pfd = [_]std.c.pollfd{.{ .fd = f.listen_fd, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&pfd, 1, ms) != 1) return error.NobodyCame;
+        const fd = std.c.accept(f.listen_fd, null, null);
+        if (fd < 0) return error.AcceptFailed;
+        return fd;
+    }
+
+    /// Its `hello`, within 3 s.
+    fn readHello(fd: std.c.fd_t, buf: []u8) ![]const u8 {
+        var got: usize = 0;
+        while (std.mem.indexOfScalar(u8, buf[0..got], '\n') == null) {
+            var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, 3000) != 1) return error.NoHello;
+            const n = std.c.read(fd, buf[got..].ptr, buf.len - got);
+            if (n <= 0) return error.Closed;
+            got += @intCast(n);
+        }
+        return buf[0..got];
+    }
+
+    fn send(fd: std.c.fd_t, bytes: []const u8) !void {
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const n = std.c.write(fd, bytes[at..].ptr, bytes.len - at);
+            if (n <= 0) return error.WriteFailed;
+            at += @intCast(n);
+        }
+    }
+
+    fn welcome(fd: std.c.fd_t) !void {
+        var buf: [wire.max_line]u8 = undefined;
+        try send(fd, (wire.Answer{ .welcome = .{ .delivery = .strict } }).format(&buf));
+    }
+
+    /// One frame as a data item on the socket.
+    fn sendFrame(fd: std.c.fd_t, out: *std.ArrayList(u8), index: u64, size: usize) !void {
+        const frame = try encodeIndexed(out, index, size);
+        const h = wire.Header.encode(.{ .len = @intCast(frame.len), .seq = index + 1 });
+        try send(fd, &h);
+        try send(fd, frame);
+    }
+
+    /// A `to_ring` item with `segment` attached.
+    fn offer(fd: std.c.fd_t, segment: std.c.fd_t, o: wire.RingOffer) !void {
+        var item: [wire.header_len + wire.RingOffer.len]u8 = undefined;
+        item[0..wire.header_len].* = wire.Header.encode(.{ .len = wire.RingOffer.len, .kind = .to_ring, .count = 0, .seq = 0 });
+        item[wire.header_len..].* = o.encode();
+        try lib.ring.sendWithFd(fd, &item, segment);
+    }
+};
+
+test "a subscriber that cannot map the ring it is offered reconnects without rings, and is served on its socket" {
+    try startNode();
+    defer qnnt.deinit();
+    const topic = "test/ring/unmappable";
+    var fake = try FakePublisher.start(topic, "unmappable");
+    defer fake.stop();
+
+    var check: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &check));
+    defer _ = qnnt.removeSubscriber(topic);
+
+    // First connection: it offers to read a ring, and is offered one it cannot map -- a
+    // pipe, not a segment.
+    var hello_buf: [256]u8 = undefined;
+    const first = try fake.accept(5000);
+    defer _ = std.c.close(first);
+    try testing.expect(std.mem.indexOf(u8, try FakePublisher.readHello(first, &hello_buf), "ring=1") != null);
+    try FakePublisher.welcome(first);
+    var pipe_fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&pipe_fds));
+    defer for (pipe_fds) |p| {
+        _ = std.c.close(p);
+    };
+    try FakePublisher.offer(first, pipe_fds[0], .{ .capacity = 4 << 20, .control_bytes = @intCast(std.heap.pageSize()), .slot = 0 });
+
+    // It hangs up, and comes back without offering.
+    var b: [1]u8 = undefined;
+    var pfd = [_]std.c.pollfd{.{ .fd = first, .events = std.c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), std.c.poll(&pfd, 1, 3000));
+    try testing.expectEqual(@as(isize, 0), std.c.read(first, &b, 1));
+    const second = try fake.accept(6000);
+    defer _ = std.c.close(second);
+    try testing.expect(std.mem.indexOf(u8, try FakePublisher.readHello(second, &hello_buf), "ring=0") != null);
+    try FakePublisher.welcome(second);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for (0..5) |i| try FakePublisher.sendFrame(second, &out, i, 64 * 1024);
+    try testing.expect(check.waitFor(5, 5000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+}
+
+test "a publisher that dies mid-ring: what it wrote is read, then the subscriber reconnects" {
+    try startNode();
+    defer qnnt.deinit();
+    const topic = "test/ring/crash";
+    var fake = try FakePublisher.start(topic, "crash");
+    defer fake.stop();
+
+    var check: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &check));
+    defer _ = qnnt.removeSubscriber(topic);
+
+    var hello_buf: [256]u8 = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    {
+        const conn = try fake.accept(5000);
+        try testing.expect(std.mem.indexOf(u8, try FakePublisher.readHello(conn, &hello_buf), "ring=1") != null);
+        try FakePublisher.welcome(conn);
+        var w = try lib.ring.Writer.create(lib.ring.min_capacity);
+        const slot = w.claim(1).?;
+        try FakePublisher.offer(conn, w.fd, .{ .capacity = w.capacity, .control_bytes = w.control_bytes, .slot = slot });
+        for (0..10) |i| {
+            w.write(i + 1, 1, 0, &.{try encodeIndexed(&out, i, 64 * 1024)});
+        }
+        const bell = wire.Header.encode(.{ .len = 0, .kind = .bell, .count = 0, .seq = 0 });
+        try FakePublisher.send(conn, &bell);
+        // The crash: socket gone, mapping gone, segment descriptor gone, no hand-back
+        // record. Only the subscriber's own mapping keeps the memory.
+        _ = std.c.close(conn);
+        w.destroy();
+    }
+    // Everything written before the crash is read, from the ring.
+    try testing.expect(check.waitFor(10, 5000));
+    try testing.expectEqual(@as(u64, 9), check.last.load(.monotonic));
+
+    // Then it comes back, still offering to read a ring: the crash was not its failure.
+    const conn = try fake.accept(6000);
+    defer _ = std.c.close(conn);
+    try testing.expect(std.mem.indexOf(u8, try FakePublisher.readHello(conn, &hello_buf), "ring=1") != null);
+    try FakePublisher.welcome(conn);
+    for (10..15) |i| try FakePublisher.sendFrame(conn, &out, i, 64 * 1024);
+    try testing.expect(check.waitFor(15, 5000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    try testing.expectEqual(@as(u64, 14), check.last.load(.monotonic));
+}
+
+test "a message over the ring cap goes over the socket, and the topic returns to a ring after" {
+    try testing.expect(qnnt.setRingThreshold(ring_threshold));
+    defer _ = qnnt.setRingThreshold(0);
+    try testing.expect(qnnt.setRingMaxBytes(4 << 20));
+    defer _ = qnnt.setRingMaxBytes(64 << 20);
+    try startNode();
+    defer qnnt.deinit();
+
+    const topic = "test/ring/cap";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    var check: FrameCheck = .{};
+    try testing.expect(qnnt.subscribeFrames(topic, &FrameCheck.handler, &check));
+    try waitForCount(topic, 1);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var index: u64 = 0;
+    while (index < 10) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    try testing.expectEqual(@as(u32, 4 << 20), lib.ringInfoFn(topic).capacity);
+    // 3 MiB needs a 32 MiB ring; the cap is 4. Hand back, and send it on the socket.
+    try publishIndexed(topic, &out, index, 3 << 20);
+    index += 1;
+    const over = lib.ringInfoFn(topic);
+    try testing.expectEqual(@as(u32, 0), over.capacity);
+    try testing.expectEqual(@as(u64, 1), over.handbacks);
+    // The next one that fits moves the topic to a ring again.
+    while (index < 20) : (index += 1) try publishIndexed(topic, &out, index, 64 * 1024);
+    const back = lib.ringInfoFn(topic);
+    try testing.expectEqual(@as(u32, 4 << 20), back.capacity);
+    try testing.expectEqual(@as(u64, 2), back.upgrades);
+    try testing.expectEqual(@as(usize, 1), back.readers);
+
+    try testing.expect(check.waitFor(20, 5000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    try testing.expectEqual(@as(u64, 19), check.last.load(.monotonic));
+}

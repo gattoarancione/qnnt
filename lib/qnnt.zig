@@ -5595,7 +5595,8 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
                 // EndOfStream is the publisher going away, which is routine. Anything
                 // else means the stream is not what we think it is, and silence there
                 // would leave a mismatched producer looking like a dead one.
-                if (err != error.EndOfStream) {
+                // A ring that could not be mapped has said so already, and why.
+                if (err != error.EndOfStream and !framed.ring_failed) {
                     std.debug.print("told read error on {s}: {}\n", .{ topic, err });
                 }
                 break;

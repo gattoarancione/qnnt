@@ -297,7 +297,7 @@ The i.MX run set the threshold at 16 KiB and changed the downgrade; what remains
 - [x] Set the default threshold from the i.MX crossover: 16 KiB
 - [ ] Downgrade and growth retire the old segment without waiting, and the publisher never stalls on a full ring (step 3: retiring without waiting is built and tested; a full ring blocks the publisher by design, as a full socket does)
 - [ ] Library tests: upgrade, growth and downgrade ordering under the existing end-to-end suite, in every binding (step 3: in the Zig suite, on macOS and Linux; the bindings share that code but have no ring tests of their own)
-- [ ] Failure tests: subscriber killed mid-ring, mapping refused, cap exceeded, publisher killed (step 3: a reader whose socket closes, and readers that leave; the other three are not tested yet)
+- [x] Failure tests: subscriber killed mid-ring, mapping refused, cap exceeded, publisher killed (Dec 21, 2026, on macOS and Linux; see "Step 3 as built")
 - [ ] A 32-bit build with 32-bit positions, on riscv32 under emulation
 - [ ] `qnnt-perf` and node-5/node-6 before and after on the board
 - [ ] Interop: each pair of old and new subscriber and publisher, over the socket and TCP
@@ -494,20 +494,28 @@ The Mac (M4 Pro): +17% (64 KiB) and +13% (1 MiB) unpaced with one subscriber, +2
   - readers that leave free the ring and are no longer counted;
   - a raw reader that takes the ring and never reads it holds the publisher, and closing it frees the publisher;
   - a subscription with rings off stays on its socket.
-- **Linux:** the whole Zig suite in that root (249 tests) passes in the Alpine container, so `memfd`, the Linux `cmsghdr` layout and descriptor passing are covered.
-- **Six mutations are caught:**
+- **Failure modes,** the table above, one test each:
+  - **A subscriber is killed mid-ring:** a raw reader that takes the ring and never reads it, then closes, as above.
+  - **A mapping is refused:** a fake publisher, a Unix socket registered as `v=2` and speaking the protocol by hand, offers a pipe instead of a segment. The subscriber prints why, hangs up, and comes back with `ring=0`. It is then served on its socket with no frame lost or out of order.
+  - **The cap is exceeded:** with `QNNT_RING_MAX_BYTES` at 4 MiB, a 3 MiB frame would need a 32 MiB ring. The topic hands back and the frame goes over the socket, with a notice naming the setting. The next 64 KiB frame moves the topic to a ring again.
+  - **The publisher is killed:** the fake offers a real ring, writes ten records, and then closes its socket and unmaps the ring. It never sends a hand-back record, and the segment's last descriptor goes with it. The subscriber reads all ten from its own mapping, sees the socket close, and reconnects still offering a ring, since the crash was not its failure.
+- **Linux:** the whole Zig suite in that root (252 tests) passes in the Alpine container, so `memfd`, the Linux `cmsghdr` layout and descriptor passing are covered.
+- **Nine mutations are caught:**
   - subscribers never offering;
   - no hand-back record;
   - ring readers also written on their sockets;
   - readers that left still counted;
   - a closed reader never noticed (hangs the test);
-  - no bells (hangs the test).
+  - no bells (hangs the test);
+  - a failed mapping not turning rings off for the retry;
+  - the cap ignored;
+  - the descriptor closed before it is mapped.
 
   The last two show as hangs rather than failures, which is worth knowing for CI.
 
 **Not yet.**
-- Failure tests for a refused mapping, an exceeded cap and a killed publisher.
 - Ring tests in the bindings.
+- A crash of a real publisher process: the test plays it in-process, which is the same to the subscriber.
 - A topic's own mode.
 - An event for each move.
 - Ring readers in `subs` and `qnnt-perf`.
