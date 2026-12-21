@@ -235,6 +235,10 @@ public:
     bool setLocalSockets(bool enabled);
     /// Where those sockets go; empty restores /tmp/qnnt-<uid>.
     bool setSocketDir(const QString& path);
+    /// Subscriptions that take only the newest messages, "glob[=n] ...". See qnnt.h.
+    bool setKeepLast(const QString& rules);
+    /// Publishers that never wait for a subscriber, "glob ...". See qnnt.h.
+    bool setNeverBlock(const QString& rules);
     /// Size the poll queue before the first subscription. Optional.
     bool reserveQueue(int capacity);
     /// Apply every QNNT_* environment variable, so a Qt program configures like the others.
@@ -439,6 +443,12 @@ Q_SIGNALS:
 
     /// Data arrived on a subscription that had gone stale.
     void publisherResumed(const QString& topic);
+
+    /// The publisher refused this subscription, for `reason`. Once per run of refusals.
+    void subscriptionRefused(const QString& topic, const QString& reason);
+
+    /// A keep_last subscription skipped `count` messages since the last such signal.
+    void messagesSkipped(const QString& topic, int count);
 
     /// A library call failed. `context` names the call, `status` is the qnnt_status value
     /// and `statusName` its spelling from qnnt_status_name().
@@ -651,6 +661,14 @@ inline bool QnntNode::setSocketDir(const QString& path) {
     return check(qnnt_set_socket_dir(path.toUtf8().constData()), QStringLiteral("setSocketDir"));
 }
 
+inline bool QnntNode::setKeepLast(const QString& rules) {
+    return check(qnnt_set_keep_last(rules.toUtf8().constData()), QStringLiteral("setKeepLast"));
+}
+
+inline bool QnntNode::setNeverBlock(const QString& rules) {
+    return check(qnnt_set_never_block(rules.toUtf8().constData()), QStringLiteral("setNeverBlock"));
+}
+
 inline bool QnntNode::reserveQueue(int capacity) {
     return check(qnnt_queue_reserve(static_cast<std::size_t>(capacity)),
                  QStringLiteral("reserveQueue"));
@@ -691,6 +709,12 @@ inline void QnntNode::eventDelivered(int event, const QString& topic, const QStr
         break;
     case QNNT_EVENT_PUBLISHER_RESUMED:
         Q_EMIT publisherResumed(topic);
+        break;
+    case QNNT_EVENT_SUBSCRIPTION_REFUSED:
+        Q_EMIT subscriptionRefused(topic, peer);
+        break;
+    case QNNT_EVENT_MESSAGES_SKIPPED:
+        Q_EMIT messagesSkipped(topic, count);
         break;
     }
 }

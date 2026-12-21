@@ -113,6 +113,8 @@ class EventKind(_enum.IntEnum):
     publisher_disconnected = 3
     publisher_stale = 4
     publisher_resumed = 5
+    subscription_refused = 6
+    messages_skipped = 7
 
 
 @dataclass(frozen=True)
@@ -222,6 +224,8 @@ class Node:
         handler_stack_bytes: int | None = None,
         local_sockets: bool | None = None,
         socket_dir: str | None = None,
+        keep_last: str | None = None,
+        never_block: str | None = None,
         queue_capacity: int = 4096,
         handle_signals: bool = False,
     ) -> None:
@@ -267,6 +271,14 @@ class Node:
         if socket_dir is not None:
             _check(self._lib, self._lib.qnnt_set_socket_dir(socket_dir.encode()),
                    f"set_socket_dir({socket_dir!r})")
+        if keep_last is not None:
+            # Subscriptions that take only the newest messages: "glob[=n] ...". See qnnt.h.
+            _check(self._lib, self._lib.qnnt_set_keep_last(keep_last.encode()),
+                   f"set_keep_last({keep_last!r})")
+        if never_block is not None:
+            # Publishers that never wait for a subscriber: "glob ...". See qnnt.h.
+            _check(self._lib, self._lib.qnnt_set_never_block(never_block.encode()),
+                   f"set_never_block({never_block!r})")
         if advertise_addr:
             _check(self._lib, self._lib.qnnt_set_advertise_address(advertise_addr.encode()),
                    "set_advertise_address")

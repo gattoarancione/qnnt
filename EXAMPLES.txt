@@ -768,7 +768,7 @@ A publisher that starts producing before anyone has connected is publishing into
 qnnt has no replay. The library reports connection state so a node can wait for the fact
 instead of sleeping for a guess.
 
-six events
+eight events
 
     subscriber_connected      a subscriber attached to one of this node's publishers
     subscriber_disconnected   its connection was found broken while publishing to it
@@ -776,6 +776,8 @@ six events
     publisher_disconnected    the publisher closed the stream (the subscription retries)
     publisher_stale           nothing has arrived for the stale timeout, if one is set
     publisher_resumed         data arrived on a subscription that had gone stale
+    subscription_refused      the publisher refused it; peer is the reason (once per run)
+    messages_skipped          a keep_last subscription skipped messages; count is how many
 
 Every subscriber_* event carries the topic's current subscriber count, which is what lets a
 node wait for a known number of peers rather than merely the first:

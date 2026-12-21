@@ -1999,3 +1999,295 @@ test "a publisher advertised as v=2 that does not answer hello is read as a bare
     while (lines.count.load(.monotonic) < 1 and waited < 3000) : (waited += 10) qnnt.sleepMs(10);
     try testing.expectEqualStrings("[plain\n]", lines.text[0..lines.len]);
 }
+
+// ---------------------------------------------------------------- keep_last delivery
+//
+// proposals/adaptive-local-transport.md, rollout step 2: a subscriber that asks for only the
+// newest messages never slows its publisher, and what it misses is counted exactly.
+
+/// Publishes `n` messages of `size` bytes ('x' then a newline) on its own thread, so a
+/// test can tell a publisher that blocks from one that does not without hanging itself.
+const Burst = struct {
+    topic: []const u8,
+    n: usize,
+    size: usize = 1000,
+    done: std.atomic.Value(bool) = .init(false),
+
+    var line_buf: [64 * 1024]u8 = undefined;
+
+    fn run(b: *Burst) void {
+        const line = line_buf[0..b.size];
+        @memset(line, 'x');
+        line[line.len - 1] = '\n';
+        for (0..b.n) |_| qnnt.publish(b.topic, line) catch {};
+        b.done.store(true, .release);
+    }
+
+    /// Whether it finished within `ms`.
+    fn finishedWithin(b: *Burst, ms: usize) bool {
+        var waited: usize = 0;
+        while (!b.done.load(.acquire)) : (waited += 10) {
+            if (waited >= ms) return false;
+            qnnt.sleepMs(10);
+        }
+        return true;
+    }
+};
+
+/// A raw subscriber that says `hello` with the given delivery and checks the answer.
+fn rawSubscriber(topic: []const u8, hello: wire.Hello) !std.Io.net.Stream {
+    const ep = try publisherEndpoint(topic);
+    var conn = try ep.addr.connect(lib.io, .{ .mode = .stream });
+    errdefer conn.close(lib.io);
+    var hello_buf: [wire.max_line]u8 = undefined;
+    var w = conn.writer(lib.io, &.{});
+    try w.interface.writeAll(hello.format(&hello_buf));
+    var line_buf: [wire.max_line]u8 = undefined;
+    const answer = wire.Answer.parse(try readLine(conn, &line_buf)) orelse return error.NotAnAnswer;
+    if (answer != .welcome) return error.Refused;
+    try testing.expectEqual(hello.delivery, answer.welcome.delivery);
+    return conn;
+}
+
+const Tally = struct {
+    lines: std.atomic.Value(u64) = .init(0),
+
+    fn handler(_: []const u8, _: []const u8, context: ?*anyopaque) void {
+        const self: *Tally = @ptrCast(@alignCast(context.?));
+        _ = self.lines.fetchAdd(1, .monotonic);
+    }
+
+    fn waitFor(self: *Tally, want: u64, ms: usize) bool {
+        var waited: usize = 0;
+        while (self.lines.load(.monotonic) < want) : (waited += 10) {
+            if (waited >= ms) return false;
+            qnnt.sleepMs(10);
+        }
+        return true;
+    }
+};
+
+test "a stalled keep_last subscriber slows neither the publisher nor a strict one, and its skips add up" {
+    try startNode();
+    defer qnnt.deinit();
+
+    const topic = "test/keep/stalled";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+
+    var strict_conn = try rawSubscriber(topic, .{ .delivery = .strict });
+    defer strict_conn.close(lib.io);
+    // Asks for the newest message only, then reads nothing until the burst is over.
+    var lossy = try rawSubscriber(topic, .{ .delivery = .keep_last, .keep = 1 });
+    defer lossy.close(lib.io);
+    try waitForCount(topic, 2);
+
+    // 19 MB, far more than the socket buffers of a subscriber that does not read, in
+    // messages large enough that a send can take part of one: on Darwin a non-blocking
+    // stream send below the 2 KiB low-water mark is all or nothing, and would never test
+    // that a write once begun is finished.
+    const n = 400;
+    const size = 48 * 1024;
+    var burst: Burst = .{ .topic = topic, .n = n, .size = size };
+    var strict: StrictDrain = .{ .conn = strict_conn, .size = size, .n = n };
+    const drain = try std.Thread.spawn(.{}, StrictDrain.run, .{&strict});
+    defer drain.join();
+    const thread = try std.Thread.spawn(.{}, Burst.run, .{&burst});
+    const finished = burst.finishedWithin(10_000);
+    if (!finished) lossy.shutdown(lib.io, .both) catch {}; // unblock it, then fail
+    thread.join();
+    try testing.expect(finished);
+    // The strict one, read all along, got every message, in order, none skipped.
+    var waited: usize = 0;
+    while (!strict.done.load(.acquire) and waited < 10_000) : (waited += 10) qnnt.sleepMs(10);
+    try testing.expectEqual(@as(u64, n), strict.received.load(.acquire));
+
+    // Now drain the lossy one: what it got and the gaps it saw add up to every message,
+    // and the last one it got is the newest.
+    var received: u64 = 0;
+    var gaps: u64 = 0;
+    var next: u64 = 1; // the topic's first message
+    var body: [size]u8 = undefined;
+    while (next <= n) {
+        var hb: [wire.header_len]u8 = undefined;
+        try readExact(lossy, &hb);
+        // A write cut short and not finished would put message bytes where a header goes.
+        const h = wire.Header.decode(&hb);
+        try testing.expectEqual(wire.Kind.data, h.kind);
+        try testing.expectEqual(@as(usize, h.count) * size, h.len);
+        for (0..h.count) |_| {
+            try readExact(lossy, &body);
+            try testing.expectEqual(@as(usize, size - 1), std.mem.count(u8, &body, "x"));
+            try testing.expectEqual(@as(u8, '\n'), body[size - 1]);
+        }
+        try testing.expect(h.seq >= next);
+        gaps += h.seq - next;
+        received += h.count;
+        next = h.seq + h.count;
+    }
+    try testing.expectEqual(@as(u64, n + 1), next);
+    try testing.expectEqual(@as(u64, n), received + gaps);
+    try testing.expect(gaps > 0); // it did fall behind, so something was skipped
+}
+
+/// Reads a strict raw subscriber's stream on its own thread: `n` messages of `size`, each a
+/// header and a body, numbered from 1 with no gap.
+const StrictDrain = struct {
+    conn: std.Io.net.Stream,
+    size: usize,
+    n: u64,
+    received: std.atomic.Value(u64) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(d: *StrictDrain) void {
+        defer d.done.store(true, .release);
+        var body: [64 * 1024]u8 = undefined;
+        var next: u64 = 1;
+        while (next <= d.n) {
+            var hb: [wire.header_len]u8 = undefined;
+            readExact(d.conn, &hb) catch return;
+            const h = wire.Header.decode(&hb);
+            if (h.seq != next or h.len != h.count * d.size) return;
+            for (0..h.count) |_| readExact(d.conn, body[0..d.size]) catch return;
+            next += h.count;
+            d.received.store(next - 1, .release);
+        }
+    }
+};
+
+const SkipTotal = struct {
+    var skipped: std.atomic.Value(u64) = .init(0);
+    var refused: std.atomic.Value(u32) = .init(0);
+    var reason: [160]u8 = undefined;
+    var reason_len: usize = 0;
+
+    fn reset() void {
+        skipped.store(0, .monotonic);
+        refused.store(0, .monotonic);
+        reason_len = 0;
+    }
+
+    fn handler(event: lib.Event, _: []const u8, peer: []const u8, count: usize, _: ?*anyopaque) void {
+        switch (event) {
+            .messages_skipped => _ = skipped.fetchAdd(count, .monotonic),
+            .subscription_refused => {
+                reason_len = @min(peer.len, reason.len);
+                @memcpy(reason[0..reason_len], peer[0..reason_len]);
+                _ = refused.fetchAdd(1, .release);
+            },
+            else => {},
+        }
+    }
+};
+
+const SlowTally = struct {
+    lines: std.atomic.Value(u64) = .init(0),
+
+    fn handler(_: []const u8, _: []const u8, context: ?*anyopaque) void {
+        const self: *SlowTally = @ptrCast(@alignCast(context.?));
+        _ = self.lines.fetchAdd(1, .monotonic);
+        qnnt.sleepMs(1); // a consumer slower than its publisher
+    }
+};
+
+test "a keep_last subscription reports exactly what it skipped" {
+    SkipTotal.reset();
+    try testing.expect(qnnt.setKeepLast("test/keep/slow=2"));
+    defer _ = qnnt.setKeepLast("");
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(SkipTotal.handler, null);
+    defer qnnt.setEventHandler(null, null);
+
+    const topic = "test/keep/slow";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    var slow: SlowTally = .{};
+    try testing.expect(qnnt.subscribe(topic, &SlowTally.handler, &slow));
+    try waitForCount(topic, 1);
+    try testing.expectEqual(@as(usize, 1), lib.framedSubscriberCountFn(topic));
+
+    // Two bursts, the second inside the one-second spacing of skip reports, so its skips
+    // are only reported when the stream ends: a count that leaned on the periodic report
+    // alone would come up short.
+    const n = 3000;
+    for (0..2) |round| {
+        var burst: Burst = .{ .topic = topic, .n = n / 2 };
+        const thread = try std.Thread.spawn(.{}, Burst.run, .{&burst});
+        const finished = burst.finishedWithin(10_000);
+        thread.join();
+        try testing.expect(finished);
+        if (round == 0) qnnt.sleepMs(300);
+    }
+
+    // Let it drain what it was left, then end the subscription: the last skip report comes
+    // with the end of the stream.
+    var settled: u64 = 0;
+    var waited: usize = 0;
+    while (waited < 5000) : (waited += 200) {
+        qnnt.sleepMs(200);
+        const now = slow.lines.load(.monotonic);
+        if (now == settled and now > 0) break;
+        settled = now;
+    }
+    try testing.expect(qnnt.removeSubscriber(topic));
+    const got = slow.lines.load(.monotonic);
+    try testing.expect(got < n); // it was too slow to have everything
+    try testing.expectEqual(@as(u64, n), got + SkipTotal.skipped.load(.monotonic));
+}
+
+test "a publisher that never blocks refuses a strict subscriber, with the reason, and serves keep_last" {
+    SkipTotal.reset();
+    try testing.expect(qnnt.setNeverBlock("test/never/**"));
+    defer _ = qnnt.setNeverBlock("");
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(SkipTotal.handler, null);
+    defer qnnt.setEventHandler(null, null);
+
+    const topic = "test/never/imu";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+
+    var reply_buf: [512]u8 = undefined;
+    const reply = try qnnt.registryCommand("sub test/never/imu", &reply_buf);
+    try testing.expect(std.mem.indexOf(u8, reply, "block=never\n") != null);
+
+    var tally: Tally = .{};
+    try testing.expect(qnnt.subscribe(topic, &Tally.handler, &tally));
+    var waited: usize = 0;
+    while (SkipTotal.refused.load(.acquire) == 0 and waited < 5000) : (waited += 10) qnnt.sleepMs(10);
+    try testing.expectEqual(@as(u32, 1), SkipTotal.refused.load(.acquire));
+    try testing.expect(std.mem.indexOf(u8, SkipTotal.reason[0..SkipTotal.reason_len], "keep_last") != null);
+    try testing.expectEqual(@as(usize, 0), qnnt.subscriberCount(topic));
+
+    var lossy = try rawSubscriber(topic, .{ .delivery = .keep_last, .keep = 4 });
+    defer lossy.close(lib.io);
+    try waitForCount(topic, 1);
+
+    // Retrying quietly: still one event after the subscription's next attempts.
+    qnnt.sleepMs(4500);
+    try testing.expectEqual(@as(u32, 1), SkipTotal.refused.load(.acquire));
+}
+
+test "a subscriber that predates the handshake cannot stall a publisher that never blocks" {
+    try testing.expect(qnnt.setNeverBlock("test/never/**"));
+    defer _ = qnnt.setNeverBlock("");
+    try startNode();
+    defer qnnt.deinit();
+
+    const topic = "test/never/old";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    const ep = try publisherEndpoint(topic);
+    var old = try ep.addr.connect(lib.io, .{ .mode = .stream });
+    defer old.close(lib.io);
+    try waitForCount(topic, 1);
+
+    var burst: Burst = .{ .topic = topic, .n = 4000 };
+    const thread = try std.Thread.spawn(.{}, Burst.run, .{&burst});
+    const finished = burst.finishedWithin(10_000);
+    if (!finished) old.shutdown(lib.io, .both) catch {};
+    thread.join();
+    try testing.expect(finished);
+}

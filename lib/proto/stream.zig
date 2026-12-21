@@ -8,10 +8,12 @@
 //!   1. `hello`, a line from the subscriber, sent right after connecting:
 //!
 //!          QNNT/2 hello delivery=strict ring=0
+//!          QNNT/2 hello delivery=keep_last keep=4 ring=0
 //!
 //!   2. the publisher's answer, a line that starts with the byte 0xFF:
 //!
 //!          \xFFQNNT/2 welcome delivery=strict
+//!          \xFFQNNT/2 welcome delivery=keep_last keep=4
 //!          \xFFQNNT/2 refuse <reason>
 //!
 //!      0xFF never starts a text message (it is not UTF-8) nor a TOLD frame (type 0xF is
@@ -98,15 +100,21 @@ pub const Delivery = enum {
     }
 };
 
+/// The most messages a `keep_last` subscriber may ask to have held for it.
+pub const max_keep: u16 = 1024;
+
 pub const Hello = struct {
     delivery: Delivery = .strict,
+    /// For `keep_last`: how many of the newest writes to hold while the subscriber is behind.
+    keep: u16 = 1,
     ring: bool = false,
 
     /// The line, newline included.
     pub fn format(h: Hello, buf: []u8) []const u8 {
-        return std.fmt.bufPrint(buf, "QNNT/{d} hello delivery={s} ring={d}\n", .{
-            version, @tagName(h.delivery), @intFromBool(h.ring),
-        }) catch unreachable; // max_line is far more than this needs
+        return switch (h.delivery) {
+            .strict => std.fmt.bufPrint(buf, "QNNT/{d} hello delivery=strict ring={d}\n", .{ version, @intFromBool(h.ring) }),
+            .keep_last => std.fmt.bufPrint(buf, "QNNT/{d} hello delivery=keep_last keep={d} ring={d}\n", .{ version, h.keep, @intFromBool(h.ring) }),
+        } catch unreachable; // max_line is far more than this needs
     }
 
     /// Null for anything that is not a `hello` of this version or later. Unknown keys are
@@ -127,6 +135,9 @@ pub const Hello = struct {
             const value = kv[eq + 1 ..];
             if (std.mem.eql(u8, key, "delivery")) {
                 h.delivery = Delivery.parse(value) orelse return null;
+            } else if (std.mem.eql(u8, key, "keep")) {
+                h.keep = std.fmt.parseInt(u16, value, 10) catch return null;
+                if (h.keep == 0 or h.keep > max_keep) return null;
             } else if (std.mem.eql(u8, key, "ring")) {
                 h.ring = std.mem.eql(u8, value, "1");
             }
@@ -136,13 +147,16 @@ pub const Hello = struct {
 };
 
 pub const Answer = union(enum) {
-    welcome: struct { delivery: Delivery },
+    welcome: struct { delivery: Delivery, keep: u16 = 1 },
     /// The reason, borrowed from the line.
     refuse: []const u8,
 
     pub fn format(a: Answer, buf: []u8) []const u8 {
         return switch (a) {
-            .welcome => |w| std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery={s}\n", .{ version, @tagName(w.delivery) }),
+            .welcome => |w| switch (w.delivery) {
+                .strict => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=strict\n", .{version}),
+                .keep_last => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=keep_last keep={d}\n", .{ version, w.keep }),
+            },
             .refuse => |reason| std.fmt.bufPrint(buf, "\xffQNNT/{d} refuse {s}\n", .{ version, reason }),
         } catch unreachable;
     }
@@ -157,10 +171,12 @@ pub const Answer = union(enum) {
         const verb = it.next() orelse return null;
         if (std.mem.eql(u8, verb, "welcome")) {
             var delivery: Delivery = .strict;
+            var keep: u16 = 1;
             while (it.next()) |kv| {
                 if (std.mem.startsWith(u8, kv, "delivery=")) delivery = Delivery.parse(kv["delivery=".len..]) orelse return null;
+                if (std.mem.startsWith(u8, kv, "keep=")) keep = std.fmt.parseInt(u16, kv["keep=".len..], 10) catch return null;
             }
-            return .{ .welcome = .{ .delivery = delivery } };
+            return .{ .welcome = .{ .delivery = delivery, .keep = keep } };
         }
         if (std.mem.eql(u8, verb, "refuse")) return .{ .refuse = std.mem.trim(u8, it.rest(), " ") };
         return null;
@@ -190,11 +206,14 @@ test "an unknown kind survives decoding, so a reader can skip it" {
 
 test "hello round-trips and refuses what it cannot read safely" {
     var buf: [max_line]u8 = undefined;
-    const line = (Hello{ .delivery = .keep_last, .ring = true }).format(&buf);
-    try testing.expectEqualStrings("QNNT/2 hello delivery=keep_last ring=1\n", line);
+    const line = (Hello{ .delivery = .keep_last, .keep = 4, .ring = true }).format(&buf);
+    try testing.expectEqualStrings("QNNT/2 hello delivery=keep_last keep=4 ring=1\n", line);
     const h = Hello.parse(line).?;
     try testing.expectEqual(Delivery.keep_last, h.delivery);
+    try testing.expectEqual(@as(u16, 4), h.keep);
     try testing.expect(h.ring);
+    try testing.expect(Hello.parse("QNNT/2 hello delivery=keep_last keep=0\n") == null);
+    try testing.expect(Hello.parse("QNNT/2 hello delivery=keep_last keep=5000\n") == null);
 
     // A later version, with a key this one does not know, is still a hello.
     try testing.expect(Hello.parse("QNNT/3 hello delivery=strict window=8\n") != null);
@@ -209,6 +228,8 @@ test "answers round-trip, and only a line with the marker is one" {
     const w = (Answer{ .welcome = .{ .delivery = .strict } }).format(&buf);
     try testing.expectEqual(answer_marker, w[0]);
     try testing.expectEqual(Delivery.strict, Answer.parse(w).?.welcome.delivery);
+    const k = (Answer{ .welcome = .{ .delivery = .keep_last, .keep = 3 } }).format(&buf);
+    try testing.expectEqual(@as(u16, 3), Answer.parse(k).?.welcome.keep);
 
     const r = (Answer{ .refuse = "strict subscriber on a block=never topic" }).format(&buf);
     try testing.expectEqualStrings("strict subscriber on a block=never topic", Answer.parse(r).?.refuse);

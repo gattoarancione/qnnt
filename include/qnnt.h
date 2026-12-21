@@ -126,6 +126,25 @@ uint8_t qnnt_local_sockets(void);
 qnnt_status qnnt_set_socket_dir(const char *path);
 uint16_t    qnnt_registry_port(void);
 
+/*
+ * Delivery, by topic glob; both before qnnt_init, NULL or "" clears, and also read from
+ * QNNT_KEEP_LAST and QNNT_NEVER_BLOCK by qnnt_configure_from_environment.
+ *
+ * Each rule is a topic or a glob, as qnnt-ls takes them (not shown here: a glob's slash-star
+ * would end this comment).
+ *
+ * qnnt_set_keep_last("camera/depth=1 lidar/front=4"): subscriptions to matching topics take
+ * only the newest n messages (default 1) when they fall behind, instead of slowing the
+ * publisher.
+ * What they miss is reported by QNNT_EVENT_MESSAGES_SKIPPED.
+ *
+ * qnnt_set_never_block("sensors/imu"): publishers of matching topics never wait for a
+ * subscriber. They refuse strict subscriptions (QNNT_EVENT_SUBSCRIPTION_REFUSED on the
+ * subscriber), which would otherwise lose messages believing they had them all.
+ */
+qnnt_status qnnt_set_keep_last(const char *rules);
+qnnt_status qnnt_set_never_block(const char *rules);
+
 /* This node's identity as 32 hex characters plus a NUL: `cap` must be >= 33. Copied out,
  * so the caller owns the buffer's lifetime. */
 qnnt_status qnnt_node_id(char *out, size_t cap);
@@ -259,7 +278,13 @@ typedef enum {
      * when that timeout is set; a quiet topic is not otherwise an error. */
     QNNT_EVENT_PUBLISHER_STALE = 4,
     /* Data arrived on a subscription that had gone stale. */
-    QNNT_EVENT_PUBLISHER_RESUMED = 5
+    QNNT_EVENT_PUBLISHER_RESUMED = 5,
+    /* The publisher refused this node's subscription; `peer` is its reason. Once per run of
+     * refusals: the subscription keeps retrying quietly. */
+    QNNT_EVENT_SUBSCRIPTION_REFUSED = 6,
+    /* A keep_last subscription skipped messages; `subscribers` is how many, since the
+     * previous such event. At most one a second per subscription. */
+    QNNT_EVENT_MESSAGES_SKIPPED = 7
 } qnnt_event;
 
 /*

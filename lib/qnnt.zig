@@ -46,7 +46,35 @@ const QnntNode = struct {
     /// Answered `hello`, so every write to it carries a transport header (proto/stream.zig).
     /// False for a subscriber that predates the handshake: it gets the bare bytes, as always.
     framed: bool = false,
+    /// `keep_last` delivery: how many of the newest writes to hold while it is behind, or 0
+    /// for strict delivery, which a full socket blocks the publisher on.
+    keep: u16 = 0,
+    /// Writes waiting for a `keep_last` subscriber, oldest first, at most `keep` of them.
+    queue: std.ArrayList(Pending) = .empty,
+    /// The write being sent to it. Once started a write is always finished, so the stream
+    /// stays whole: only writes not yet begun are ever dropped.
+    partial: ?Pending = null,
+    partial_sent: usize = 0,
+    /// Messages dropped for it because it was behind.
+    skipped: u64 = 0,
 };
+
+/// A write held for a `keep_last` subscriber: its bytes, header included, and how many
+/// messages they carry.
+const Pending = struct {
+    bytes: []u8,
+    count: u64,
+};
+
+/// Close a subscriber's connection and free what is held for it. Every way a subscriber
+/// leaves the list goes through here.
+fn releaseNode(node: *QnntNode) void {
+    node.client.close(io);
+    for (node.queue.items) |item| allocator.free(item.bytes);
+    node.queue.deinit(allocator);
+    if (node.partial) |item| allocator.free(item.bytes);
+    node.partial = null;
+}
 
 // One subscriber of one topic. Only the node publishing that topic holds the
 // connections, so this is the shape it reports upward to the registry; see the
@@ -99,6 +127,10 @@ pub const TopicEntry = struct {
     /// (proto/stream.zig). Advertised in `sub` replies and federated, so subscribers know
     /// whether to say `hello`. A hint: the handshake itself decides.
     stream: u8 = 1,
+    /// The publisher never blocks on a subscriber, so it refuses strict ones. Advertised in
+    /// `sub` replies, for tools and for a subscriber to know before it dials; not federated,
+    /// since the handshake says the same thing on every connection.
+    never_blocks: bool = false,
     first_us: u64, // first time this topic was registered
     last_us: u64, // most recent refresh
 
@@ -504,12 +536,7 @@ fn stopAndForget(name: []const u8, kind: TopicKind, label: []const u8) bool {
     {
         subscribers_mutex.lockUncancelable(io);
         defer subscribers_mutex.unlock(io);
-        if (subscribers.fetchRemove(token.topic)) |entry| {
-            var list = entry.value;
-            for (list.items) |node| node.client.close(io);
-            list.deinit(allocator);
-        }
-        _ = topic_seq.remove(token.topic);
+        forgetTopicDelivery(token.topic);
     }
 
     // Best effort, and deliberately after the workers are gone: the refresh loop would
@@ -985,7 +1012,63 @@ var subscribers: std.StringHashMap(std.ArrayList(QnntNode)) = .init(allocator);
 /// like `subscribers`. One counter per topic, not per subscriber: every framed subscriber
 /// sees the same numbers, so a gap means the same messages for all of them.
 var topic_seq: std.StringHashMap(u64) = .init(allocator);
+/// Per published topic, what wakes its `keep_last` sender (`lossySender`). Keyed and guarded
+/// like `subscribers`.
+var lossy_hubs: std.StringHashMap(*LossyHub) = .init(allocator);
 var subscribers_mutex: Io.Mutex = .init;
+
+const LossyHub = struct {
+    /// A pipe: `deliver` writes a byte when it leaves a `keep_last` subscriber a backlog, so
+    /// the sender polls that socket at once. -1 if the pipe could not be made; the sender
+    /// then still finds the backlog within its 100 ms poll.
+    wake: [2]std.c.fd_t = .{ -1, -1 },
+    started: bool = false,
+
+    fn create() ?*LossyHub {
+        const hub = allocator.create(LossyHub) catch return null;
+        hub.* = .{};
+        var fds: [2]std.c.fd_t = undefined;
+        if (std.c.pipe(&fds) == 0) {
+            for (fds) |fd| {
+                const flags = std.c.fcntl(fd, std.c.F.GETFL);
+                _ = std.c.fcntl(fd, std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })));
+            }
+            hub.wake = fds;
+        }
+        return hub;
+    }
+
+    fn destroy(hub: *LossyHub) void {
+        for (hub.wake) |fd| if (fd >= 0) {
+            _ = std.c.close(fd);
+        };
+        allocator.destroy(hub);
+    }
+
+    fn poke(hub: *LossyHub) void {
+        if (hub.wake[1] < 0) return;
+        const byte = [1]u8{1};
+        _ = std.c.write(hub.wake[1], &byte, 1); // full pipe: a wake is already pending
+    }
+
+    fn drain(hub: *LossyHub) void {
+        if (hub.wake[0] < 0) return;
+        var buf: [64]u8 = undefined;
+        while (std.c.read(hub.wake[0], &buf, buf.len) > 0) {}
+    }
+};
+
+/// Free the per-topic delivery state once the topic's threads are gone. Under
+/// `subscribers_mutex`.
+fn forgetTopicDelivery(topic: []const u8) void {
+    if (subscribers.fetchRemove(topic)) |entry| {
+        var list = entry.value;
+        for (list.items) |*node| releaseNode(node);
+        list.deinit(allocator);
+    }
+    _ = topic_seq.remove(topic);
+    if (lossy_hubs.fetchRemove(topic)) |entry| entry.value.destroy();
+}
 
 // ---------------------------------------------------------------- connection events
 //
@@ -1018,6 +1101,14 @@ pub const Event = enum(c_int) {
     publisher_stale = 4,
     /// Data arrived on a subscription that had gone stale.
     publisher_resumed = 5,
+    /// The publisher refused this node's subscription; `peer` is its reason, such as a
+    /// strict subscriber on a topic whose publisher never blocks. Emitted once per run of
+    /// refusals: the subscription keeps retrying, quietly, in case the publisher changes.
+    subscription_refused = 6,
+    /// A `keep_last` subscription was sent only the newest messages and skipped others;
+    /// `subscribers` is how many, since the previous such event. At most one a second per
+    /// subscription, and one more when the stream ends.
+    messages_skipped = 7,
 };
 
 /// `peer` is the address the event concerns, as text, or empty when there is none to name.
@@ -1453,6 +1544,10 @@ pub const Qnnt = struct {
     /// A scheduled publisher's small messages, written up to 32 at a time and flushed
     /// before it sleeps; on by default. Before `run()`. See `publisherSchedule`.
     pub const setCoalesce = &setCoalesceFn;
+    /// Which subscriptions take only the newest messages, by topic glob: `"camera/**=1"`.
+    pub const setKeepLast = &setKeepLastFn;
+    /// Which publishers never block on a subscriber, by topic glob: `"sensors/**"`.
+    pub const setNeverBlock = &setNeverBlockFn;
     pub const coalesce = &coalesceFn;
 
     /// Stack for the threads that serve one connection or request and exit; see
@@ -1571,14 +1666,17 @@ fn clientCommand(command: []const u8) !Reply {
         // answers the stream handshake, proto/stream.zig).
         var local: LocalPath = .{};
         var stream: u8 = 1;
+        var never_blocks = false;
         while (it.next()) |extra| {
             if (parseUnixUri(extra)) |path| {
                 local = path;
             } else if (std.mem.eql(u8, extra, proto.stream.advert_token)) {
                 stream = proto.stream.version;
+            } else if (std.mem.eql(u8, extra, "block=never")) {
+                never_blocks = true;
             }
         }
-        try registerTopic(topic, endpoint, node_id, .topic, local, stream);
+        try registerTopic(topic, endpoint, node_id, .topic, local, stream, never_blocks);
         try buffer.print(allocator, "ok\n", .{});
     } else if (eqlAny(verb, &.{"rpc"})) {
         // "rpc <procedure> tcp://<host>:<port>" — a responder registering its endpoint.
@@ -1591,7 +1689,7 @@ fn clientCommand(command: []const u8) !Reply {
             return ownedReply(&buffer);
         };
         const local = if (it.next()) |extra| parseUnixUri(extra) orelse LocalPath{} else LocalPath{};
-        try registerTopic(name, endpoint, node_id, .responder, local, 1);
+        try registerTopic(name, endpoint, node_id, .responder, local, 1, false);
         try buffer.print(allocator, "ok\n", .{});
     } else if (eqlAny(verb, &.{"rpc-find"})) {
         // `sub` for procedures, and deliberately a separate verb: it refuses to answer for
@@ -1643,6 +1741,7 @@ fn clientCommand(command: []const u8) !Reply {
                 if (entry.stream >= proto.stream.version) {
                     try buffer.print(allocator, "{s}\n", .{proto.stream.advert_token});
                 }
+                if (entry.never_blocks) try buffer.print(allocator, "block=never\n", .{});
             }
         } else {
             try buffer.print(allocator, "error: topic {s} not found\n", .{topic});
@@ -1778,8 +1877,9 @@ fn writeHelp(buffer: *std.ArrayList(u8)) !void {
         \\#   subs <topic>         who is subscribed to a topic: address, connected, messages
         \\#   sub <topic>          resolve a topic to its publisher URI, plus its unix://
         \\#                        path when the publisher is on this host, and v=2 when
-        \\#                        it answers the stream handshake
-        \\#   pub <topic> <uri> [unix://path] [v=2]
+        \\#                        it answers the stream handshake, block=never when it
+        \\#                        refuses strict subscribers
+        \\#   pub <topic> <uri> [unix://path] [v=2] [block=never]
         \\#                        register or refresh a topic's publisher endpoint
         \\#   epoch                who holds the directory, and its version
         \\#   port <topic> [skip n] the port that topic should listen on, 0 for 'any'
@@ -2063,7 +2163,7 @@ fn writeStatus(buffer: *std.ArrayList(u8)) !void {
 // Record (or refresh) a topic's publisher endpoint in the discovery directory.
 // The topic key arrives in a transient network buffer, so it is heap-owned on
 // first insert and left untouched on refresh.
-fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kind: EntryKind, local_path: LocalPath, stream: u8) !void {
+fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kind: EntryKind, local_path: LocalPath, stream: u8, never_blocks: bool) !void {
     const now_us: u64 = @intCast(nowMicrosFn());
 
     // Notified after the lock is released: waking a connector while holding the directory
@@ -2096,6 +2196,7 @@ fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kin
             .local = true,
             .kind = kind,
             .stream = stream,
+            .never_blocks = never_blocks,
         };
         changed = true;
         return;
@@ -2116,6 +2217,7 @@ fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kin
         gop.value_ptr.local = true;
         gop.value_ptr.kind = kind;
         gop.value_ptr.stream = stream;
+        gop.value_ptr.never_blocks = never_blocks;
         return;
     }
 
@@ -2132,6 +2234,7 @@ fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kin
     gop.value_ptr.local = true;
     gop.value_ptr.kind = kind;
     gop.value_ptr.stream = stream;
+    gop.value_ptr.never_blocks = never_blocks;
     gop.value_ptr.origin = origin;
     gop.value_ptr.endpoint = endpoint;
     gop.value_ptr.local_path = local_path;
@@ -3318,6 +3421,7 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
     var lost_len: [8]usize = @splat(0);
     var lost_count: usize = 0;
     var remaining: usize = 0;
+    var wake_sender = false;
 
     {
         // Held across the socket writes: on localhost this is cheap, and it keeps
@@ -3343,14 +3447,25 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
             var idx = list_ptr.items.len;
             while (idx > 0) {
                 idx -= 1;
-                var writer = list_ptr.items[idx].client.writer(io, &.{});
-                // Header and data in one vectored write, never two: a write is a wake-up of
-                // the reader, and coalescing exists to have fewer of them.
-                var vec = [_][]const u8{ &header, data };
-                const written = if (list_ptr.items[idx].framed)
-                    writer.interface.writeVecAll(&vec)
-                else
-                    writer.interface.writeAll(data);
+                const node = &list_ptr.items[idx];
+                const head: []const u8 = if (node.framed) &header else &.{};
+                const written: anyerror!void = if (node.keep > 0) blk: {
+                    // Never blocks: sent now if the socket takes it, else held (the newest
+                    // `keep` writes) for the sender thread. Woken only for a new backlog: one
+                    // it already has, it is already polling for, and a wake per message cost
+                    // a pipe write and a lock contest each.
+                    const had = hasBacklog(node);
+                    const backlog = lossyPush(node, head, data, count) catch |err| break :blk err;
+                    if (backlog and !had) wake_sender = true;
+                    break :blk {};
+                } else blk: {
+                    var writer = node.client.writer(io, &.{});
+                    // Header and data in one vectored write, never two: a write is a wake-up
+                    // of the reader, and coalescing exists to have fewer of them.
+                    var vec = [_][]const u8{ head, data };
+                    writer.interface.writeVecAll(&vec) catch |err| break :blk err;
+                    node.messages += count; // messages, not writes
+                };
                 written catch |err| {
                     // Named, and named as what it is. "error writing: error.WriteFailed"
                     // told the reader nothing and looked like a fault; a subscriber going
@@ -3369,13 +3484,13 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
                         lost_count += 1;
                     }
                     // Close before dropping it: swapRemove alone leaked the descriptor.
-                    list_ptr.items[idx].client.close(io);
+                    releaseNode(node);
                     _ = list_ptr.swapRemove(idx);
                     continue;
                 };
-                list_ptr.items[idx].messages += count; // messages, not writes
             }
             remaining = list_ptr.items.len;
+            if (wake_sender) if (lossy_hubs.get(topic)) |hub| hub.poke();
         } else {
             std.debug.print("topic {s} not found\n", .{topic});
         }
@@ -3383,6 +3498,189 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
 
     for (lost[0..lost_count], lost_len[0..lost_count]) |*buf, len| {
         emitEvent(.subscriber_disconnected, topic, buf[0..len], remaining);
+    }
+}
+
+// -- keep_last delivery -----------------------------------------------------------------
+//
+// A `keep_last` subscriber is written to without blocking. What its socket will not take
+// now waits in its queue, which holds the newest `keep` writes: an older one not yet begun
+// is dropped when a newer arrives, and counted. A write already begun is always finished,
+// so the stream stays whole -- on a framed stream the dropped writes show as a gap in the
+// numbers, which is how the subscriber counts them. One thread per topic (`lossySender`)
+// finishes the backlog as the sockets drain, so the publisher never waits for one.
+
+const SendResult = union(enum) { sent: usize, would_block, failed };
+
+/// One non-blocking send of `a` then `b`, as one write. The descriptor is non-blocking
+/// already (`addSubscriber`); the flag is for the platforms that honour it either way.
+fn sendNow(fd: std.c.fd_t, a: []const u8, b: []const u8) SendResult {
+    var iov: [2]std.posix.iovec_const = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ a, b }) |part| {
+        if (part.len == 0) continue; // the OS checks the pointer before the length
+        iov[n] = .{ .base = part.ptr, .len = part.len };
+        n += 1;
+    }
+    if (n == 0) return .{ .sent = 0 };
+    const msg: std.c.msghdr_const = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = @intCast(n),
+        .control = null,
+        .controllen = 0,
+        .flags = 0,
+    };
+    while (true) {
+        const rc = std.c.sendmsg(fd, &msg, std.c.MSG.DONTWAIT | std.c.MSG.NOSIGNAL);
+        if (rc >= 0) return .{ .sent = @intCast(rc) };
+        switch (std.posix.errno(rc)) {
+            .INTR => continue,
+            .AGAIN => return .would_block,
+            else => return .failed,
+        }
+    }
+}
+
+fn holdCopy(a: []const u8, b: []const u8, count: u64) !Pending {
+    const bytes = try allocator.alloc(u8, a.len + b.len);
+    @memcpy(bytes[0..a.len], a);
+    @memcpy(bytes[a.len..], b);
+    return .{ .bytes = bytes, .count = count };
+}
+
+/// Hand one write to a `keep_last` subscriber without blocking. True when something is
+/// left for the sender thread. Under `subscribers_mutex`.
+fn lossyPush(node: *QnntNode, head: []const u8, data: []const u8, count: u64) !bool {
+    // Finish what is waiting first, here: the lock is held and the socket cannot block,
+    // and leaving it all to the sender thread starved the subscriber -- an unpaced
+    // publisher holds this lock nearly all the time, and 256 KiB messages reached a reader
+    // able to take 13 k/s at 1.4 k/s.
+    if (node.partial != null or node.queue.items.len > 0) _ = try lossyFlush(node);
+    if (node.partial == null and node.queue.items.len == 0) {
+        switch (sendNow(node.client.socket.handle, head, data)) {
+            .failed => return error.WriteFailed,
+            .sent => |n| {
+                if (n == head.len + data.len) {
+                    node.messages += count;
+                    return false;
+                }
+                // Begun, so it must be finished: the rest is held as the write in progress.
+                const rest_head = head[@min(n, head.len)..];
+                const rest_data = data[n -| head.len ..];
+                node.partial = try holdCopy(rest_head, rest_data, count);
+                node.partial_sent = 0;
+                return true;
+            },
+            .would_block => {},
+        }
+    }
+    const size = head.len + data.len;
+    if (node.queue.items.len >= node.keep) {
+        const oldest = node.queue.orderedRemove(0);
+        node.skipped += oldest.count;
+        if (oldest.bytes.len == size) {
+            // Same size, as a stream's messages usually are: reuse it, not free and allocate.
+            @memcpy(oldest.bytes[0..head.len], head);
+            @memcpy(oldest.bytes[head.len..], data);
+            node.queue.appendAssumeCapacity(.{ .bytes = oldest.bytes, .count = count });
+            return true;
+        }
+        allocator.free(oldest.bytes);
+    }
+    try node.queue.append(allocator, try holdCopy(head, data, count));
+    return true;
+}
+
+/// Send what a `keep_last` subscriber has waiting, as far as its socket takes it. True when
+/// something is still left. Under `subscribers_mutex`.
+fn lossyFlush(node: *QnntNode) !bool {
+    while (true) {
+        if (node.partial == null) {
+            if (node.queue.items.len == 0) return false;
+            node.partial = node.queue.orderedRemove(0);
+            node.partial_sent = 0;
+        }
+        const item = node.partial.?;
+        switch (sendNow(node.client.socket.handle, item.bytes[node.partial_sent..], &.{})) {
+            .failed => return error.WriteFailed,
+            .would_block => return true,
+            .sent => |n| {
+                node.partial_sent += n;
+                if (node.partial_sent < item.bytes.len) continue;
+                node.messages += item.count;
+                allocator.free(item.bytes);
+                node.partial = null;
+            },
+        }
+    }
+}
+
+fn hasBacklog(node: *const QnntNode) bool {
+    return node.keep > 0 and (node.partial != null or node.queue.items.len > 0);
+}
+
+/// The `keep_last` sender of one topic: waits for any of its lossy subscribers' sockets to
+/// take more, and sends them what they have waiting. Started with the topic's first such
+/// subscriber; ends with the topic.
+fn lossySender(token: *TopicToken, hub: *LossyHub) void {
+    const topic = token.topic;
+    // Lossy subscribers beyond this many are still served, by `deliver`'s own attempts and
+    // on later passes; it bounds the stack, not the subscribers.
+    const max_polled = 64;
+    var fds: [1 + max_polled]std.c.pollfd = undefined;
+
+    while (!token.stopping()) {
+        var n: usize = 0;
+        if (hub.wake[0] >= 0) {
+            fds[0] = .{ .fd = hub.wake[0], .events = std.c.POLL.IN, .revents = 0 };
+            n = 1;
+        }
+        {
+            subscribers_mutex.lockUncancelable(io);
+            defer subscribers_mutex.unlock(io);
+            if (subscribers.getPtr(topic)) |list| for (list.items) |*node| {
+                if (n == fds.len) break;
+                if (!hasBacklog(node)) continue;
+                fds[n] = .{ .fd = node.client.socket.handle, .events = std.c.POLL.OUT, .revents = 0 };
+                n += 1;
+            };
+        }
+        // 100 ms, so a stopping topic is noticed without anything to wake it.
+        _ = std.c.poll(&fds, @intCast(n), 100);
+        hub.drain();
+
+        var lost: [8][64]u8 = undefined;
+        var lost_len: [8]usize = @splat(0);
+        var lost_count: usize = 0;
+        var remaining: usize = 0;
+        {
+            subscribers_mutex.lockUncancelable(io);
+            defer subscribers_mutex.unlock(io);
+            if (subscribers.getPtr(topic)) |list| {
+                var idx = list.items.len;
+                while (idx > 0) {
+                    idx -= 1;
+                    const node = &list.items[idx];
+                    if (!hasBacklog(node)) continue;
+                    _ = lossyFlush(node) catch {
+                        std.debug.print("subscriber {f} left {s} (WriteFailed)\n", .{ node.address, topic });
+                        if (lost_count < lost.len) {
+                            const text = std.fmt.bufPrint(&lost[lost_count], "{f}", .{node.address}) catch "?";
+                            lost_len[lost_count] = text.len;
+                            lost_count += 1;
+                        }
+                        releaseNode(node);
+                        _ = list.swapRemove(idx);
+                    };
+                }
+                remaining = list.items.len;
+            }
+        }
+        for (lost[0..lost_count], lost_len[0..lost_count]) |*buf, len| {
+            emitEvent(.subscriber_disconnected, topic, buf[0..len], remaining);
+        }
     }
 }
 
@@ -3454,6 +3752,94 @@ fn publisherSchedule(token: *TopicToken, source: Qnnt.SourceHandler, period_us: 
     }
 }
 
+// -- delivery rules ---------------------------------------------------------------------
+//
+// Which of this node's subscriptions ask for only the newest messages, and which of its
+// publishers must never be slowed by a subscriber. By topic glob, so one process can mix
+// both, and settable from the environment, so a binding gets them with no API of its own:
+//
+//     QNNT_KEEP_LAST="camera/**=1 lidar/*=4"     subscriptions to these: keep_last(n)
+//     QNNT_NEVER_BLOCK="sensors/** camera/**"    publishers of these: block = never
+//
+// The first matching rule wins. See proposals/adaptive-local-transport.md, "Delivery
+// semantics": a `keep_last` subscriber never slows its publisher, and a publisher that
+// never blocks refuses a strict one, which would otherwise lose data believing it had all.
+
+const max_rules = 16;
+const Rule = struct {
+    pattern: [128]u8 = undefined,
+    pattern_len: u8 = 0,
+    keep: u16 = 1,
+
+    fn glob(r: *const Rule) []const u8 {
+        return r.pattern[0..r.pattern_len];
+    }
+};
+const Rules = struct {
+    items: [max_rules]Rule = undefined,
+    len: usize = 0,
+
+    /// Space- or comma-separated `glob` or `glob=n`. Null if any part is malformed, so a
+    /// typo is refused whole rather than half applied.
+    fn parse(text: []const u8, allow_keep: bool) ?Rules {
+        var out: Rules = .{};
+        var it = std.mem.tokenizeAny(u8, text, " ,\t");
+        while (it.next()) |part| {
+            if (out.len == max_rules) return null;
+            var rule: Rule = .{};
+            var pattern = part;
+            if (std.mem.indexOfScalar(u8, part, '=')) |eq| {
+                if (!allow_keep) return null;
+                pattern = part[0..eq];
+                rule.keep = std.fmt.parseInt(u16, part[eq + 1 ..], 10) catch return null;
+                if (rule.keep == 0 or rule.keep > proto.stream.max_keep) return null;
+            }
+            if (pattern.len == 0 or pattern.len > rule.pattern.len) return null;
+            @memcpy(rule.pattern[0..pattern.len], pattern);
+            rule.pattern_len = @intCast(pattern.len);
+            out.items[out.len] = rule;
+            out.len += 1;
+        }
+        return out;
+    }
+
+    fn match(r: *const Rules, topic: []const u8) ?*const Rule {
+        for (r.items[0..r.len]) |*rule| {
+            if (topics.globMatch(rule.glob(), topic)) return rule;
+        }
+        return null;
+    }
+};
+
+var keep_last_rules: Rules = .{};
+var never_block_rules: Rules = .{};
+
+/// Which subscriptions ask for `keep_last(n)`: `"glob=n glob ..."`, n defaulting to 1.
+/// Empty clears it. Refused while the node runs, and when malformed.
+pub fn setKeepLastFn(text: []const u8) bool {
+    if (node_running) return false;
+    keep_last_rules = Rules.parse(text, true) orelse return false;
+    return true;
+}
+
+/// Which published topics never block on a subscriber: `"glob glob ..."`. Empty clears it.
+pub fn setNeverBlockFn(text: []const u8) bool {
+    if (node_running) return false;
+    never_block_rules = Rules.parse(text, false) orelse return false;
+    return true;
+}
+
+/// How many of the newest writes a subscription to `topic` asks to have held, or 0 for
+/// strict delivery.
+fn keepFor(topic: []const u8) u16 {
+    const rule = keep_last_rules.match(topic) orelse return 0;
+    return rule.keep;
+}
+
+fn neverBlocks(topic: []const u8) bool {
+    return never_block_rules.match(topic) != null;
+}
+
 const coalesce_max_messages = 32;
 const coalesce_max_bytes = 64 * 1024;
 /// Larger messages gain nothing from sharing a write and would only be copied for it.
@@ -3519,6 +3905,9 @@ fn nodePublish(token: *TopicToken, source: ?Qnnt.SourceHandler, period_us: u64, 
         defer subscribers_mutex.unlock(io);
         try subscribers.put(topic, .empty);
         try topic_seq.put(topic, 1);
+        if (LossyHub.create()) |hub| {
+            lossy_hubs.put(topic, hub) catch hub.destroy();
+        }
     }
 
     // The same topic on a Unix socket, for subscribers on this host. Its accept loop owns
@@ -3578,60 +3967,91 @@ fn nodePublish(token: *TopicToken, source: ?Qnnt.SourceHandler, period_us: u64, 
 
         // A stopping loop was woken by its own waker, which will never say `hello`:
         // waiting for one would only add the legacy wait to every removal.
-        const framed = if (token.stopping()) false else acceptHandshake(client) orelse {
+        const accepted: Accepted = if (token.stopping()) .{} else acceptHandshake(client, topic) orelse {
             client.close(io);
             continue;
         };
-        try addSubscriber(topic, client, false, framed);
+        addSubscriber(token, client, false, accepted) catch client.close(io);
     }
 }
 
+/// How a subscriber is to be served, as the handshake settled it.
+const Accepted = struct {
+    /// It said `hello`: its writes carry headers.
+    framed: bool = false,
+    /// `keep_last` depth, 0 for strict.
+    keep: u16 = 0,
+};
+
 /// The publisher's half of the stream handshake (proto/stream.zig): wait up to
-/// `legacy_wait_ms` for a `hello` and answer it. True when the subscriber said `hello` and
-/// was welcomed, so its writes carry headers; false for one that said nothing in time,
-/// which predates the handshake and gets the bare stream; null when it is gone or refused.
+/// `legacy_wait_ms` for a `hello` and answer it. Framed when the subscriber said `hello` and
+/// was welcomed, with the delivery it asked for; bare for one that said nothing in time,
+/// which predates the handshake; null when it is gone or refused.
+///
+/// A publisher that never blocks refuses a strict `hello`: that subscriber would lose data
+/// believing it had all of it. One that predates the handshake can't be told, so it is
+/// served `keep_last(1)`, with a notice here, rather than left able to stall a sensor.
 ///
 /// Done in the accept loop, not on a thread of its own: a current subscriber sends `hello`
 /// as it connects, so it costs no wait at all, and only an old one holds the loop, for at
 /// most the wait. A thread per connection would leave a finished thread to join for every
 /// reconnect, until the topic stops.
-fn acceptHandshake(client: net.Stream) ?bool {
+fn acceptHandshake(client: net.Stream, topic: []const u8) ?Accepted {
+    const legacy: Accepted = if (neverBlocks(topic)) blk: {
+        std.debug.print("publisher {s}: a subscriber that predates the handshake is served keep_last(1), since this topic never blocks\n", .{topic});
+        break :blk .{ .keep = 1 };
+    } else .{};
     var line: [proto.stream.max_line]u8 = undefined;
     var filled: usize = 0;
     const deadline = @as(u64, @intCast(nowMicrosFn())) + proto.stream.legacy_wait_ms * 1000;
     while (std.mem.indexOfScalar(u8, line[0..filled], '\n') == null) {
-        if (filled == line.len) return false; // not a handshake: treat it as an old peer
+        if (filled == line.len) return legacy; // not a handshake: treat it as an old peer
         const now: u64 = @intCast(nowMicrosFn());
         if (now >= deadline) {
             // Nothing, or the start of something that never finished: version 1.
-            return false;
+            return legacy;
         }
         const timeout: Io.Timeout = .{ .duration = .{
             .raw = Io.Duration.fromMilliseconds(@intCast((deadline - now + 999) / 1000)),
             .clock = .awake,
         } };
         const got = client.socket.receiveTimeout(io, line[filled..], timeout) catch |err| switch (err) {
-            error.Timeout => return false,
+            error.Timeout => return legacy,
             else => return null,
         };
         if (got.data.len == 0) return null; // closed before saying anything
         filled += got.data.len;
     }
 
-    const hello = proto.stream.Hello.parse(line[0..filled]) orelse return false;
-    // Only strict delivery exists yet. A `keep_last` subscriber is served strictly and told
-    // so: it gets more than it asked for, never less.
-    _ = hello;
+    const hello = proto.stream.Hello.parse(line[0..filled]) orelse return legacy;
     var answer_buf: [proto.stream.max_line]u8 = undefined;
-    const answer = (proto.stream.Answer{ .welcome = .{ .delivery = .strict } }).format(&answer_buf);
     var writer = client.writer(io, &.{});
+    if (hello.delivery == .strict and neverBlocks(topic)) {
+        const refusal = (proto.stream.Answer{ .refuse = "strict delivery on a topic whose publisher never blocks; subscribe with keep_last" }).format(&answer_buf);
+        writer.interface.writeAll(refusal) catch {};
+        return null;
+    }
+    const keep: u16 = if (hello.delivery == .keep_last) hello.keep else 0;
+    const answer = (proto.stream.Answer{ .welcome = .{ .delivery = hello.delivery, .keep = keep } }).format(&answer_buf);
     writer.interface.writeAll(answer) catch return null;
-    return true;
+    return .{ .framed = true, .keep = keep };
 }
 
 /// Put an accepted connection on `topic`'s delivery list and announce it. Shared by the TCP
 /// and Unix accept loops; `local` says which, since a Unix peer has no address to show.
-fn addSubscriber(topic: []const u8, client: net.Stream, local: bool, framed: bool) !void {
+fn addSubscriber(token: *TopicToken, client: net.Stream, local: bool, accepted: Accepted) !void {
+    const topic = token.topic;
+    var start_sender: ?*LossyHub = null;
+    if (accepted.keep > 0) {
+        // Its sends must never wait. MSG_DONTWAIT alone is not enough: macOS ignores it on
+        // sendmsg and blocks on a full socket regardless (checked on Darwin 27), so the
+        // descriptor itself is made non-blocking. Only this side writes it from here on.
+        const fd = client.socket.handle;
+        const flags = std.c.fcntl(fd, std.c.F.GETFL);
+        if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) < 0) {
+            return error.NonBlockingFailed;
+        }
+    }
     const address: net.IpAddress = if (local) .{ .ip4 = .loopback(0) } else client.socket.address;
     var now_count: usize = 0;
     {
@@ -3643,10 +4063,19 @@ fn addSubscriber(topic: []const u8, client: net.Stream, local: bool, framed: boo
                 .address = address,
                 .since_us = @intCast(nowMicrosFn()),
                 .messages = 0,
-                .framed = framed,
+                .framed = accepted.framed,
+                .keep = accepted.keep,
             });
             now_count = list_ptr.items.len;
+            if (accepted.keep > 0) if (lossy_hubs.get(topic)) |hub| if (!hub.started) {
+                hub.started = true;
+                start_sender = hub;
+            };
         }
+    }
+    // Outside the lock: spawning takes the token's, which the remover holds while joining.
+    if (start_sender) |hub| {
+        if (!spawnWorkerFor(token, lossySender, .{ token, hub })) hub.started = false;
     }
 
     // Emitted after the lock is released: a handler is free to call back into the
@@ -3673,11 +4102,11 @@ fn localPublisherLoop(token: *TopicToken, listener_in: LocalListener) void {
             return;
         }
         widenBuffers(client.socket.handle);
-        const framed = acceptHandshake(client) orelse {
+        const accepted = acceptHandshake(client, token.topic) orelse {
             client.close(io);
             continue;
         };
-        addSubscriber(token.topic, client, true, framed) catch client.close(io);
+        addSubscriber(token, client, true, accepted) catch client.close(io);
     }
 }
 
@@ -3726,10 +4155,11 @@ fn registerOnce(topic: []const u8, endpoint: net.IpAddress, local: LocalPath) !v
 
     // `v=2` last: an older registry reads the token after the TCP endpoint as a possible
     // `unix://` and ignores what it is not, and reads no further.
+    const block: []const u8 = if (neverBlocks(topic)) " block=never" else "";
     const cmd = if (local.isSet())
-        try std.fmt.bufPrint(&cmdbuf, "pub {s} tcp://{f} unix://{s} {s}\n", .{ topic, endpoint, local.slice(), proto.stream.advert_token })
+        try std.fmt.bufPrint(&cmdbuf, "pub {s} tcp://{f} unix://{s} {s}{s}\n", .{ topic, endpoint, local.slice(), proto.stream.advert_token, block })
     else
-        try std.fmt.bufPrint(&cmdbuf, "pub {s} tcp://{f} {s}\n", .{ topic, endpoint, proto.stream.advert_token });
+        try std.fmt.bufPrint(&cmdbuf, "pub {s} tcp://{f} {s}{s}\n", .{ topic, endpoint, proto.stream.advert_token, block });
     try writer.interface.writeAll(cmd);
     discardReply(&reader.interface); // ack; drained so the close stays orderly
 
@@ -3903,10 +4333,14 @@ const Opened = enum {
 /// a publisher advertised as knowing it, then tells the answer from data by its first byte,
 /// so a stale advertisement -- a publisher downgraded on the same address -- still ends in
 /// a working version-1 stream rather than a hang.
-fn openStream(topic: []const u8, stream: *net.Stream, reader: *Io.Reader, advertised: u8) Opened {
+fn openStream(topic: []const u8, stream: *net.Stream, reader: *Io.Reader, advertised: u8, keep: u16, reason: *Reason) Opened {
+    reason.len = 0;
     if (advertised < proto.stream.version) return .legacy;
     var hello_buf: [proto.stream.max_line]u8 = undefined;
-    const hello = (proto.stream.Hello{}).format(&hello_buf);
+    const hello = (proto.stream.Hello{
+        .delivery = if (keep > 0) .keep_last else .strict,
+        .keep = @max(keep, 1),
+    }).format(&hello_buf);
     sendAll(stream, hello) catch return .refused;
 
     const first = reader.peekByte() catch return .refused;
@@ -3918,12 +4352,52 @@ fn openStream(topic: []const u8, stream: *net.Stream, reader: *Io.Reader, advert
     };
     switch (answer) {
         .welcome => return .framed,
-        .refuse => |reason| {
-            std.debug.print("subscription {s}: refused by the publisher: {s}\n", .{ topic, reason });
+        .refuse => |why| {
+            reason.len = @min(why.len, reason.buf.len);
+            @memcpy(reason.buf[0..reason.len], why[0..reason.len]);
             return .refused;
         },
     }
 }
+
+/// Why a publisher refused a subscription, copied out of its answer.
+const Reason = struct {
+    buf: [160]u8 = undefined,
+    len: usize = 0,
+
+    fn text(r: *const Reason) []const u8 {
+        return r.buf[0..r.len];
+    }
+};
+
+/// Reports a subscription's refusals once per run of them: it keeps retrying, in case the
+/// publisher's setting changes, and saying so every two seconds would bury everything else.
+const RefusalReport = struct {
+    refused: bool = false,
+
+    fn note(r: *RefusalReport, topic: []const u8, reason: *const Reason) void {
+        if (r.refused) return;
+        r.refused = true;
+        std.debug.print("subscription {s}: refused by the publisher: {s}\n", .{ topic, reason.text() });
+        emitEvent(.subscription_refused, topic, reason.text(), 0);
+    }
+};
+
+/// Turns a framed stream's running count of skipped messages into `messages_skipped`
+/// events: at most one a second, and a last one when the stream ends.
+const SkipReport = struct {
+    reported: u64 = 0,
+    last_us: u64 = 0,
+
+    fn check(r: *SkipReport, topic: []const u8, peer: []const u8, total: u64, final: bool) void {
+        if (total == r.reported) return;
+        const now: u64 = @intCast(nowMicrosFn());
+        if (!final and now -| r.last_us < 1_000_000) return;
+        emitEvent(.messages_skipped, topic, peer, std.math.cast(usize, total - r.reported) orelse std.math.maxInt(usize));
+        r.reported = total;
+        r.last_us = now;
+    }
+};
 
 /// A version-2 stream with its item headers taken out: what it yields is exactly the bytes
 /// a version-1 stream would have carried, so the line and TOLD readers above it need no
@@ -3951,6 +4425,8 @@ const FramedReader = struct {
     drop: u64 = 0,
     next_seq: ?u64 = null,
     skipped: u64 = 0,
+    /// Welcomed as strict: a gap is then a fault worth printing, not a skip.
+    strict: bool = true,
     interface: Io.Reader,
 
     /// A direct read into the caller's memory is worth it from this size; below it, the
@@ -4033,7 +4509,7 @@ const FramedReader = struct {
                 if (f.next_seq) |want| {
                     if (h.seq > want) {
                         f.skipped += h.seq - want;
-                        std.debug.print("subscription {s}: {d} message(s) missing before #{d}\n", .{ f.topic, h.seq - want, h.seq });
+                        if (f.strict) std.debug.print("subscription {s}: {d} message(s) missing before #{d}\n", .{ f.topic, h.seq - want, h.seq });
                     } else if (h.seq < want) {
                         std.debug.print("subscription {s}: numbering went back from #{d} to #{d}\n", .{ f.topic, want, h.seq });
                     }
@@ -4094,6 +4570,7 @@ const FramedReader = struct {
 // later), and reconnects if the publisher goes away.
 fn subscribeLoop(token: *TopicToken, handler: Qnnt.MessageHandler, context: ?*anyopaque) void {
     const topic = token.topic;
+    var refusals: RefusalReport = .{};
     while (!token.stopping()) {
         const resolved = resolveTopic(topic) catch {
             if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
@@ -4112,6 +4589,30 @@ fn subscribeLoop(token: *TopicToken, handler: Qnnt.MessageHandler, context: ?*an
         if (!trackSocketFor(token, stream.socket, .stream)) return;
         defer untrackSocketFor(token, stream.socket);
 
+        // A line is at most the buffer it is read from, 1 KiB, on either stream: the
+        // socket's for a version-1 stream, the framed reader's for version 2.
+        var rbuf: [1024]u8 = undefined;
+        var reader = stream.reader(io, &rbuf);
+        var line_buf: [1024]u8 = undefined;
+        var direct = stream.reader(io, &.{});
+        var framed = FramedReader.init(&direct.interface, topic, &line_buf);
+        const keep = keepFor(topic);
+        var reason: Reason = .{};
+        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream, keep, &reason)) {
+            .framed => blk: {
+                framed.seed(reader.interface.buffered());
+                framed.strict = keep == 0;
+                break :blk &framed.interface;
+            },
+            .legacy => &reader.interface,
+            .refused => {
+                if (reason.len > 0) refusals.note(topic, &reason);
+                if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
+                continue;
+            },
+        };
+        refusals.refused = false;
+
         var where_buf: [128]u8 = undefined;
         std.debug.print("subscribed to {s} @ {s}\n", .{ topic, describeDialed(&where_buf, &resolved, dialed.local) });
 
@@ -4120,31 +4621,14 @@ fn subscribeLoop(token: *TopicToken, handler: Qnnt.MessageHandler, context: ?*an
         subMark(topic, true);
         emitEvent(.publisher_connected, topic, peer, 0);
 
-        // A line is at most the buffer it is read from, 1 KiB, on either stream: the
-        // socket's for a version-1 stream, the framed reader's for version 2.
-        var rbuf: [1024]u8 = undefined;
-        var reader = stream.reader(io, &rbuf);
-        var line_buf: [1024]u8 = undefined;
-        var direct = stream.reader(io, &.{});
-        var framed = FramedReader.init(&direct.interface, topic, &line_buf);
-        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream)) {
-            .framed => blk: {
-                framed.seed(reader.interface.buffered());
-                break :blk &framed.interface;
-            },
-            .legacy => &reader.interface,
-            .refused => {
-                subMark(topic, false);
-                emitEvent(.publisher_disconnected, topic, peer, 0);
-                if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
-                continue;
-            },
-        };
+        var skips: SkipReport = .{};
         while (true) {
             const msg = in.takeDelimiterInclusive('\n') catch break;
             subTouch(topic);
             handler(topic, msg, context); // delivered on this thread; msg valid only for the call
+            skips.check(topic, peer, framed.skipped, false);
         }
+        skips.check(topic, peer, framed.skipped, true);
 
         subMark(topic, false);
         emitEvent(.publisher_disconnected, topic, peer, 0);
@@ -4428,6 +4912,7 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
     // One buffer per subscription, reused for every frame, holding at most a frame.
     var frame_buf: std.ArrayList(u8) = .empty;
     defer frame_buf.deinit(allocator);
+    var refusals: RefusalReport = .{};
 
     while (!token.stopping()) {
         const resolved = resolveTopic(topic) catch {
@@ -4447,14 +4932,6 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
         if (!trackSocketFor(token, stream.socket, .stream)) return;
         defer untrackSocketFor(token, stream.socket);
 
-        var where_buf: [128]u8 = undefined;
-        std.debug.print("subscribed to {s} @ {s} (told)\n", .{ topic, describeDialed(&where_buf, &resolved, dialed.local) });
-
-        var peer_buf: [64]u8 = undefined;
-        const peer = dialedPeer(&peer_buf, &resolved, dialed.local);
-        subMark(topic, true);
-        emitEvent(.publisher_connected, topic, peer, 0);
-
         // 64 KiB, not 4: a smaller buffer means a read syscall per few KiB, and over a Unix
         // socket on macOS that was the bottleneck -- 1 KiB frames went from 1.88 to 2.41 GB/s
         // with this, and TCP did not move. Measured unchanged on Linux.
@@ -4466,19 +4943,32 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
         var framed_buf: [64 * 1024]u8 = undefined;
         var direct = stream.reader(io, &.{});
         var framed = FramedReader.init(&direct.interface, topic, &framed_buf);
-        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream)) {
+        const keep = keepFor(topic);
+        var reason: Reason = .{};
+        const in: *Io.Reader = switch (openStream(topic, &stream, &reader.interface, resolved.stream, keep, &reason)) {
             .framed => blk: {
                 framed.seed(reader.interface.buffered());
+                framed.strict = keep == 0;
                 break :blk &framed.interface;
             },
             .legacy => &reader.interface,
             .refused => {
-                subMark(topic, false);
-                emitEvent(.publisher_disconnected, topic, peer, 0);
+                if (reason.len > 0) refusals.note(topic, &reason);
                 if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
                 continue;
             },
         };
+        refusals.refused = false;
+
+        var where_buf: [128]u8 = undefined;
+        std.debug.print("subscribed to {s} @ {s} (told)\n", .{ topic, describeDialed(&where_buf, &resolved, dialed.local) });
+
+        var peer_buf: [64]u8 = undefined;
+        const peer = dialedPeer(&peer_buf, &resolved, dialed.local);
+        subMark(topic, true);
+        emitEvent(.publisher_connected, topic, peer, 0);
+
+        var skips: SkipReport = .{};
         while (true) {
             const frame = Told.readFrame(in, allocator, &frame_buf, maxFrameBytes()) catch |err| {
                 // EndOfStream is the publisher going away, which is routine. Anything
@@ -4491,7 +4981,9 @@ fn subscribeFramesLoop(token: *TopicToken, handler: Qnnt.FrameHandler, context: 
             };
             subTouch(topic);
             handler(topic, frame, context);
+            skips.check(topic, peer, framed.skipped, false);
         }
+        skips.check(topic, peer, framed.skipped, true);
 
         subMark(topic, false);
         emitEvent(.publisher_disconnected, topic, peer, 0);
@@ -5550,11 +6042,14 @@ pub fn nodeDeinit() void {
             // Close the delivery connections too. Leaving these open leaked a socket per
             // subscriber per node lifetime, which only stayed invisible because a node
             // never used to outlive its process.
-            for (entry.value_ptr.items) |node| node.client.close(io);
+            for (entry.value_ptr.items) |*node| releaseNode(node);
             entry.value_ptr.deinit(allocator);
         }
         subscribers.clearAndFree();
         topic_seq.clearAndFree();
+        var hubs = lossy_hubs.valueIterator();
+        while (hubs.next()) |hub| hub.*.destroy();
+        lossy_hubs.clearAndFree();
     }
 
     {
@@ -5625,19 +6120,19 @@ test "the directory epoch counts material changes and ignores refresh heartbeats
     const before = directory_epoch.load(.monotonic);
 
     // A topic appearing is a change.
-    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1);
+    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1, false);
     const after_insert = directory_epoch.load(.monotonic);
     try testing.expect(after_insert > before);
 
     // Refreshing it is not. This is the heartbeat every publisher sends every couple of
     // seconds, and it must be free.
-    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1);
-    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1);
+    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1, false);
+    try registerTopic("epoch/one", first, node_id, .topic, .{}, 1, false);
     try testing.expectEqual(after_insert, directory_epoch.load(.monotonic));
 
     // The endpoint moving is a change: a standby holding the old address would hand
     // subscribers somewhere nothing is listening.
-    try registerTopic("epoch/one", moved, node_id, .topic, .{}, 1);
+    try registerTopic("epoch/one", moved, node_id, .topic, .{}, 1, false);
     const after_move = directory_epoch.load(.monotonic);
     try testing.expect(after_move > after_insert);
 
@@ -5749,4 +6244,18 @@ test "the framed reader yields the bare stream, however the items split it" {
     for (body) |b| try std.testing.expectEqual(@as(u8, 'q'), b);
     try std.testing.expectError(error.EndOfStream, r.takeByte());
     try std.testing.expectEqual(@as(u64, 3), f.skipped); // #4, #5 and #6 never came
+}
+
+test "delivery rules: globs, depths, first match wins, malformed refused whole" {
+    const t = std.testing;
+    const r = Rules.parse("camera/**=1, lidar/*=4 sensors/imu", true).?;
+    try t.expectEqual(@as(u16, 1), r.match("camera/zed2i/depth").?.keep);
+    try t.expectEqual(@as(u16, 4), r.match("lidar/rs16").?.keep);
+    try t.expectEqual(@as(u16, 1), r.match("sensors/imu").?.keep);
+    try t.expect(r.match("radar/front") == null);
+    try t.expectEqual(@as(u16, 4), r.match("lidar/rs16/calibration").?.keep); // `*` spans `/`
+    try t.expectEqual(@as(u16, 1), Rules.parse("a/** a/b=9", true).?.match("a/b").?.keep);
+    try t.expectEqual(@as(usize, 0), Rules.parse("", true).?.len);
+    for ([_][]const u8{ "a=0", "a=x", "=3", "a=99999" }) |bad| try t.expect(Rules.parse(bad, true) == null);
+    try t.expect(Rules.parse("a=1", false) == null); // never-block rules take no depth
 }

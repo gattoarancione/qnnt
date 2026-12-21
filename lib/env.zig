@@ -30,6 +30,8 @@
 //!   QNNT_LOCAL_SOCKETS     1 (default) or 0: same-host traffic over Unix sockets
 //!   QNNT_SOCKET_DIR        where those sockets go (default /tmp/qnnt-<uid>)
 //!   QNNT_COALESCE          1 (default) or 0: a scheduled publisher's small messages share writes
+//!   QNNT_KEEP_LAST         "glob[=n] ...": subscriptions to these take only the newest n (1)
+//!   QNNT_NEVER_BLOCK       "glob ...": publishers of these never wait for a subscriber
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -154,6 +156,14 @@ pub fn configureFromEnvironment() void {
         if (parseBool(text)) |on| {
             _ = qnnt.setCoalesceFn(on);
         } else reject("QNNT_COALESCE", text);
+    }
+
+    if (get("QNNT_KEEP_LAST")) |text| {
+        if (!qnnt.setKeepLastFn(text)) reject("QNNT_KEEP_LAST", text);
+    }
+
+    if (get("QNNT_NEVER_BLOCK")) |text| {
+        if (!qnnt.setNeverBlockFn(text)) reject("QNNT_NEVER_BLOCK", text);
     }
 
     if (get("QNNT_SOCKET_DIR")) |text| {

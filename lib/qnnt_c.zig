@@ -187,6 +187,18 @@ export fn qnnt_local_sockets() callconv(.c) u8 {
     return if (qnnt.localSocketsFn()) 1 else 0;
 }
 
+/// Which subscriptions take only the newest messages: "glob[=n] ...". Before qnnt_init.
+export fn qnnt_set_keep_last(rules: ?[*:0]const u8) callconv(.c) Status {
+    const text = if (rules) |p| std.mem.span(p) else "";
+    return if (qnnt.setKeepLastFn(text)) .ok else .failed;
+}
+
+/// Which publishers never wait for a subscriber: "glob ...". Before qnnt_init.
+export fn qnnt_set_never_block(rules: ?[*:0]const u8) callconv(.c) Status {
+    const text = if (rules) |p| std.mem.span(p) else "";
+    return if (qnnt.setNeverBlockFn(text)) .ok else .failed;
+}
+
 /// Where the Unix sockets go; NULL or "" restores /tmp/qnnt-<uid>. Before qnnt_init.
 export fn qnnt_set_socket_dir(path: ?[*:0]const u8) callconv(.c) Status {
     const text = if (path) |p| std.mem.span(p) else "";

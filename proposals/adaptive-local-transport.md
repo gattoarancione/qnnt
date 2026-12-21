@@ -1,6 +1,6 @@
 # qnnt adaptive local transport — design
 
-Nov 26, 2026, updated Nov 27, 2026 with the i.MX8M Plus results, and Dec 21, 2026 with rollout step 1 built · Claudio Russo
+Nov 26, 2026, updated Nov 27, 2026 with the i.MX8M Plus results, and Dec 21, 2026 with rollout steps 1 and 2 built · Claudio Russo
 
 ## Summary
 
@@ -301,13 +301,13 @@ The i.MX run set the threshold at 16 KiB and changed the downgrade; what remains
 - [ ] A 32-bit build with 32-bit positions, on riscv32 under emulation
 - [ ] `qnnt-perf` and node-5/node-6 before and after on the board
 - [ ] Interop: each pair of old and new subscriber and publisher, over the socket and TCP
-- [ ] `keep_last`: a stalled subscriber no longer slows the publisher or its other subscribers, and its skips are counted exactly
-- [ ] Refusal: a strict subscriber on a `block=never` topic is refused with its reason
+- [x] `keep_last`: a stalled subscriber no longer slows the publisher or its other subscribers, and its skips are counted exactly (step 2, Dec 21, 2026)
+- [x] Refusal: a strict subscriber on a `block=never` topic is refused with its reason (step 2, Dec 21, 2026)
 
 ### Rollout
 
 1. Connect handshake, registry advertisement and per-message sequence numbers: the base everything else negotiates on. **Done, Dec 21, 2026; see "Step 1 as built".**
-2. keep\_last on the socket and TCP paths, which removes the slow-subscriber stall on its own.
+2. keep\_last on the socket and TCP paths, which removes the slow-subscriber stall on its own. **Done, Dec 21, 2026; see "Step 2 as built".**
 3. The strict ring, behind `QNNT_RING_THRESHOLD`, default 0 (off), for one release.
 4. The ring on by default once the failure tests are in; the board results are.
 5. keep\_last readers on the ring.
@@ -359,3 +359,61 @@ Reading in place removed the copy. A wrapper over a *buffered* socket reader als
 
 **Not yet.** Skips have no event or API, since nothing produces one before step 2. `qnnt-perf` still counts misses from a field in the payload, not from the transport's numbers. The 200 ms wait isn't configurable (the open question stands). An old subscriber over the Unix socket isn't tested on its own: it goes through the same accept code as over TCP.
 
+
+### Step 2 as built
+
+Done, Dec 21, 2026: `keep_last(n)` on the socket and TCP paths, publishers that never block, and the refusal between them. As in step 1, it lives in the library's accept and read loops, so every binding and tool gets it.
+
+- **Configuration is by topic glob, not by call.** `QNNT_KEEP_LAST="camera/**=1 lidar/*=4"` makes subscriptions to matching topics ask for `keep_last(n)`, `n` defaulting to 1. `QNNT_NEVER_BLOCK="sensors/**"` makes publishers of matching topics never block. The setters are `setKeepLast`/`setNeverBlock` in Zig, `qnnt_set_keep_last`/`qnnt_set_never_block` in C, `setKeepLast`/`setNeverBlock` in Qt, and `keep_last=`/`never_block=` on Python's `Node`. All of them follow the pre-start pattern: refused once the node runs, and a malformed rule is refused whole. This departs from "Configuration and API", which put `block` and `delivery` on each publish and subscribe call. A glob setting needed no new call in any binding, and lets a deployment change delivery without a rebuild. A per-call argument can still be added on top. The first matching rule wins, and `*` spans `/`, as in every qnnt glob.
+- **The handshake carries the depth.** `hello delivery=keep_last keep=n`, and `welcome` echoes it. `n` must be 1–1024; outside that, `hello` is refused as unreadable.
+- **The publisher's decision:**
+  - A `keep_last` hello is served `keep_last(n)`.
+  - A strict hello on a never-block topic gets `refuse strict delivery on a topic whose publisher never blocks; subscribe with keep_last`.
+  - A subscriber that predates the handshake can't be told, so on a never-block topic it is served `keep_last(1)`, with a notice on stderr, rather than left able to stall a sensor. That is the one place a subscriber gets less than it asked for, and it can't have asked.
+  - `block=never` is added to the registration and the `sub` reply, so tools see it. It isn't federated: the handshake says the same thing on every connection.
+- **Delivery.** A `keep_last` subscriber stays in the topic's subscriber list, with a queue of at most `n` pending writes. `deliver` first sends what is waiting, then the new write.
+  - **Socket full:** a write that hasn't been sent yet is queued, and when the queue is full the oldest is dropped and counted.
+  - **Partly sent:** the rest is held and always finished, so the stream never tears.
+  - **Draining:** the same work happens on the publisher's call, since it holds the lock and the socket can't block. One sender thread per topic, started with its first `keep_last` subscriber, polls the sockets of subscribers with a backlog and drains them between publishes. It is woken through a pipe only when a backlog appears, not on every message.
+  - **Counting:** depth counts writes, as the header numbers do, so a coalesced batch is one item.
+- **Non-blocking needs the descriptor, not the flag.** macOS ignores `MSG_DONTWAIT` on `sendmsg`: a 1000-byte sendmsg loop on a full socketpair blocks (checked on Darwin 27). So a `keep_last` subscriber's descriptor is made `O_NONBLOCK` when it is accepted, and the flag stays for platforms that honor it. Strict subscribers keep blocking descriptors, and their path is unchanged.
+- **The subscriber.** The framed reader already counted gaps. On a `keep_last` stream a gap is expected, so it is reported, not printed:
+  - **`messages_skipped`** (event 7): `subscribers` carries the number skipped since the previous report. At most one a second per subscription, and a last one when the stream ends, so the reports add up to exactly what was dropped.
+  - **`subscription_refused`** (event 6): `peer` carries the publisher's reason. Emitted once per run of refusals; the subscription keeps retrying quietly at the probe interval, in case the publisher's setting changes.
+
+  Both events are in `qnnt.h`, the Python `EventKind` and Qt signals (`subscriptionRefused`, `messagesSkipped`). `publisher_connected` is now emitted only once the handshake succeeds, so a refused subscription never looks connected.
+
+**Cost and behaviour.** node-3 → node-4 over the Unix socket, ReleaseFast, on the Mac (M4 Pro), 21 Dec 2026; median of node-4's one-second reports, two rounds. Unpaced publisher, frames per second received:
+
+| Payload | Step 1, strict | Step 2, strict | Step 2, `keep_last(1)` |
+| --- | --- | --- | --- |
+| 64 B | 11.8 M | 11.5–11.6 M | 9.0 M |
+| 1 KiB | 2.10–2.19 M | 2.15–2.16 M | 2.10–2.13 M |
+| 16 KiB | 164–176 k | 170–173 k | 162 k |
+| 256 KiB | 12.6–13.3 k | 13.1–13.2 k | 11.6 k |
+
+- **Strict is unchanged:** within noise of step 1 at every size.
+- **`keep_last` against an unpaced publisher** is a different measure: the publisher no longer waits, so it outruns the reader and the reader skips. At 64 B the reader gets about 78% of the strict rate. A publisher that never sleeps keeps retrying sends on a full socket, where a strict one would sleep. My unverified guess is that those retries compete with the reader for the socket. At 1 KiB and up it is within 1–12% of strict.
+- **Paced below the reader's capacity, `keep_last` costs nothing:** 64 B at 100 kHz, 16 KiB at 10 kHz, 256 KiB at 1 kHz and 1 MiB at 30 fps all delivered every frame (0 gaps), at the same rate and latency as strict.
+- **Two first versions fell short:**
+  - **Sender thread only:** the backlog was drained by the sender thread alone. An unpaced publisher holds the subscriber lock nearly all the time, so the thread starved, and at 256 KiB the reader got 1.4 k frames/s against 13 k strict. Draining on the publisher's own call brought it to 11 k.
+  - **A wake per message:** with that cost a pipe write and a lock contest each; 1 KiB went from 1.95 M to 2.1 M once only a new backlog woke the thread.
+
+**Tests.**
+- **Rules:** globs, depths, first match, malformed rules refused whole.
+- **A stalled raw `keep_last(1)` subscriber over TCP**, beside a strict raw subscriber drained on its own thread. A 400 × 48 KiB burst finishes without waiting for the stalled one. The strict one gets all 400 in order. The stalled one, drained afterwards, has intact items (kind, length, every body byte), received + gaps = 400, and ends on the newest. The messages are 48 KiB because on Darwin a non-blocking stream send below the 2 KiB low-water mark is all or nothing, so 1000-byte messages never tested the finished partial write.
+- **A slow library subscriber with `QNNT_KEEP_LAST=…=2`** gets two bursts 300 ms apart, the second inside the one-second report spacing. Received + `messages_skipped` totals = 3000 exactly.
+- **On a never-block topic:** a strict library subscriber is refused, gets one `subscription_refused` naming `keep_last` across several retries, and isn't counted. A raw `keep_last` one is accepted, and `block=never` is in the `sub` reply.
+- **A subscriber that predates the handshake** cannot stall a never-block publisher.
+- **Four mutations are caught:**
+  - a queue that never drops;
+  - a partly sent write abandoned rather than finished (the 48 KiB messages are what catch it);
+  - the end-of-stream skip report dropped (the second burst is what catches it);
+  - refusal turned off.
+
+**Not yet.**
+- `qnnt-perf` doesn't show delivery mode or skips.
+- `subs` doesn't mark `keep_last` subscribers.
+- The sender thread polls at most 64 backlogged subscribers per pass; more are served by the publisher's own calls and later passes.
+- The MCU core neither speaks version 2 nor refuses.
+- The 64 B unpaced gap above is unexplained beyond a guess, and unmeasured on the i.MX.

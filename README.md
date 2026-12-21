@@ -260,6 +260,8 @@ All optional, all read by `configureFromEnvironment()` — an explicit call, nev
 | `QNNT_LOCAL_SOCKETS` | `1` (default) or `0` — same-host traffic over Unix sockets, remote over TCP |
 | `QNNT_SOCKET_DIR` | Where those sockets go (default `/tmp/qnnt-<uid>`, created `0700`) |
 | `QNNT_COALESCE` | `1` (default) or `0` — a scheduled publisher writes its small messages up to 32 at a time, flushed before it sleeps |
+| `QNNT_KEEP_LAST` | `"glob[=n] ..."` — subscriptions to matching topics take only the newest `n` (default 1) when they fall behind, instead of slowing the publisher; skips arrive as `messages_skipped` events |
+| `QNNT_NEVER_BLOCK` | `"glob ..."` — publishers of matching topics never wait for a subscriber, and refuse strict ones (`subscription_refused`) |
 
 ## Network topologies
 
