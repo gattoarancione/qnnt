@@ -3632,3 +3632,214 @@ test "a holder waiting for credit keeps its lease, and one that closes frees the
     defer raw.conn.close(lib.io);
     try testing.expect(raw.answer == .welcome);
 }
+
+// -- keep_last receivers (phase 3) -------------------------------------------------------
+
+/// A `keep_last` receiver's checker: indices only ever increase (a skip is allowed, going
+/// back or repeating is not), and every payload byte is as sent.
+const LossyCheck = struct {
+    got: std.atomic.Value(u64) = .init(0),
+    bad: std.atomic.Value(u64) = .init(0),
+    last: std.atomic.Value(u64) = .init(0),
+    first: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    open: std.atomic.Value(bool) = .init(true),
+    next: u64 = 0,
+
+    fn handler(_: []const u8, frame: told.Frame, _: *const qnnt.TransmitterInfo, context: ?*anyopaque) void {
+        const self: *LossyCheck = @ptrCast(@alignCast(context.?));
+        while (!self.open.load(.acquire)) qnnt.sleepMs(1);
+        const b = frame.asBuffer() catch {
+            _ = self.bad.fetchAdd(1, .monotonic);
+            return;
+        };
+        const index = std.mem.readInt(u64, b[0..8], .little);
+        if (index < self.next) _ = self.bad.fetchAdd(1, .monotonic);
+        self.next = index + 1;
+        for (b[8..]) |byte| if (byte != @as(u8, @truncate(index))) {
+            _ = self.bad.fetchAdd(1, .monotonic);
+            break;
+        };
+        if (self.first.load(.monotonic) == std.math.maxInt(u64)) self.first.store(index, .monotonic);
+        self.last.store(index, .monotonic);
+        _ = self.got.fetchAdd(1, .release);
+    }
+
+    fn waitLast(self: *LossyCheck, index: u64, ms: usize) bool {
+        var waited: usize = 0;
+        while (self.got.load(.acquire) == 0 or self.last.load(.monotonic) != index) : (waited += 10) {
+            if (waited >= ms) return false;
+            qnnt.sleepMs(10);
+        }
+        return true;
+    }
+};
+
+/// Sums what `messages_skipped` reports for one name, and passes every event to EventLog.
+const SkipLog = struct {
+    var total = std.atomic.Value(u64).init(0);
+    var name_buf: [64]u8 = undefined;
+    var name_len: usize = 0;
+
+    fn watch(name: []const u8) void {
+        @memcpy(name_buf[0..name.len], name);
+        name_len = name.len;
+        total.store(0, .monotonic);
+        EventLog.reset();
+    }
+
+    fn record(event: qnnt.Event, topic: []const u8, peer: []const u8, n: usize, ctx: ?*anyopaque) void {
+        EventLog.record(event, topic, peer, n, ctx);
+        if (event == .messages_skipped and std.mem.eql(u8, topic, name_buf[0..name_len])) _ = total.fetchAdd(n, .release);
+    }
+
+    fn waitTotal(want: u64, ms: usize) bool {
+        var waited: usize = 0;
+        while (total.load(.acquire) < want) : (waited += 10) {
+            if (waited >= ms) return false;
+            qnnt.sleepMs(10);
+        }
+        return true;
+    }
+};
+
+test "a keep_last receiver gets the newest value: the transmitter never waits, and both count what was skipped" {
+    try startNode();
+    defer qnnt.deinit();
+    const name = "test/rx/setpoint";
+    SkipLog.watch(name);
+    qnnt.setEventHandler(SkipLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    var check: LossyCheck = .{};
+    check.open.store(false, .release);
+    defer check.open.store(true, .release);
+    try testing.expect(qnnt.addReceiver(name, .{ .delivery = .keep_last, .keep = 1, .credit = 1 }, &LossyCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var buf: [512]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try qnnt.registryCommand("rx-find " ++ name, &buf), "delivery=keep_last") != null);
+
+    // The transmitter states nothing and follows the receiver.
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+    try waitConnected(tx, 3000);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const t0 = qnnt.nowMicros();
+    // The handler holds the first, so there is no credit for the rest: a strict transmit
+    // would wait out its timeout on the second.
+    for (0..100) |i| try tx.transmit(try encodeIndexed(&out, i, 200), 5000);
+    try testing.expect(qnnt.nowMicros() - t0 < 1_000_000);
+    try testing.expectEqual(@as(u64, 98), tx.dropped());
+
+    // Released, the receiver gets the newest, sent by the transmitter's own thread when
+    // credit comes back: nobody calls transmit again.
+    check.open.store(true, .release);
+    try testing.expect(check.waitLast(99, 3000));
+    try testing.expectEqual(@as(u64, 2), check.got.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), check.first.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    try testing.expect(SkipLog.waitTotal(98, 3000));
+}
+
+test "keep_last with room for several: what arrives and what was skipped add up to what was sent" {
+    try startNode();
+    defer qnnt.deinit();
+    const name = "test/rx/keep4";
+    SkipLog.watch(name);
+    qnnt.setEventHandler(SkipLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    var check: LossyCheck = .{};
+    check.open.store(false, .release);
+    defer check.open.store(true, .release);
+    try testing.expect(qnnt.addReceiver(name, .{ .delivery = .keep_last, .keep = 4, .credit = 2 }, &LossyCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+    try waitConnected(tx, 3000);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for (0..50) |i| try tx.transmit(try encodeIndexed(&out, i, 200), 5000);
+    check.open.store(true, .release);
+    try testing.expect(check.waitLast(49, 3000));
+    const got = check.got.load(.acquire);
+    try testing.expect(SkipLog.waitTotal(50 - got, 3000));
+    try testing.expectEqual(@as(u64, 50), got + SkipLog.total.load(.acquire));
+    try testing.expectEqual(tx.dropped(), SkipLog.total.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+}
+
+test "a transmitter that insists on the other delivery is refused; one held before a receiver exists is sent when one does" {
+    try startNode();
+    defer qnnt.deinit();
+    SkipLog.watch("test/rx/held");
+    qnnt.setEventHandler(SkipLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    var strict_check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver("test/rx/strict-only", .{}, &RxCheck.handler, &strict_check));
+    var lossy_check: LossyCheck = .{};
+    try testing.expect(qnnt.addReceiver("test/rx/lossy-only", .{ .delivery = .keep_last }, &LossyCheck.handler, &lossy_check));
+    try waitForReceiver("test/rx/strict-only", 3000);
+    try waitForReceiver("test/rx/lossy-only", 3000);
+    {
+        const tx = qnnt.openTransmitter("test/rx/strict-only", .{ .delivery = .keep_last }).?;
+        defer tx.close();
+        var waited: usize = 0;
+        while (!EventLog.seen(.transmit_refused, "test/rx/strict-only") and waited < 3000) : (waited += 10) qnnt.sleepMs(10);
+        try testing.expect(EventLog.seen(.transmit_refused, "test/rx/strict-only"));
+    }
+    {
+        const tx = qnnt.openTransmitter("test/rx/lossy-only", .{ .delivery = .strict }).?;
+        defer tx.close();
+        try testing.expectError(error.TimedOut, tx.transmit(try encodeIndexed(&out, 0, 100), 500));
+        try testing.expect(EventLog.seen(.transmit_refused, "test/rx/lossy-only"));
+    }
+
+    // Asking for keep_last before there is a receiver: transmit holds the newest and
+    // returns, and the receiver that appears later gets it.
+    const tx = qnnt.openTransmitter("test/rx/held", .{ .delivery = .keep_last }).?;
+    defer tx.close();
+    for (0..10) |i| try tx.transmit(try encodeIndexed(&out, i, 100), 0);
+    try testing.expectEqual(@as(u64, 9), tx.dropped());
+    var held_check: LossyCheck = .{};
+    try testing.expect(qnnt.addReceiver("test/rx/held", .{ .delivery = .keep_last }, &LossyCheck.handler, &held_check));
+    try testing.expect(held_check.waitLast(9, 6000));
+    try testing.expectEqual(@as(u64, 1), held_check.got.load(.acquire));
+}
+
+test "a keep_last receiver counts a gap, and drops a transmitter whose numbers go back" {
+    try startNode();
+    defer qnnt.deinit();
+    const name = "test/rx/gaps";
+    SkipLog.watch(name);
+    qnnt.setEventHandler(SkipLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    var check: LossyCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{ .delivery = .keep_last, .keep = 2 }, &LossyCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var line_buf: [wire.max_line]u8 = undefined;
+    var answer_buf: [wire.max_line]u8 = undefined;
+    const raw = try rawTransmitter(try receiverEndpoint(name), (wire.Transmit{ .name = name }).format(&line_buf).?, &answer_buf);
+    defer raw.conn.close(lib.io);
+    try testing.expectEqual(wire.Delivery.keep_last, raw.answer.welcome.delivery);
+    try testing.expectEqual(@as(u16, 2), raw.answer.welcome.keep);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var w = raw.conn.writer(lib.io, &.{});
+    // 5 first, whatever it is; then 9, three skipped; then 7, which goes back.
+    for ([_]u64{ 5, 9, 7 }, 0..) |seq, i| {
+        const frame = try encodeIndexed(&out, i, 100);
+        const h = (wire.Header{ .len = @intCast(frame.len), .seq = seq }).encode();
+        try w.interface.writeAll(&h);
+        try w.interface.writeAll(frame);
+    }
+    try testing.expect(closedByPeer(raw.conn, 3000));
+    try testing.expectEqual(@as(u64, 2), check.got.load(.acquire));
+    try testing.expect(SkipLog.waitTotal(3, 2000));
+    try testing.expectEqual(@as(u64, 3), SkipLog.total.load(.acquire));
+}

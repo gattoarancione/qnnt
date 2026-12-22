@@ -135,7 +135,7 @@ zig build cat -- test/topic-a   # read it
 - **Callback or queue** delivery; the queue is what the managed-runtime bindings use
 - **Per-topic teardown** — `removePublisher` / `removeSubscriber` stop one topic, node stays up
 - **Request/reply** — `addResponder` + `request`, with a non-blocking `requestBegin` that returns a ticket
-- **Receive/transmit** (Zig only so far) — `addReceiver` + `openTransmitter`: many transmitters push TOLD frames to one receiver, paced by the credit it grants, served in turn; or `exclusive`: one holder at a time, higher priority takes over, and silence past a lease raises `lease_expired`
+- **Receive/transmit** (Zig only so far) — `addReceiver` + `openTransmitter`: many transmitters push TOLD frames to one receiver, paced by the credit it grants, served in turn; or `exclusive`: one holder at a time, higher priority takes over, and silence past a lease raises `lease_expired`; `keep_last` receivers never make a transmitter wait and get the newest values, with skips counted on both sides
 - **Events**: subscriber connected/disconnected, publisher connected/disconnected/stale/resumed, transmitter and receiver attached/detached
 - **Federation** across hosts, any topology, with observed-address substitution
 - **Registry failover** with a warm directory mirror

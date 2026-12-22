@@ -280,14 +280,17 @@ pub const Transmit = struct {
     /// Empty when the transmitter states none, which any receiver accepts.
     schema: []const u8 = "",
     priority: u8 = 0,
-    delivery: Delivery = .strict,
+    /// What the transmitter insists on, if anything: a receiver declaring the other is a
+    /// refusal. Null, written as no `delivery` at all, follows the receiver, whose welcome
+    /// says which it is.
+    delivery: ?Delivery = null,
     keep: u16 = 1,
 
     /// The line, newline included, or null if it would not fit in `max_line`.
     pub fn format(t: Transmit, buf: []u8) ?[]const u8 {
         var w: std.Io.Writer = .fixed(buf[0..@min(buf.len, max_line)]);
-        w.print("QNNT/{d} transmit {s} framing={s} priority={d} delivery={t}", .{ version, t.name, t.framing, t.priority, t.delivery }) catch return null;
-        if (t.delivery == .keep_last) w.print(" keep={d}", .{t.keep}) catch return null;
+        w.print("QNNT/{d} transmit {s} framing={s} priority={d}", .{ version, t.name, t.framing, t.priority }) catch return null;
+        if (t.delivery) |d| w.print(" delivery={t}", .{d}) catch return null;
         if (t.schema.len != 0) w.print(" schema={s}", .{t.schema}) catch return null;
         w.writeByte('\n') catch return null;
         return w.buffered();
@@ -396,21 +399,22 @@ test "a ring offer round trips" {
 test "a transmit line round-trips, and is neither a hello nor taken for one" {
     var buf: [max_line]u8 = undefined;
     const line = (Transmit{ .name = "arm/targets", .schema = "arm/2", .priority = 7 }).format(&buf).?;
-    try testing.expectEqualStrings("QNNT/2 transmit arm/targets framing=told priority=7 delivery=strict schema=arm/2\n", line);
+    try testing.expectEqualStrings("QNNT/2 transmit arm/targets framing=told priority=7 schema=arm/2\n", line);
     const t = Transmit.parse(line).?;
     try testing.expectEqualStrings("arm/targets", t.name);
     try testing.expectEqualStrings("told", t.framing);
     try testing.expectEqualStrings("arm/2", t.schema);
     try testing.expectEqual(@as(u8, 7), t.priority);
-    try testing.expectEqual(Delivery.strict, t.delivery);
+    try testing.expectEqual(@as(?Delivery, null), t.delivery);
     try testing.expect(Hello.parse(line) == null);
     try testing.expect(Transmit.parse("QNNT/2 hello delivery=strict ring=0\n") == null);
     try testing.expect(isHandshakeLine(line));
 
-    const lossy = Transmit.parse((Transmit{ .name = "x", .delivery = .keep_last, .keep = 3 }).format(&buf).?).?;
-    try testing.expectEqual(Delivery.keep_last, lossy.delivery);
-    try testing.expectEqual(@as(u16, 3), lossy.keep);
+    const lossy = Transmit.parse((Transmit{ .name = "x", .delivery = .keep_last }).format(&buf).?).?;
+    try testing.expectEqual(@as(?Delivery, .keep_last), lossy.delivery);
     try testing.expectEqualStrings("", lossy.schema);
+    try testing.expectEqual(@as(?Delivery, .strict), Transmit.parse("QNNT/2 transmit x delivery=strict\n").?.delivery);
+    try testing.expect(Transmit.parse("QNNT/2 transmit x delivery=sometimes\n") == null);
 
     // A name is required, and a key in its place is not one.
     try testing.expect(Transmit.parse("QNNT/2 transmit\n") == null);

@@ -1,8 +1,8 @@
 # Receive/transmit: a receiver-paced counterpart to pub/sub
 
 Design proposal, 2026-11-27, revised 2026-12-22 against what adaptive-local-transport steps
-1 to 3 built. Status: phases 1 and 2 built (2026-12-22, Zig only); see "Phase 1 as built"
-and "Phase 2 as built". Phases 3 to 5 are not started.
+1 to 3 built. Status: phases 1 to 3 built (2026-12-22, Zig only); see "Phase 1 as built",
+"Phase 2 as built" and "Phase 3 as built". Phases 4 and 5 are not started.
 
 ## Changes in this revision
 
@@ -184,8 +184,12 @@ kinds are new.
 The transmitter speaks first, as a subscriber does, with a line of its own verb:
 
 ```
-QNNT/2 transmit arm/joint-targets framing=told schema=arm.targets/2 priority=10 delivery=keep_last keep=1
+QNNT/2 transmit arm/joint-targets framing=told schema=arm.targets/2 priority=10 delivery=keep_last
 ```
+
+`delivery` is optional (phase 3): left out, the transmitter takes whatever the receiver
+declares, which its welcome then states. `keep` is the receiver's alone, and comes in the
+welcome.
 
 The receiver answers with the marker byte 0xFF, as a publisher does:
 
@@ -445,7 +449,7 @@ unused until phase 2.
 
 **Departures from the design above.**
 - **The schema refusal** is in phase 1, not phase 3: the handshake already carried it.
-- **A transmitter asking for `keep_last`** is refused with `delivery` until phase 3.
+- **A transmitter asking for `keep_last`** is refused with `delivery` until phase 3 (since built: see "Phase 3 as built").
 - **A silent connection** is closed after 2 s, not 200 ms (see "Why its own verb").
 - **`transmit` sends one message per item.** The receiver takes items of several messages, and
   a test sends one, but the transmitter does not coalesce yet.
@@ -488,7 +492,7 @@ the receiver's checker also checks each connection's numbers start at 1 with no 
 
 **Not yet.**
 - Bindings, `qnnt.h`'s event values, queued receivers, and the tools (phase 4).
-- Exclusive mode and leases (phase 2, since built); `keep_last` (phase 3).
+- Exclusive mode and leases (phase 2, since built); `keep_last` (phase 3, since built).
 - Federation end to end, and the i.MX run (phase 5).
 - A transmitter that coalesces several messages into one item.
 - Any measurement of throughput or latency.
@@ -556,6 +560,85 @@ Done, Dec 22, 2026: exclusive receivers, leases, heartbeats and priority takeove
 - An event on the receiver when one transmitter takes over from another: it sees
   `transmitter_detached` and `transmitter_attached`, and the printed line.
 - Lease timing measured on the i.MX (phase 5).
+
+## Phase 3 as built
+
+Done, Dec 22, 2026: `keep_last` delivery.
+
+**Who decides.**
+- The receiver declares `delivery` and `keep`. Both go into its contract and its welcome.
+- A transmitter's `delivery` option defaults to null, meaning "follow the receiver".
+  - Naming one makes it a requirement: `strict` means "never drop my messages", and
+    `keep_last` means "never make me wait".
+  - A receiver that declares the other one refuses the transmitter with `delivery`, and
+    the reason names both modes.
+- This replaces phase 1's handshake, which always sent `delivery=strict`. A missing field is
+  now the way to say "follow".
+
+**API.**
+- `ReceiverOptions` gains `delivery` and `keep` (1 to 1024).
+- `TransmitterOptions` gains `delivery: ?Delivery`.
+- `Transmitter` gains `dropped()`.
+- `TransmitError` gains `OutOfMemory`, for when a held copy cannot be allocated.
+- `Delivery` is exported.
+
+**Sending.**
+- **`transmit` and `tryTransmit` never wait.** `transmit`'s timeout is not used. A message is
+  written at once if there is credit and nothing is held. Otherwise it is copied and held
+  with the newest `keep`, and the oldest beyond that are dropped and counted.
+- **The transmitter's own thread sends held messages** when credit arrives, so the newest
+  setpoint goes out without another `transmit` call.
+- **On a reconnect:**
+  - to a `keep_last` receiver, the newest `keep` held messages go;
+  - to a strict one, held messages are dropped, since a strict receiver numbers from 1.
+- **A transmitter opened before any receiver exists** holds what it is given, and the first
+  receiver gets the newest.
+- **A held message over a new receiver's `max`** is dropped and counted.
+- A `strict` wait that finds the receiver is `keep_last` once connected hands the message to
+  the `keep_last` path, on the next pass round its loop.
+
+**Numbering and gaps.**
+- A `keep_last` transmitter numbers each message when `transmit` is called, so a dropped one
+  leaves a gap.
+- The number is never reset, not even on a reconnect. The receiver therefore accepts any
+  first number, and after that any number higher than the last.
+- A number that goes back, or is 0, is a violation, and the transmitter is dropped.
+- Gaps are added up per transmitter. The receiver emits `messages_skipped`, with the
+  transmitter as `peer`, at most once a second, and once more as the transmitter leaves.
+- Messages dropped while no receiver was connected are counted only by `dropped()`, not by
+  any receiver.
+
+**Tests.**
+- **A stuck receiver** (credit 1, the handler held):
+  - 100 `transmit` calls return in under 1 s, with `dropped() == 98`;
+  - once released, the handler gets message 0 and message 99, and nothing else;
+  - `messages_skipped` adds up to 98.
+- **`keep = 4`, credit 2:** of 50 sent, delivered plus skipped is exactly 50, and the
+  receiver's skip count equals the transmitter's `dropped()`.
+- **Refusals both ways:** `keep_last` to a strict receiver, and `strict` to a `keep_last` one.
+  A transmitter holding 10 messages before the receiver exists has the newest delivered once
+  the receiver appears.
+- **On the wire,** a hand-played transmitter sends numbers 5, 9, 7: 5 is accepted as a first
+  number, 9 counts a gap of 3, and 7 gets the transmitter dropped.
+
+**Results.**
+- macOS: 437 tests pass. Linux, in the container: 272.
+- **Mutations:** six were each caught by at least one test:
+  - the receiver checking numbers as strict;
+  - the transmitter never dropping;
+  - no flush when credit arrives;
+  - gaps not counted;
+  - no delivery refusal;
+  - numbers allowed to go back.
+
+  The last one first crashed the test instead of failing it: the gap subtraction
+  underflowed. That subtraction is now saturating.
+
+**Not yet.**
+- Bindings (phase 4).
+- A transmitter-side event for drops: `dropped()` is polled.
+- Coalescing several held messages into one item. Each goes out in its own write, which
+  costs little at the small `keep` a setpoint uses.
 
 ## Open questions
 
