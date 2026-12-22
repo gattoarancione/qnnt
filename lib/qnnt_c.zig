@@ -68,9 +68,12 @@ fn retainTopic(topic: ?[*]const u8, topic_len: usize) ?[]const u8 {
 //
 // Unguarded, like `poll_scratch` and `event_box` below: these are control-plane calls made
 // from the caller's own thread, never from a library worker.
+/// Which kind of node object a box belongs to: names are separate namespaces per kind.
+const Side = enum { publisher, subscriber, receiver };
+
 const OwnedBox = struct {
     topic: []const u8, // owned
-    publisher: bool,
+    side: Side,
     box: *anyopaque,
     release: *const fn (*anyopaque) void,
 };
@@ -94,7 +97,7 @@ fn releaseSourceBox(p: *anyopaque) void {
 fn keepBox(
     started: bool,
     topic: []const u8,
-    publisher: bool,
+    side: Side,
     box: *anyopaque,
     release: *const fn (*anyopaque) void,
 ) Status {
@@ -105,7 +108,7 @@ fn keepBox(
     const name = allocator.dupe(u8, topic) catch return .ok; // started; just untracked
     owned_boxes.append(allocator, .{
         .topic = name,
-        .publisher = publisher,
+        .side = side,
         .box = box,
         .release = release,
     }) catch {
@@ -115,11 +118,11 @@ fn keepBox(
 }
 
 /// Free whatever the topic's direct subscriptions or publisher allocated here.
-fn releaseBoxes(topic: []const u8, publisher: bool) void {
+fn releaseBoxes(topic: []const u8, side: Side) void {
     var i: usize = 0;
     while (i < owned_boxes.items.len) {
         const entry = owned_boxes.items[i];
-        if (entry.publisher == publisher and std.mem.eql(u8, entry.topic, topic)) {
+        if (entry.side == side and std.mem.eql(u8, entry.topic, topic)) {
             entry.release(entry.box);
             allocator.free(entry.topic);
             _ = owned_boxes.swapRemove(i);
@@ -402,7 +405,7 @@ export fn qnnt_publisher_start(
         const box = allocator.create(SourceBox) catch return .failed;
         box.* = .{ .callback = callback, .user = user };
         const started = qnnt.publisherRun(name, sourceTrampoline, period_us, box);
-        return keepBox(started, name, true, box, releaseSourceBox);
+        return keepBox(started, name, .publisher, box, releaseSourceBox);
     }
 
     if (period_us != 0) return .invalid_period;
@@ -455,7 +458,7 @@ export fn qnnt_subscribe(
     const box = allocator.create(MessageBox) catch return .failed;
     box.* = .{ .callback = cb, .user = user };
     const started = qnnt.subscribeRun(name, messageTrampoline, box);
-    return keepBox(started, name, false, box, releaseMessageBox);
+    return keepBox(started, name, .subscriber, box, releaseMessageBox);
 }
 
 /// `qnnt_subscribe` over a glob: every topic matching `pattern` now, and every one that
@@ -520,7 +523,7 @@ export fn qnnt_subscribe_frames(
     const box = allocator.create(FrameBox) catch return .failed;
     box.* = .{ .callback = cb, .user = user };
     const started = qnnt.subscribeFramesRun(name, frameTrampoline, box);
-    return keepBox(started, name, false, box, releaseFrameBox);
+    return keepBox(started, name, .subscriber, box, releaseFrameBox);
 }
 
 /// `qnnt_subscribe_frames` over a glob. See `qnnt_subscribe_pattern`.
@@ -589,7 +592,7 @@ export fn qnnt_remove_publisher(topic: ?[*]const u8, topic_len: usize) callconv(
     const name = topicSlice(topic, topic_len) orelse return .invalid_argument;
     if (!qnnt.removePublisher(name)) return .failed;
     // After the join, so nothing can be calling through the box as it is freed.
-    releaseBoxes(name, true);
+    releaseBoxes(name, .publisher);
     return .ok;
 }
 
@@ -600,7 +603,7 @@ export fn qnnt_remove_publisher(topic: ?[*]const u8, topic_len: usize) callconv(
 export fn qnnt_remove_subscriber(topic: ?[*]const u8, topic_len: usize) callconv(.c) Status {
     const name = topicSlice(topic, topic_len) orelse return .invalid_argument;
     if (!qnnt.removeSubscriber(name)) return .failed;
-    releaseBoxes(name, false);
+    releaseBoxes(name, .subscriber);
     return .ok;
 }
 
@@ -744,7 +747,7 @@ export fn qnnt_add_responder(
     const box = allocator.create(ResponderBox) catch return .failed;
     box.* = .{ .callback = cb, .user = user };
     const started = qnnt.addResponderRun(name, responderTrampoline, box);
-    return keepBox(started, name, true, box, releaseResponderBox);
+    return keepBox(started, name, .publisher, box, releaseResponderBox);
 }
 
 /// Stop serving it: joins the responder's threads and drops its registration. QNNT_FAILED
@@ -752,7 +755,7 @@ export fn qnnt_add_responder(
 export fn qnnt_remove_responder(procedure: ?[*]const u8, procedure_len: usize) callconv(.c) Status {
     const name = topicSlice(procedure, procedure_len) orelse return .invalid_argument;
     if (!qnnt.removeResponder(name)) return .failed;
-    releaseBoxes(name, true);
+    releaseBoxes(name, .publisher);
     return .ok;
 }
 
@@ -1013,4 +1016,255 @@ export fn qnnt_poll_events(
 /// Events discarded because nothing drained the queue.
 export fn qnnt_events_dropped() callconv(.c) u64 {
     return qnnt.eventsDroppedFn();
+}
+
+// ---------------------------------------------------------------- receive / transmit
+//
+// See proposals/receive-transmit.md. Options cross as structs whose zero value is the
+// default, so a caller that clears one and sets what it needs keeps working as fields
+// are added at the end.
+
+/// Mirrors qnnt_delivery. `any` is strict for a receiver and "follow the receiver" for a
+/// transmitter.
+const CDelivery = enum(c_int) { any = 0, strict = 1, keep_last = 2, _ };
+
+/// Mirrors qnnt_receiver_mode.
+const CReceiverMode = enum(c_int) { shared = 0, exclusive = 1, _ };
+
+/// Mirrors qnnt_receiver_options.
+const CReceiverOptions = extern struct {
+    max_bytes: u32,
+    credit: u16,
+    keep: u16,
+    lease_ms: u32,
+    mode: CReceiverMode,
+    delivery: CDelivery,
+    schema: ?[*]const u8,
+    schema_len: usize,
+};
+
+/// Mirrors qnnt_transmitter_options.
+const CTransmitterOptions = extern struct {
+    schema: ?[*]const u8,
+    schema_len: usize,
+    priority: u8,
+    delivery: CDelivery,
+};
+
+/// Mirrors qnnt_transmitter_info.
+const CTransmitterInfo = extern struct {
+    id: u64,
+    seq: u64,
+    peer: [*]const u8,
+    peer_len: usize,
+    priority: u8,
+};
+
+/// Mirrors qnnt_transmit_status.
+const TransmitStatus = enum(c_int) {
+    ok = 0,
+    would_block = 1,
+    timed_out = 2,
+    not_a_frame = 3,
+    too_large = 4,
+    disconnected = 5,
+    closed = 6,
+    out_of_memory = 7,
+    invalid_argument = 8,
+};
+
+fn receiverOptions(opts: ?*const CReceiverOptions) ?qnnt.ReceiverOptions {
+    var o: qnnt.ReceiverOptions = .{};
+    const c = opts orelse return o;
+    o.max_bytes = c.max_bytes;
+    if (c.credit != 0) o.credit = c.credit;
+    if (c.keep != 0) o.keep = c.keep;
+    if (c.lease_ms != 0) o.lease_ms = c.lease_ms;
+    o.mode = switch (c.mode) {
+        .shared => .shared,
+        .exclusive => .exclusive,
+        _ => return null,
+    };
+    o.delivery = switch (c.delivery) {
+        .any, .strict => .strict,
+        .keep_last => .keep_last,
+        _ => return null,
+    };
+    if (c.schema_len != 0) o.schema = (c.schema orelse return null)[0..c.schema_len];
+    return o;
+}
+
+const ReceiverFn = *const fn (
+    name: [*]const u8,
+    name_len: usize,
+    frame: *const CFrame,
+    from: *const CTransmitterInfo,
+    user: ?*anyopaque,
+) callconv(.c) void;
+
+const ReceiverBox = struct {
+    callback: ReceiverFn,
+    user: ?*anyopaque,
+};
+
+fn releaseReceiverBox(p: *anyopaque) void {
+    allocator.destroy(@as(*ReceiverBox, @ptrCast(@alignCast(p))));
+}
+
+fn receiverTrampoline(name: []const u8, frame: qnnt.Told.Frame, from: *const qnnt.TransmitterInfo, context: ?*anyopaque) void {
+    const box: *const ReceiverBox = @ptrCast(@alignCast(context orelse return));
+    const c_frame: CFrame = .{
+        .type = @intFromEnum(frame.type),
+        .mod = frame.mod,
+        .ext_code = if (frame.ext_code) |code| @intCast(code) else -1,
+        .data = frame.data.ptr,
+        .data_len = frame.data.len,
+        .raw = frame.raw.ptr,
+        .raw_len = frame.raw.len,
+    };
+    const info: CTransmitterInfo = .{
+        .id = from.id,
+        .seq = from.seq,
+        .peer = if (from.peer.len == 0) "" else from.peer.ptr,
+        .peer_len = from.peer.len,
+        .priority = from.priority,
+    };
+    box.callback(name.ptr, name.len, &c_frame, &info, box.user);
+}
+
+/// Receive on `name` through `callback`, on the receiver's thread. `options` may be NULL.
+export fn qnnt_add_receiver(
+    name: ?[*]const u8,
+    name_len: usize,
+    options: ?*const CReceiverOptions,
+    callback: ?ReceiverFn,
+    user: ?*anyopaque,
+) callconv(.c) Status {
+    const n = topicSlice(name, name_len) orelse return .invalid_argument;
+    const cb = callback orelse return .invalid_argument;
+    const o = receiverOptions(options) orelse return .invalid_argument;
+    const box = allocator.create(ReceiverBox) catch return .failed;
+    box.* = .{ .callback = cb, .user = user };
+    const started = qnnt.addReceiverRun(n, o, receiverTrampoline, box);
+    return keepBox(started, n, .receiver, box, releaseReceiverBox);
+}
+
+/// Receive on `name` into the queue `qnnt_poll` drains. Never drops: a full queue holds the
+/// transmitters up instead.
+export fn qnnt_add_receiver_queue(
+    name: ?[*]const u8,
+    name_len: usize,
+    options: ?*const CReceiverOptions,
+) callconv(.c) Status {
+    const n = topicSlice(name, name_len) orelse return .invalid_argument;
+    const o = receiverOptions(options) orelse return .invalid_argument;
+    return if (qnnt.addReceiverQueueRun(n, o)) .ok else .failed;
+}
+
+export fn qnnt_remove_receiver(name: ?[*]const u8, name_len: usize) callconv(.c) Status {
+    const n = topicSlice(name, name_len) orelse return .invalid_argument;
+    if (!qnnt.removeReceiver(n)) return .failed;
+    releaseBoxes(n, .receiver);
+    return .ok;
+}
+
+/// NULL if the options are invalid or the transmitter could not be started.
+export fn qnnt_transmitter_open(
+    name: ?[*]const u8,
+    name_len: usize,
+    options: ?*const CTransmitterOptions,
+) callconv(.c) ?*qnnt.Transmitter {
+    const n = topicSlice(name, name_len) orelse return null;
+    var o: qnnt.TransmitterOptions = .{};
+    if (options) |c| {
+        o.priority = c.priority;
+        o.delivery = switch (c.delivery) {
+            .any => null,
+            .strict => .strict,
+            .keep_last => .keep_last,
+            _ => return null,
+        };
+        if (c.schema_len != 0) o.schema = (c.schema orelse return null)[0..c.schema_len];
+    }
+    return qnnt.openTransmitterRun(n, o);
+}
+
+export fn qnnt_transmit(
+    tx: ?*qnnt.Transmitter,
+    data: ?[*]const u8,
+    data_len: usize,
+    timeout_ms: u64,
+) callconv(.c) TransmitStatus {
+    const t = tx orelse return .invalid_argument;
+    const bytes = data orelse return .invalid_argument;
+    t.transmit(bytes[0..data_len], timeout_ms) catch |err| return switch (err) {
+        error.NotAFrame => .not_a_frame,
+        error.TooLarge => .too_large,
+        error.TimedOut => .timed_out,
+        error.Disconnected => .disconnected,
+        error.Closed => .closed,
+        error.OutOfMemory => .out_of_memory,
+    };
+    return .ok;
+}
+
+fn tryStatus(r: qnnt.TryTransmit) TransmitStatus {
+    return switch (r) {
+        .ok => .ok,
+        .would_block => .would_block,
+        .not_a_frame => .not_a_frame,
+        .too_large => .too_large,
+        .disconnected => .disconnected,
+        .closed => .closed,
+    };
+}
+
+export fn qnnt_try_transmit(tx: ?*qnnt.Transmitter, data: ?[*]const u8, data_len: usize) callconv(.c) TransmitStatus {
+    const t = tx orelse return .invalid_argument;
+    const bytes = data orelse return .invalid_argument;
+    return tryStatus(t.tryTransmit(bytes[0..data_len]));
+}
+
+export fn qnnt_transmitter_heartbeat(tx: ?*qnnt.Transmitter) callconv(.c) TransmitStatus {
+    const t = tx orelse return .invalid_argument;
+    return tryStatus(t.heartbeat());
+}
+
+export fn qnnt_transmitter_credit(tx: ?*qnnt.Transmitter) callconv(.c) u32 {
+    const t = tx orelse return 0;
+    return t.availableCredit();
+}
+
+export fn qnnt_transmitter_connected(tx: ?*qnnt.Transmitter) callconv(.c) bool {
+    const t = tx orelse return false;
+    return t.connected();
+}
+
+export fn qnnt_transmitter_lease(tx: ?*qnnt.Transmitter) callconv(.c) u32 {
+    const t = tx orelse return 0;
+    return t.lease();
+}
+
+export fn qnnt_transmitter_dropped(tx: ?*qnnt.Transmitter) callconv(.c) u64 {
+    const t = tx orelse return 0;
+    return t.dropped();
+}
+
+/// Waits out a call still inside `qnnt_transmit` on another thread; the handle is freed.
+export fn qnnt_transmitter_close(tx: ?*qnnt.Transmitter) callconv(.c) void {
+    if (tx) |t| t.close();
+}
+
+export fn qnnt_transmit_status_name(status: TransmitStatus) callconv(.c) [*:0]const u8 {
+    return switch (status) {
+        .ok => "ok",
+        .would_block => "would block",
+        .timed_out => "timed out",
+        .not_a_frame => "not a TOLD frame",
+        .too_large => "too large",
+        .disconnected => "disconnected",
+        .closed => "closed",
+        .out_of_memory => "out of memory",
+        .invalid_argument => "invalid argument",
+    };
 }

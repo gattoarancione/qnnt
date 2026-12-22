@@ -111,6 +111,32 @@ class RingStateC(C.Structure):
     ]
 
 
+class ReceiverOptionsC(C.Structure):
+    """Mirrors qnnt_receiver_options; zero fields are defaults."""
+
+    _fields_ = [
+        ("max_bytes", C.c_uint32),
+        ("credit", C.c_uint16),
+        ("keep", C.c_uint16),
+        ("lease_ms", C.c_uint32),
+        ("mode", C.c_int),
+        ("delivery", C.c_int),
+        ("schema", C.c_char_p),
+        ("schema_len", C.c_size_t),
+    ]
+
+
+class TransmitterOptionsC(C.Structure):
+    """Mirrors qnnt_transmitter_options."""
+
+    _fields_ = [
+        ("schema", C.c_char_p),
+        ("schema_len", C.c_size_t),
+        ("priority", C.c_uint8),
+        ("delivery", C.c_int),
+    ]
+
+
 def declare(lib: C.CDLL) -> C.CDLL:
     """Pin argtypes/restypes so ctypes converts rather than guessing.
 
@@ -216,5 +242,26 @@ def declare(lib: C.CDLL) -> C.CDLL:
     lib.qnnt_topic_matches.restype = C.c_bool
     lib.qnnt_poll.argtypes = [C.POINTER(Message), C.c_size_t, C.c_int32, C.POINTER(C.c_size_t)]
     lib.qnnt_poll.restype = C.c_int
+
+    # Receive / transmit. A transmitter is an opaque pointer, kept as c_void_p.
+    lib.qnnt_add_receiver_queue.argtypes = [C.c_char_p, C.c_size_t, C.POINTER(ReceiverOptionsC)]
+    lib.qnnt_add_receiver_queue.restype = C.c_int
+    lib.qnnt_remove_receiver.argtypes = [C.c_char_p, C.c_size_t]
+    lib.qnnt_remove_receiver.restype = C.c_int
+    lib.qnnt_transmitter_open.argtypes = [C.c_char_p, C.c_size_t, C.POINTER(TransmitterOptionsC)]
+    lib.qnnt_transmitter_open.restype = C.c_void_p
+    lib.qnnt_transmit.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t, C.c_uint64]
+    lib.qnnt_transmit.restype = C.c_int
+    lib.qnnt_try_transmit.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t]
+    lib.qnnt_try_transmit.restype = C.c_int
+    lib.qnnt_transmitter_heartbeat.argtypes = [C.c_void_p]
+    lib.qnnt_transmitter_heartbeat.restype = C.c_int
+    lib.qnnt_transmitter_credit.argtypes, lib.qnnt_transmitter_credit.restype = [C.c_void_p], C.c_uint32
+    lib.qnnt_transmitter_connected.argtypes, lib.qnnt_transmitter_connected.restype = [C.c_void_p], C.c_bool
+    lib.qnnt_transmitter_lease.argtypes, lib.qnnt_transmitter_lease.restype = [C.c_void_p], C.c_uint32
+    lib.qnnt_transmitter_dropped.argtypes, lib.qnnt_transmitter_dropped.restype = [C.c_void_p], C.c_uint64
+    lib.qnnt_transmitter_close.argtypes, lib.qnnt_transmitter_close.restype = [C.c_void_p], None
+    lib.qnnt_transmit_status_name.argtypes = [C.c_int]
+    lib.qnnt_transmit_status_name.restype = C.c_char_p
 
     return lib

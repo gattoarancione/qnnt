@@ -3843,3 +3843,115 @@ test "a keep_last receiver counts a gap, and drops a transmitter whose numbers g
     try testing.expect(SkipLog.waitTotal(3, 2000));
     try testing.expectEqual(@as(u64, 3), SkipLog.total.load(.acquire));
 }
+
+// -- queued receivers (phase 4) ----------------------------------------------------------
+
+test "a queued receiver drops nothing when its queue is full: the transmitters wait instead" {
+    try startNode();
+    defer qnnt.deinit();
+    try testing.expect(qnnt.reserveQueue(4));
+    const name = "test/rx/queued";
+    try testing.expect(qnnt.addReceiverQueue(name, .{ .credit = 8 }));
+    try waitForReceiver(name, 3000);
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+
+    const Sender = struct {
+        fn run(t: *qnnt.Transmitter, failed: *std.atomic.Value(bool)) void {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            for (0..200) |i| t.transmit(encodeIndexed(&out, i, 300) catch unreachable, 10_000) catch {
+                failed.store(true, .release);
+                return;
+            };
+        }
+    };
+    var failed = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, Sender.run, .{ tx, &failed });
+
+    var batch: [3]QueuedMessage = undefined;
+    var next: u64 = 0;
+    var waited: usize = 0;
+    while (next < 200 and waited < 10_000) {
+        // A slow drainer: two at a time, every few ms.
+        const got = qnnt.poll(batch[0..2], 50);
+        if (got.len == 0) waited += 50;
+        for (got) |m| {
+            try testing.expectEqualStrings(name, m.topic);
+            const frame = try told.decode(m.data);
+            const b = try frame.asBuffer();
+            try testing.expectEqual(next, std.mem.readInt(u64, b[0..8], .little));
+            next += 1;
+        }
+        qnnt.sleepMs(1);
+    }
+    thread.join();
+    try testing.expect(!failed.load(.acquire));
+    try testing.expectEqual(@as(u64, 200), next);
+    try testing.expectEqual(@as(u64, 0), qnnt.queueDropped());
+
+    // A receiver waiting for room still stops when asked.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for (0..10) |i| try tx.transmit(try encodeIndexed(&out, i, 100), 3000);
+    qnnt.sleepMs(100);
+    const t0 = qnnt.nowMicros();
+    try testing.expect(qnnt.removeReceiver(name));
+    try testing.expect(qnnt.nowMicros() - t0 < 2_000_000);
+}
+
+test "a transmitter that closes straight after its last transmit loses nothing" {
+    try startNode();
+    defer qnnt.deinit();
+    const name = "test/rx/close-tail";
+    var check: RxCheck = .{};
+    check.delay_us = 2000;
+    try testing.expect(qnnt.addReceiver(name, .{ .credit = 16 }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // A slow handler, so the last window is still buffered at the receiver when the
+    // transmitter closes.
+    for (0..5) |round| {
+        const tx = qnnt.openTransmitter(name, .{}).?;
+        for (0..40) |i| try tx.transmit(try encodeIndexed(&out, round * 40 + i, 200), 5000);
+        tx.close();
+    }
+    try testing.expect(check.waitFor(200, 10_000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+}
+
+test "a transmitter whose lease expired stays away until its caller is active again" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    const name = "test/rx/dormant";
+    var lease_count = std.atomic.Value(u64).init(0);
+    const Count = struct {
+        var counter: *std.atomic.Value(u64) = undefined;
+        fn record(event: qnnt.Event, topic: []const u8, peer: []const u8, n: usize, ctx: ?*anyopaque) void {
+            EventLog.record(event, topic, peer, n, ctx);
+            if (event == .lease_expired and std.mem.eql(u8, topic, "test/rx/dormant")) _ = counter.fetchAdd(1, .release);
+        }
+    };
+    Count.counter = &lease_count;
+    qnnt.setEventHandler(Count.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{ .mode = .exclusive, .lease_ms = 100 }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+    try tx.transmit(try encodeIndexed(&out, 0, 100), 3000);
+
+    // Silent for ten leases: it loses the input once, and does not come back for more.
+    qnnt.sleepMs(1000);
+    try testing.expectEqual(@as(u64, 1), lease_count.load(.acquire));
+    try testing.expect(!tx.connected());
+    // Active again: it reconnects, and the message goes.
+    try tx.transmit(try encodeIndexed(&out, 1, 100), 3000);
+    try testing.expect(check.waitFor(2, 3000));
+}

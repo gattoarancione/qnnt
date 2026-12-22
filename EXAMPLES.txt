@@ -1087,6 +1087,36 @@ which is the same code path a program written against the library gets. What `qn
 what `qnnt-cat` reads and what a program joins are one implementation, not three that agree
 by inspection.
 
+receivers: qnnt-ls --rx, qnnt-cat --transmit and --receive, qnnt-perf --transmit
+-------------------------------------------------------------------------------
+
+A receiver is the reverse of a topic: transmitters push to it, paced by the credit it grants
+(proposals/receive-transmit.md). The tools cover it from both ends:
+
+    ./zig-out/bin/qnnt-ls --rx                              receivers and what they accept
+    ./zig-out/bin/qnnt-cat --receive tool/rx                be one; what it is sent, to stdout
+    seq 1 1000 | ./zig-out/bin/qnnt-cat --transmit tool/rx  each line as a TOLD string
+    ./zig-out/bin/qnnt-cat --transmit --raw tool/rx < frames.bin    frames as they are
+    ./zig-out/bin/qnnt-perf --transmit tool/rx --size 256   throughput and credit stalls
+
+    tool/rx  framing=told max=16777216 credit=4 mode=shared delivery=strict local
+
+    tx      1.0s  tool/rx   84545 msgs   84544/s   23.13 MB/s   21122 stalls  89.8% waiting  max 382.70 ms  credit 3
+
+`qnnt-ls --rx` asks the registry about each listed name and keeps the receivers: the listing
+alone does not say what kind a name is. `local` means it can be reached over a Unix socket.
+
+`qnnt-cat --transmit` stops at the first message refused or timed out (`--timeout`, 5 s by
+default), and on the way out waits for the receiver to take what was sent. A receiver takes
+TOLD frames only, so a line goes as one TOLD string, and `--text` is refused.
+
+`qnnt-perf --transmit` measures by being a transmitter, since a receiver has one input and
+cannot be watched the way a topic is. Each frame is tried without waiting first; one that
+finds no credit is a stall, and how long it then waits is the receiver's pace showing through.
+Unpaced, a transmitter is always the faster side, so stalls are normal there: compare them
+against `--rate` at the rate the application really needs. Above, the first second's 383 ms
+is `qnnt-cat --receive`'s stdout not being read.
+
 --------------------------------------------------------------------------------
  13. Subscribing to a glob: bus-style topics
 --------------------------------------------------------------------------------

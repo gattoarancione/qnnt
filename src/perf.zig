@@ -4,6 +4,7 @@
 //!   qnnt-perf 'lidar/*' test/bench    only these
 //!   qnnt-perf --duration 10 test/x    ten seconds, then the summary
 //!   qnnt-perf test/x | awk ...        piped: tab-separated records on stdout instead
+//!   qnnt-perf --transmit arm/targets  push frames to a receiver: throughput and credit stalls
 //!
 //! Per topic and per interval: frames, frame rate (min / median / avg / max), frame size
 //! (min / avg / max), bandwidth, missed frames, sequence resets, reconnects, and what the
@@ -635,6 +636,15 @@ fn usage() void {
         \\  --tsv             tab-separated records on stdout, even at a terminal
         \\  --quiet           no notices on stderr
         \\
+        \\  --transmit <name> push frames to a receiver instead, and report what it sustains:
+        \\                    messages and bytes a second, and credit stalls -- sends that
+        \\                    found no credit, how long they waited, the longest wait.
+        \\  --size <bytes>    with --transmit, the payload of each frame (default 64)
+        \\  --rate <hz>       with --transmit, frames a second; 0, the default, is as fast
+        \\                    as credit allows
+        \\  --priority <n>    with --transmit, for an exclusive receiver
+        \\  --timeout <ms>    with --transmit, how long one send may wait (default 5000)
+        \\
         \\At a terminal: a live table on stderr, and a summary when it ends. Piped: one
         \\record per topic per interval on stdout, then one 'total' record per topic:
         \\
@@ -652,6 +662,142 @@ fn usage() void {
 
 const Mode = enum { auto, pretty, tsv };
 
+// -- --transmit ----------------------------------------------------------------------------
+//
+// A receiver cannot be watched the way a topic is: it has one input, and joining it would
+// be transmitting. So this side measures by being a transmitter. Every message is first
+// tried without waiting; one that finds no credit is a stall, and the time `transmit`
+// then waits is the receiver's pace showing through -- its handler, or a queue its
+// application drains too slowly. A receiver that keeps up shows none.
+
+const TxFigures = struct {
+    sent: u64 = 0,
+    bytes: u64 = 0,
+    stalls: u64 = 0,
+    stall_us: u64 = 0,
+    max_stall_us: u64 = 0,
+
+    fn merge(self: *TxFigures, other: TxFigures) void {
+        self.sent += other.sent;
+        self.bytes += other.bytes;
+        self.stalls += other.stalls;
+        self.stall_us += other.stall_us;
+        self.max_stall_us = @max(self.max_stall_us, other.max_stall_us);
+    }
+};
+
+const tx_tsv_header = "scope\telapsed_s\treceiver\tsent\tmsgs_per_s\tbytes_per_s\tstalls\tstall_s\tmax_stall_s\tcredit\tdropped\n";
+
+fn txReport(scope: []const u8, name: []const u8, elapsed_s: f64, span_us: u64, f: TxFigures, credit: u32, dropped: u64, tsv: bool) void {
+    const secs = @as(f64, @floatFromInt(@max(span_us, 1))) / 1e6;
+    const rate = @as(f64, @floatFromInt(f.sent)) / secs;
+    const bw = @as(f64, @floatFromInt(f.bytes)) / secs;
+    var buf: [512]u8 = undefined;
+    if (tsv) {
+        const line = std.fmt.bufPrint(&buf, "{s}\t{d:.3}\t{s}\t{d}\t{d:.1}\t{d:.0}\t{d}\t{d:.6}\t{d:.6}\t{d}\t{d}\n", .{
+            scope,                                              elapsed_s, name, f.sent, rate, bw, f.stalls,
+            @as(f64, @floatFromInt(f.stall_us)) / 1e6,          @as(f64, @floatFromInt(f.max_stall_us)) / 1e6,
+            credit,                                             dropped,
+        }) catch return;
+        stdout.write(line);
+        stdout.flush();
+        return;
+    }
+    const stalled_pct = 100.0 * @as(f64, @floatFromInt(f.stall_us)) / 1e6 / secs;
+    std.debug.print("{s:<6} {d:>8.1}s  {s}  {d:>9} msgs  {d:>10.0}/s  {d:>9.2} MB/s  {d:>7} stalls  {d:>5.1}% waiting  max {d:.2} ms  credit {d}{s}\n", .{
+        scope,                                              elapsed_s,  name, f.sent, rate, bw / 1e6, f.stalls, stalled_pct,
+        @as(f64, @floatFromInt(f.max_stall_us)) / 1000.0, credit,
+        if (dropped != 0) (std.fmt.bufPrint(&buf, "  dropped {d}", .{dropped}) catch "") else "",
+    });
+}
+
+fn runTransmit(name: []const u8, size: usize, rate_hz: f64, priority: u8, timeout_ms: u64, tsv: bool) void {
+    const tx = qnnt.openTransmitter(name, .{ .priority = priority }) orelse {
+        std.debug.print("qnnt-perf: cannot transmit to {s}\n", .{name});
+        return;
+    };
+    defer tx.close();
+
+    var waited: u64 = 0;
+    while (!tx.connected() and waited < 5000 and !qnnt.stopRequested()) : (waited += 10) qnnt.sleepMs(10);
+    if (!tx.connected()) {
+        std.debug.print("qnnt-perf: no receiver {s} after 5 s (qnnt-ls --rx lists them)\n", .{name});
+        return;
+    }
+
+    // {seq, pad}: the sequence lets a receiver check order, the pad sets the size.
+    const filler = allocator.alloc(u8, size) catch return;
+    defer allocator.free(filler);
+    @memset(filler, 0x5a);
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(allocator);
+
+    if (tsv) {
+        stdout.write(tx_tsv_header);
+        stdout.flush();
+    }
+    const period_us: u64 = if (rate_hz > 0) @intFromFloat(1e6 / rate_hz) else 0;
+    const start_us = monotonicUs();
+    var window_start_us = start_us;
+    var next_send_us = start_us;
+    var window: TxFigures = .{};
+    var total: TxFigures = .{};
+    var seq: u64 = 0;
+
+    while (!qnnt.stopRequested()) {
+        const now = monotonicUs();
+        const done = opt_duration_s != 0 and now - start_us >= opt_duration_s * 1_000_000;
+        if (done or now - window_start_us >= opt_interval_ms * 1000) {
+            total.merge(window);
+            txReport("tx", name, @as(f64, @floatFromInt(now - start_us)) / 1e6, now - window_start_us, window, tx.availableCredit(), tx.dropped(), tsv);
+            window = .{};
+            window_start_us = now;
+            if (done) break;
+        }
+        if (period_us != 0) {
+            if (now < next_send_us) {
+                qnnt.sleepUs(@min(next_send_us - now, 50_000));
+                continue;
+            }
+            next_send_us += period_us;
+        }
+
+        frame.clearRetainingCapacity();
+        var e = told.Encoder.init(allocator, &frame);
+        const obj = e.beginObject() catch return;
+        e.writeKey("seq") catch return;
+        e.writeUint(seq) catch return;
+        e.writeKey("pad") catch return;
+        e.writeBuffer(filler) catch return;
+        e.end(obj) catch return;
+
+        switch (tx.tryTransmit(frame.items)) {
+            .ok => {},
+            .would_block => {
+                const t0 = monotonicUs();
+                tx.transmit(frame.items, timeout_ms) catch |err| {
+                    std.debug.print("qnnt-perf: transmit to {s}: {t} after {d} ms\n", .{ name, err, (monotonicUs() - t0) / 1000 });
+                    break;
+                };
+                const dt = monotonicUs() - t0;
+                window.stalls += 1;
+                window.stall_us += dt;
+                window.max_stall_us = @max(window.max_stall_us, dt);
+            },
+            else => |r| {
+                std.debug.print("qnnt-perf: transmit to {s}: {t}\n", .{ name, r });
+                break;
+            },
+        }
+        window.sent += 1;
+        window.bytes += frame.items.len;
+        seq += 1;
+    }
+    total.merge(window);
+    const end = monotonicUs();
+    txReport("total", name, @as(f64, @floatFromInt(end - start_us)) / 1e6, end - start_us, total, tx.availableCredit(), tx.dropped(), tsv);
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
@@ -659,9 +805,25 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var patterns: [max_pattern][]const u8 = undefined;
     var pattern_count: usize = 0;
     var mode: Mode = .auto;
+    var transmit_to: ?[]const u8 = null;
+    var tx_size: usize = 64;
+    var tx_rate: f64 = 0;
+    var tx_priority: u8 = 0;
+    var tx_timeout_ms: u64 = 5000;
 
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--interval")) {
+        if (std.mem.eql(u8, arg, "--transmit")) {
+            transmit_to = args.next() orelse return usage();
+        } else if (std.mem.eql(u8, arg, "--size")) {
+            tx_size = std.fmt.parseInt(usize, args.next() orelse return usage(), 10) catch return usage();
+        } else if (std.mem.eql(u8, arg, "--rate")) {
+            tx_rate = std.fmt.parseFloat(f64, args.next() orelse return usage()) catch return usage();
+            if (!(tx_rate >= 0) or !std.math.isFinite(tx_rate)) return usage();
+        } else if (std.mem.eql(u8, arg, "--priority")) {
+            tx_priority = std.fmt.parseInt(u8, args.next() orelse return usage(), 10) catch return usage();
+        } else if (std.mem.eql(u8, arg, "--timeout")) {
+            tx_timeout_ms = std.fmt.parseInt(u64, args.next() orelse return usage(), 10) catch return usage();
+        } else if (std.mem.eql(u8, arg, "--interval")) {
             opt_interval_ms = std.fmt.parseInt(u64, args.next() orelse return usage(), 10) catch return usage();
             if (opt_interval_ms == 0) return usage();
         } else if (std.mem.eql(u8, arg, "--duration")) {
@@ -722,6 +884,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     qnnt.installSignalHandlers();
     qnnt.setEventHandler(onEvent, null);
     defer stdout.flush();
+
+    if (transmit_to) |name| {
+        runTransmit(name, tx_size, tx_rate, tx_priority, tx_timeout_ms, tsv);
+        return;
+    }
 
     subscribeAll(patterns[0..pattern_count]);
 

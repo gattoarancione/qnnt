@@ -28,6 +28,14 @@ struct RingFrame {
     TOLD_DEFINE_MAP(index, body)
 };
 constexpr int kRingFrames = 40;
+
+// Transmitted to qt/rx; the index checks order.
+struct Command {
+    quint64 index{};
+    QString text;
+    TOLD_DEFINE_MAP(index, text)
+};
+constexpr int kCommands = 200;
 constexpr int kRingBody = 64 * 1024;
 
 class Probe : public QObject {
@@ -38,8 +46,27 @@ public:
     bool struct_ok = false;
     int ring_seen = 0;
     int ring_bad = 0;
+    int commands_seen = 0;
+    int commands_bad = 0;
+    int lease_expired = 0;
+    int lease_lost = 0;
 
 public Q_SLOTS:
+    void onReceived(const QString& name, const QByteArray& frame) {
+        if (name != QLatin1String("qt/rx")) return; // the exclusive holder's one message
+        const Command c = qnnt::QnntNode::unpacked<Command>(frame);
+        if (name != QLatin1String("qt/rx") || c.index != static_cast<quint64>(commands_seen)
+            || c.text != QStringLiteral("move %1").arg(commands_seen)) {
+            ++commands_bad;
+        }
+        ++commands_seen;
+    }
+    void onLeaseExpired(const QString& name, const QString&) {
+        if (name == QLatin1String("qt/rx-exclusive")) ++lease_expired;
+    }
+    void onLeaseLost(const QString& name, const QString&) {
+        if (name == QLatin1String("qt/rx-exclusive")) ++lease_lost;
+    }
     void onMessage(const QString& topic, const QByteArray& data) {
         ++text_seen;
         if (text_seen == 1) qInfo() << "  text message on" << topic << ":" << data.trimmed();
@@ -78,6 +105,9 @@ int main(int argc, char** argv) {
     QObject::connect(node, &qnnt::QnntNode::messageAvailable, &probe, &Probe::onMessage);
     QObject::connect(node, &qnnt::QnntNode::frameAvailable, &probe, &Probe::onFrame);
     QObject::connect(node, &qnnt::QnntNode::errorOccurred, &probe, &Probe::onError);
+    QObject::connect(node, &qnnt::QnntNode::messageReceived, &probe, &Probe::onReceived);
+    QObject::connect(node, &qnnt::QnntNode::leaseExpired, &probe, &Probe::onLeaseExpired);
+    QObject::connect(node, &qnnt::QnntNode::leaseLost, &probe, &Probe::onLeaseLost);
 
     node->setRegistryPort(22450);
     // Small handler stacks, so the demo's registry connections are served on them.
@@ -113,6 +143,17 @@ int main(int argc, char** argv) {
     node->addSubscriber("qt/ring", qnnt::QnntNode::Delivery::Frames);
     bool ring_moved = false;
 
+    // Receive/transmit: a strict receiver with a small window, and an exclusive one.
+    qnnt::ReceiverOptions rx;
+    rx.credit = 4;
+    node->addReceiver("qt/rx", rx);
+    qnnt::ReceiverOptions ex;
+    ex.exclusive = true;
+    ex.leaseMs = 200;
+    node->addReceiver("qt/rx-exclusive", ex);
+    int transmitted = 0;
+    int lease_seen = 0;
+
     Telemetry sample;
     sample.name = "probe";
     sample.samples = {1.0, 2.25, 3.5};
@@ -136,6 +177,21 @@ int main(int argc, char** argv) {
         qInfo() << "  qt/ring:" << ring.readers << "reader(s) on a" << ring.capacity / 1024
                 << "KiB ring," << ring.upgrades << "move(s)";
         ring_moved = ring.readers == 1 && ring.capacity == (4u << 20) && ring.upgrades == 1;
+
+        // Blocking here is safe: the poller drains the queue on its own thread, so credit
+        // comes back while this thread waits; the frames reach the slot afterwards.
+        qnnt::QnntTransmitter tx("qt/rx");
+        for (int i = 0; i < kCommands; ++i) {
+            Command c;
+            c.index = static_cast<quint64>(i);
+            c.text = QStringLiteral("move %1").arg(i);
+            if (tx.transmitPacked(c, 3000) == QNNT_TRANSMIT_OK) ++transmitted;
+        }
+
+        // An exclusive holder that sends once and then says nothing loses the input.
+        auto* holder = new qnnt::QnntTransmitter("qt/rx-exclusive", {}, node);
+        Command hello;
+        if (holder->transmitPacked(hello, 3000) == QNNT_TRANSMIT_OK) lease_seen = holder->leaseMs();
     });
 
     QTimer::singleShot(2200, [&] {
@@ -143,8 +199,15 @@ int main(int argc, char** argv) {
                 << "frames; dropped" << node->droppedCount();
         qInfo() << "  ring: received" << probe.ring_seen << "of" << kRingFrames << "frames,"
                 << probe.ring_bad << "out of order or damaged";
+        qInfo() << "  receiver: transmitted" << transmitted << "received" << probe.commands_seen
+                << "of" << kCommands << "," << probe.commands_bad << "out of order or damaged";
+        qInfo() << "  exclusive: lease" << lease_seen << "ms, expired" << probe.lease_expired
+                << "lost" << probe.lease_lost;
         const bool ok = probe.text_seen >= 5 && probe.frames_seen >= 5 && probe.struct_ok
-            && ring_moved && probe.ring_seen == kRingFrames && probe.ring_bad == 0;
+            && ring_moved && probe.ring_seen == kRingFrames && probe.ring_bad == 0
+            && transmitted == kCommands && probe.commands_seen == kCommands
+            && probe.commands_bad == 0 && lease_seen == 200 && probe.lease_expired >= 1
+            && probe.lease_lost >= 1;
         qInfo() << (ok ? "  all Qt interface checks passed" : "  FAILED");
         node->stop();
         app.exit(ok ? 0 : 1);

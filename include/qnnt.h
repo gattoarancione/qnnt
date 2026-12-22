@@ -319,8 +319,30 @@ typedef enum {
      * refusals: the subscription keeps retrying quietly. */
     QNNT_EVENT_SUBSCRIPTION_REFUSED = 6,
     /* A keep_last subscription skipped messages; `subscribers` is how many, since the
-     * previous such event. At most one a second per subscription. */
-    QNNT_EVENT_MESSAGES_SKIPPED = 7
+     * previous such event. At most one a second per subscription. A keep_last receiver
+     * reports a transmitter's skips the same way, with that transmitter as `peer`. */
+    QNNT_EVENT_MESSAGES_SKIPPED = 7,
+    /* A transmitter connected to one of this node's receivers; `subscribers` is how many
+     * that receiver now has. */
+    QNNT_EVENT_TRANSMITTER_ATTACHED = 8,
+    /* A transmitter's connection to one of this node's receivers ended. */
+    QNNT_EVENT_TRANSMITTER_DETACHED = 9,
+    /* This node's transmitter connected to its receiver. */
+    QNNT_EVENT_RECEIVER_ATTACHED = 10,
+    /* This node's transmitter lost its receiver; it keeps trying to reach one. */
+    QNNT_EVENT_RECEIVER_DETACHED = 11,
+    /* Credit arrived for a transmitter that qnnt_try_transmit had found without any. */
+    QNNT_EVENT_CREDIT_AVAILABLE = 12,
+    /* The receiver refused this node's transmitter; `peer` is its reason. Once per run of
+     * refusals, as for QNNT_EVENT_SUBSCRIPTION_REFUSED. */
+    QNNT_EVENT_TRANSMIT_REFUSED = 13,
+    /* The holder of one of this node's exclusive receivers was silent for longer than its
+     * lease and lost the input: the moment an actuator should go to a safe state. `peer`
+     * is the holder. */
+    QNNT_EVENT_LEASE_EXPIRED = 14,
+    /* This node's transmitter lost an exclusive receiver; `peer` is why, "preempted" or
+     * "expired". It keeps trying, and takes the input again when it is free. */
+    QNNT_EVENT_LEASE_LOST = 15
 } qnnt_event;
 
 /*
@@ -613,6 +635,140 @@ bool qnnt_topic_matches(const char *pattern, size_t pattern_len,
  * Returned pointers stay valid until your next qnnt_poll. Single-consumer: call from one
  * thread only. */
 qnnt_status qnnt_poll(qnnt_message *out, size_t max, int32_t timeout_ms, size_t *count);
+
+/* --- receive / transmit ------------------------------------------------------ */
+/*
+ * The reverse of publish/subscribe: many transmitters push TOLD frames to one receiver,
+ * which paces each of them with credit -- a transmitter never has more than `credit`
+ * messages in flight beyond what the receiver has consumed. For an input: commands to a
+ * motor controller, jobs to a worker. See proposals/receive-transmit.md.
+ *
+ * Options are structs whose zero value means the default, so clear one, set what you
+ * need, and pass it; NULL means all defaults.
+ */
+
+/* QNNT_DELIVERY_ANY is strict for a receiver, and for a transmitter means "whatever the
+ * receiver declares". A transmitter naming one is refused by a receiver declaring the
+ * other (QNNT_EVENT_TRANSMIT_REFUSED). */
+typedef enum {
+    QNNT_DELIVERY_ANY = 0,
+    /* Nothing dropped: qnnt_transmit waits for credit. */
+    QNNT_DELIVERY_STRICT = 1,
+    /* qnnt_transmit never waits: with no credit the newest `keep` messages are held, older
+     * ones dropped, and the receiver reports the gaps with QNNT_EVENT_MESSAGES_SKIPPED. */
+    QNNT_DELIVERY_KEEP_LAST = 2
+} qnnt_delivery;
+
+typedef enum {
+    /* Any number of transmitters, served in turn. */
+    QNNT_RECEIVER_SHARED = 0,
+    /* One holder at a time. The same priority or lower is refused while it holds the
+     * input; a higher one takes it over. Silence past `lease_ms` loses it. */
+    QNNT_RECEIVER_EXCLUSIVE = 1
+} qnnt_receiver_mode;
+
+typedef struct {
+    uint32_t max_bytes;   /* largest message; 0: the node's frame limit */
+    uint16_t credit;      /* messages in flight per transmitter; 0: 32 */
+    uint16_t keep;        /* keep_last: newest messages a transmitter holds; 0: 1 */
+    uint32_t lease_ms;    /* exclusive: 10 to 600000; 0: 500 */
+    qnnt_receiver_mode mode;
+    qnnt_delivery delivery;
+    const char *schema;   /* e.g. "arm.targets/2"; NULL or empty accepts any */
+    size_t schema_len;
+} qnnt_receiver_options;
+
+/* Who sent a message. `peer` is the address over TCP, "unix" over a Unix socket, valid
+ * for the call. `id` is the connection's, new on each reconnect. `seq` is the message's
+ * number: from 1 with no gaps under strict delivery. */
+typedef struct {
+    uint64_t id;
+    uint64_t seq;
+    const char *peer;
+    size_t peer_len;
+    uint8_t priority;
+} qnnt_transmitter_info;
+
+/* Called on the receiver's thread, one message at a time across all its transmitters.
+ * The frame is valid for the call only. Returning consumes the message: credit goes back
+ * as callbacks return, so a slow callback slows the transmitters, never loses data. */
+typedef void (*qnnt_receiver_fn)(const char *name, size_t name_len, const told_frame *frame,
+                                 const qnnt_transmitter_info *from, void *user);
+
+qnnt_status qnnt_add_receiver(const char *name, size_t name_len,
+                              const qnnt_receiver_options *options,
+                              qnnt_receiver_fn callback, void *user);
+
+/* Receive into the queue qnnt_poll drains, for a caller that must not be called on a
+ * library thread. Each message is a whole TOLD frame whose topic is the receiver's name;
+ * who sent it is not kept. Unlike a queued subscription it never drops: a full queue
+ * holds the receiver, and credit holds the transmitters. */
+qnnt_status qnnt_add_receiver_queue(const char *name, size_t name_len,
+                                    const qnnt_receiver_options *options);
+
+/* Stop receiving: every transmitter's connection closes. Refused from its own callback. */
+qnnt_status qnnt_remove_receiver(const char *name, size_t name_len);
+
+typedef struct qnnt_transmitter qnnt_transmitter;
+
+typedef struct {
+    const char *schema;   /* what this transmitter's messages follow; NULL for none */
+    size_t schema_len;
+    uint8_t priority;     /* for exclusive receivers */
+    qnnt_delivery delivery;
+} qnnt_transmitter_options;
+
+typedef enum {
+    QNNT_TRANSMIT_OK = 0,
+    /* qnnt_try_transmit: no credit now, no receiver connected, or another thread is
+     * inside qnnt_transmit. qnnt_transmitter_heartbeat: no receiver, or a transmit is
+     * already keeping the lease. */
+    QNNT_TRANSMIT_WOULD_BLOCK = 1,
+    /* qnnt_transmit, strict: no credit within the timeout. The message was not sent. */
+    QNNT_TRANSMIT_TIMED_OUT = 2,
+    QNNT_TRANSMIT_NOT_A_FRAME = 3,
+    /* Over the receiver's max_bytes, or the node's frame limit. */
+    QNNT_TRANSMIT_TOO_LARGE = 4,
+    /* The connection broke during the write. The transmitter reconnects by itself. */
+    QNNT_TRANSMIT_DISCONNECTED = 5,
+    QNNT_TRANSMIT_CLOSED = 6,
+    /* keep_last: no memory to hold the message. */
+    QNNT_TRANSMIT_OUT_OF_MEMORY = 7,
+    QNNT_TRANSMIT_INVALID_ARGUMENT = 8
+} qnnt_transmit_status;
+
+const char *qnnt_transmit_status_name(qnnt_transmit_status status);
+
+/* Open a transmitter to the receiver called `name`, wherever it runs; it finds it, and
+ * finds it again after a restart, by itself. NULL if the options are invalid. Close it
+ * with qnnt_transmitter_close, before qnnt_deinit or after: after, it only frees. */
+qnnt_transmitter *qnnt_transmitter_open(const char *name, size_t name_len,
+                                        const qnnt_transmitter_options *options);
+
+/* Send one TOLD frame. Strict: waits up to `timeout_ms` for credit, which includes
+ * waiting for the receiver to be reachable. keep_last: never waits. Calls from several
+ * threads go out one at a time, in order. */
+qnnt_transmit_status qnnt_transmit(qnnt_transmitter *tx, const void *data, size_t data_len,
+                                   uint64_t timeout_ms);
+
+/* As qnnt_transmit, never waiting. */
+qnnt_transmit_status qnnt_try_transmit(qnnt_transmitter *tx, const void *data, size_t data_len);
+
+/* Keep an exclusive receiver's lease with nothing to send. Call it more often than
+ * qnnt_transmitter_lease, from the loop whose liveness the lease stands for: the library
+ * never heartbeats on its own, so a hung caller loses the input, which is the point. A
+ * qnnt_transmit waiting for credit heartbeats by itself. */
+qnnt_transmit_status qnnt_transmitter_heartbeat(qnnt_transmitter *tx);
+
+/* Messages that may be sent now without waiting; 0 while no receiver is connected. */
+uint32_t qnnt_transmitter_credit(qnnt_transmitter *tx);
+bool qnnt_transmitter_connected(qnnt_transmitter *tx);
+/* The connected receiver's lease in ms; 0 for a shared receiver, or none connected. */
+uint32_t qnnt_transmitter_lease(qnnt_transmitter *tx);
+/* keep_last: messages dropped here because newer ones came while there was no credit. */
+uint64_t qnnt_transmitter_dropped(qnnt_transmitter *tx);
+/* Waits out a qnnt_transmit in progress on another thread, then frees the handle. */
+void qnnt_transmitter_close(qnnt_transmitter *tx);
 
 #ifdef __cplusplus
 } /* extern "C" */

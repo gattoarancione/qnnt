@@ -46,6 +46,7 @@
 #include <QHash>
 #include <QList>
 #include <QMap>
+#include <QSet>
 #include <QObject>
 #include <QPair>
 #include <QString>
@@ -175,6 +176,31 @@ struct told::Adaptor<QHash<QString, V>> {
 namespace qnnt {
 
 class QnntPoller; // below
+
+/* ---------------------------------------------------------------- receive / transmit
+ *
+ * Options for QnntNode::addReceiver() and QnntTransmitter. The defaults are the library's;
+ * see qnnt.h, "receive / transmit". At namespace scope rather than nested, so `= {}`
+ * works as a default argument.
+ */
+struct ReceiverOptions {
+    quint32 maxBytes = 0;   ///< largest message; 0: the node's frame limit
+    quint16 credit = 32;    ///< messages in flight per transmitter
+    bool exclusive = false; ///< one transmitter at a time; a higher priority takes over
+    quint32 leaseMs = 500;  ///< exclusive: silence that loses the input, 10 to 600000
+    bool keepLast = false;  ///< transmitters drop old messages rather than wait
+    quint16 keep = 1;       ///< keepLast: newest messages a transmitter holds
+    QString schema;         ///< e.g. "arm.targets/2"; empty accepts any
+};
+
+struct TransmitterOptions {
+    /// Which delivery to insist on. Any follows the receiver; naming one is refused by a
+    /// receiver declaring the other.
+    enum class Delivery { Any, Strict, KeepLast };
+    quint8 priority = 0;
+    Delivery delivery = Delivery::Any;
+    QString schema;
+};
 
 /* ---------------------------------------------------------------- the node
  *
@@ -385,6 +411,18 @@ public:
     /// messageAvailable()/frameAvailable() handler -- see removePublisher().
     bool removeSubscriber(const QString& topic);
 
+    /* --- receiving ------------------------------------------------------------ */
+
+    /// Receive on `name`: transmitters anywhere push TOLD frames to it, and each arrives
+    /// as messageReceived() on this object's thread, through the same queue as
+    /// subscriptions. Nothing is dropped for want of room: a slow event loop holds the
+    /// transmitters up, through the credit they are granted, instead. A receiver's name
+    /// must not also be a topic this node subscribes to: both arrive on one queue, and the
+    /// receiver wins.
+    bool addReceiver(const QString& name, const ReceiverOptions& options = {});
+    /// Stop receiving on `name`. False when no receiver of that name runs here.
+    bool removeReceiver(const QString& name);
+
     /// Decode a frame from frameAvailable() into a TOLD-mapped type -- the replacement for
     /// the old getUnpacked<T>(). Throws told::Error on a malformed frame.
     template <class T>
@@ -455,8 +493,31 @@ Q_SIGNALS:
     /// The publisher refused this subscription, for `reason`. Once per run of refusals.
     void subscriptionRefused(const QString& topic, const QString& reason);
 
-    /// A keep_last subscription skipped `count` messages since the last such signal.
+    /// A keep_last subscription skipped `count` messages since the last such signal. A
+    /// keep_last receiver reports a transmitter's skips the same way.
     void messagesSkipped(const QString& topic, int count);
+
+    /// One whole TOLD frame for a receiver added with addReceiver(). Pass it to
+    /// unpacked<T>(). Returning from the slot is what consumes it.
+    void messageReceived(const QString& name, const QByteArray& frame);
+
+    /// A transmitter connected to one of this node's receivers; `count` is how many it
+    /// now has.
+    void transmitterAttached(const QString& name, const QString& peer, int count);
+    void transmitterDetached(const QString& name, const QString& peer, int count);
+    /// The holder of an exclusive receiver here went silent past its lease: the moment
+    /// an actuator should go to a safe state.
+    void leaseExpired(const QString& name, const QString& holder);
+
+    /// A transmitter of this node reached its receiver, or lost it. It keeps trying.
+    void receiverAttached(const QString& name, const QString& peer);
+    void receiverDetached(const QString& name, const QString& peer);
+    /// Credit arrived for a transmitter whose tryTransmit() had found none.
+    void creditAvailable(const QString& name);
+    /// The receiver refused a transmitter of this node, for `reason`. Once per run.
+    void transmitRefused(const QString& name, const QString& reason);
+    /// A transmitter of this node lost an exclusive receiver: "preempted" or "expired".
+    void leaseLost(const QString& name, const QString& reason);
 
     /// A library call failed. `context` names the call, `status` is the qnnt_status value
     /// and `statusName` its spelling from qnnt_status_name().
@@ -490,6 +551,8 @@ private:
     // nothing to key on when the subscription is made. Kept in order and consulted only
     // when a topic is not a literal subscription.
     QList<QPair<QString, Delivery>> m_patterns;
+    /// Receivers delivering through the queue, checked before the subscriptions.
+    QSet<QString> m_receivers;
     /// Kept alive for the lifetime of the publisher: the C ABI holds the raw pointer.
     QMap<QString, std::function<QByteArray()>> m_sources;
     /// The C ABI keeps a raw pointer to each of these for as long as the responder runs.
@@ -747,6 +810,30 @@ inline void QnntNode::eventDelivered(int event, const QString& topic, const QStr
     case QNNT_EVENT_MESSAGES_SKIPPED:
         Q_EMIT messagesSkipped(topic, count);
         break;
+    case QNNT_EVENT_TRANSMITTER_ATTACHED:
+        Q_EMIT transmitterAttached(topic, peer, count);
+        break;
+    case QNNT_EVENT_TRANSMITTER_DETACHED:
+        Q_EMIT transmitterDetached(topic, peer, count);
+        break;
+    case QNNT_EVENT_RECEIVER_ATTACHED:
+        Q_EMIT receiverAttached(topic, peer);
+        break;
+    case QNNT_EVENT_RECEIVER_DETACHED:
+        Q_EMIT receiverDetached(topic, peer);
+        break;
+    case QNNT_EVENT_CREDIT_AVAILABLE:
+        Q_EMIT creditAvailable(topic);
+        break;
+    case QNNT_EVENT_TRANSMIT_REFUSED:
+        Q_EMIT transmitRefused(topic, peer);
+        break;
+    case QNNT_EVENT_LEASE_EXPIRED:
+        Q_EMIT leaseExpired(topic, peer);
+        break;
+    case QNNT_EVENT_LEASE_LOST:
+        Q_EMIT leaseLost(topic, peer);
+        break;
     }
 }
 
@@ -823,6 +910,7 @@ inline void QnntNode::stop() {
     m_running = false;
     m_subscriptions.clear();
     m_patterns.clear();
+    m_receivers.clear();
     m_sources.clear();
     Q_EMIT stopped();
 }
@@ -1045,7 +1133,9 @@ inline QnntNode::Delivery QnntNode::deliveryFor(const QString& topic) const {
 }
 
 inline void QnntNode::messageDelivered(const QString& topic, const QByteArray& data) {
-    if (deliveryFor(topic) == Delivery::Frames) {
+    if (m_receivers.contains(topic)) {
+        Q_EMIT messageReceived(topic, data);
+    } else if (deliveryFor(topic) == Delivery::Frames) {
         Q_EMIT frameAvailable(topic, data);
     } else {
         Q_EMIT messageAvailable(topic, data);
@@ -1069,6 +1159,135 @@ inline QString QnntNode::advertiseAddress() const {
 inline bool QnntNode::federationEnabled() const { return qnnt_federation_enabled() != 0; }
 
 inline quint64 QnntNode::droppedCount() const { return qnnt_queue_dropped(); }
+
+inline bool QnntNode::addReceiver(const QString& name, const ReceiverOptions& options) {
+    const QByteArray raw = name.toUtf8();
+    const QByteArray schema = options.schema.toUtf8();
+    qnnt_receiver_options o{};
+    o.max_bytes = options.maxBytes;
+    o.credit = options.credit;
+    o.keep = options.keep;
+    o.lease_ms = options.leaseMs;
+    o.mode = options.exclusive ? QNNT_RECEIVER_EXCLUSIVE : QNNT_RECEIVER_SHARED;
+    o.delivery = options.keepLast ? QNNT_DELIVERY_KEEP_LAST : QNNT_DELIVERY_STRICT;
+    o.schema = schema.isEmpty() ? nullptr : schema.constData();
+    o.schema_len = static_cast<std::size_t>(schema.size());
+    // Before the call: the first message can be polled before it returns.
+    m_receivers.insert(name);
+    if (!check(qnnt_add_receiver_queue(raw.constData(), static_cast<std::size_t>(raw.size()), &o),
+               QStringLiteral("addReceiver(%1)").arg(name))) {
+        m_receivers.remove(name);
+        return false;
+    }
+    return true;
+}
+
+inline bool QnntNode::removeReceiver(const QString& name) {
+    const QByteArray raw = name.toUtf8();
+    if (qnnt_remove_receiver(raw.constData(), static_cast<std::size_t>(raw.size())) != QNNT_OK)
+        return false;
+    // Kept in m_receivers: frames already queued still arrive as messageReceived().
+    return true;
+}
+
+/* ---------------------------------------------------------------- the transmitter
+ *
+ * Pushes TOLD frames to the receiver called `name`, wherever it runs, finding it again
+ * after a restart by itself. One object per input; destroying it closes it.
+ *
+ *     qnnt::QnntTransmitter arm("arm/joint-targets", {.priority = 10});
+ *     arm.transmitPacked(targets, 50);           // waits up to 50 ms for credit
+ *
+ * transmit() blocks the calling thread while it waits for credit, which on the GUI thread
+ * is rarely what you want: use tryTransmit() there, and send again on canTransmit().
+ */
+class QnntTransmitter : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit QnntTransmitter(const QString& name, const TransmitterOptions& options = {},
+                             QObject* parent = nullptr)
+        : QObject{parent}, m_name{name} {
+        const QByteArray raw = name.toUtf8();
+        const QByteArray schema = options.schema.toUtf8();
+        qnnt_transmitter_options o{};
+        o.schema = schema.isEmpty() ? nullptr : schema.constData();
+        o.schema_len = static_cast<std::size_t>(schema.size());
+        o.priority = options.priority;
+        o.delivery = options.delivery == TransmitterOptions::Delivery::Strict ? QNNT_DELIVERY_STRICT
+            : options.delivery == TransmitterOptions::Delivery::KeepLast    ? QNNT_DELIVERY_KEEP_LAST
+                                                                            : QNNT_DELIVERY_ANY;
+        m_tx = qnnt_transmitter_open(raw.constData(), static_cast<std::size_t>(raw.size()), &o);
+        auto* node = QnntNode::instance();
+        connect(node, &QnntNode::creditAvailable, this, [this](const QString& n) {
+            if (n == m_name) Q_EMIT canTransmit();
+        });
+        connect(node, &QnntNode::receiverAttached, this, [this](const QString& n, const QString&) {
+            if (n == m_name) Q_EMIT connectedChanged(true);
+        });
+        connect(node, &QnntNode::receiverDetached, this, [this](const QString& n, const QString&) {
+            if (n == m_name) Q_EMIT connectedChanged(false);
+        });
+    }
+
+    ~QnntTransmitter() override { close(); }
+
+    QnntTransmitter(const QnntTransmitter&) = delete;
+    QnntTransmitter& operator=(const QnntTransmitter&) = delete;
+
+    /// False if the node was not running or the options were refused.
+    bool isValid() const { return m_tx != nullptr; }
+    QString name() const { return m_name; }
+
+    /// Send one TOLD frame. Strict: waits up to `timeoutMs` for credit. keep_last: never
+    /// waits. Compare against QNNT_TRANSMIT_OK.
+    qnnt_transmit_status transmit(const QByteArray& frame, int timeoutMs = 1000) {
+        if (m_tx == nullptr) return QNNT_TRANSMIT_CLOSED;
+        return qnnt_transmit(m_tx, frame.constData(), static_cast<std::size_t>(frame.size()),
+                             static_cast<std::uint64_t>(timeoutMs < 0 ? 0 : timeoutMs));
+    }
+    /// As transmit(), never waiting: QNNT_TRANSMIT_WOULD_BLOCK when there is no credit.
+    qnnt_transmit_status tryTransmit(const QByteArray& frame) {
+        if (m_tx == nullptr) return QNNT_TRANSMIT_CLOSED;
+        return qnnt_try_transmit(m_tx, frame.constData(), static_cast<std::size_t>(frame.size()));
+    }
+    template <class T>
+    qnnt_transmit_status transmitPacked(const T& value, int timeoutMs = 1000) {
+        const std::vector<std::uint8_t> bytes = told::pack(value);
+        return transmit(QByteArray(reinterpret_cast<const char*>(bytes.data()),
+                                   static_cast<qsizetype>(bytes.size())),
+                        timeoutMs);
+    }
+    /// Keep an exclusive receiver's lease with nothing to send. Call it from the loop the
+    /// lease stands for, more often than leaseMs(): the library never sends one itself.
+    qnnt_transmit_status heartbeat() {
+        return m_tx == nullptr ? QNNT_TRANSMIT_CLOSED : qnnt_transmitter_heartbeat(m_tx);
+    }
+
+    int credit() const { return m_tx == nullptr ? 0 : static_cast<int>(qnnt_transmitter_credit(m_tx)); }
+    bool isConnected() const { return m_tx != nullptr && qnnt_transmitter_connected(m_tx); }
+    /// The connected receiver's lease; 0 for a shared receiver.
+    int leaseMs() const { return m_tx == nullptr ? 0 : static_cast<int>(qnnt_transmitter_lease(m_tx)); }
+    /// keep_last: messages dropped here because newer ones came first.
+    quint64 droppedCount() const { return m_tx == nullptr ? 0 : qnnt_transmitter_dropped(m_tx); }
+
+    /// Lets the receiver take what was sent, then closes. Safe to call twice.
+    void close() {
+        if (m_tx == nullptr) return;
+        qnnt_transmitter_close(m_tx);
+        m_tx = nullptr;
+    }
+
+Q_SIGNALS:
+    /// Credit arrived after tryTransmit() found none: send again.
+    void canTransmit();
+    void connectedChanged(bool connected);
+
+private:
+    QString m_name;
+    qnnt_transmitter* m_tx = nullptr;
+};
 
 } // namespace qnnt
 

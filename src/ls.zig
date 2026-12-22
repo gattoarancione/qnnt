@@ -6,6 +6,7 @@
 //!   qnnt-ls -n                       numbered, for --subs
 //!   qnnt-ls --subs lidar/helios32    who is subscribed to one topic
 //!   qnnt-ls --subs 3                 the same, by its number from -n
+//!   qnnt-ls --rx                     receivers only, each with its contract
 //!
 //! Bare output is one name per line and nothing else, because the common use is a pipe:
 //! `qnnt-ls | xargs qnnt-cat` should work without flags. `--tree` is for eyes. Both are
@@ -37,6 +38,8 @@ fn usage() void {
         \\  -n, --number      prefix each name with its number, for --subs
         \\  --subs <topic|N>  the subscribers of one topic, as the registry reports them.
         \\                    N is a number from -n, resolved against the current listing.
+        \\  --rx              receivers only, each with what it accepts: max, credit,
+        \\                    mode, delivery, schema. Push to one with qnnt-cat --transmit.
         \\
         \\Bare output is one name per line, for a pipe. Quote globs.
         \\
@@ -52,12 +55,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var want_tree = false;
     var want_numbers = false;
     var subs_of: ?[]const u8 = null;
+    var want_rx = false;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--tree")) {
             want_tree = true;
         } else if (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--number")) {
             want_numbers = true;
+        } else if (std.mem.eql(u8, arg, "--rx")) {
+            want_rx = true;
         } else if (std.mem.eql(u8, arg, "--subs")) {
             subs_of = args.next() orelse return usage();
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -130,6 +136,29 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
+    if (want_rx) {
+        // The listing does not say what kind each name is; `rx-find` does, and answers
+        // with the contract for a receiver and an error for anything else.
+        const reply = allocator.alloc(u8, 4096) catch return;
+        defer allocator.free(reply);
+        var width: usize = 0;
+        for (shown) |name| width = @max(width, name.len);
+        var found: usize = 0;
+        for (shown) |name| {
+            var cmd_buf: [256]u8 = undefined;
+            const cmd = std.fmt.bufPrint(&cmd_buf, "rx-find {s}", .{name}) catch continue;
+            const text = qnnt.registryCommand(cmd, reply) catch continue;
+            var line_buf: [512]u8 = undefined;
+            const contract = contractOf(text, &line_buf) orelse continue;
+            print("{s}", .{name});
+            for (name.len..width + 2) |_| print(" ", .{});
+            print("{s}\n", .{contract});
+            found += 1;
+        }
+        if (found == 0) print("# no receivers{s}\n", .{if (pattern_count > 0) " matched" else " registered"});
+        return;
+    }
+
     if (kept == 0) {
         print("# no topics{s}\n", .{if (pattern_count > 0) " matched" else " registered"});
         return;
@@ -153,6 +182,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
             print("{s}\n", .{name});
         }
     }
+}
+
+/// A receiver's contract from an `rx-find` reply, its tokens on one line: null for an
+/// error, which is what any other kind of name gets. The endpoints are left out, and `local`
+/// says whether it can be reached over a Unix socket.
+fn contractOf(reply: []const u8, out: []u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, reply, "error")) return null;
+    var w: std.Io.Writer = .fixed(out);
+    var local = false;
+    var lines = std.mem.tokenizeAny(u8, reply, "\r\n");
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "tcp://") or std.mem.eql(u8, line, "v=2")) continue;
+        if (std.mem.startsWith(u8, line, "unix://")) {
+            local = true;
+            continue;
+        }
+        if (w.end != 0) w.writeByte(' ') catch return null;
+        w.writeAll(line) catch return null;
+    }
+    if (local) w.writeAll(" local") catch return null;
+    return w.buffered();
 }
 
 fn matchesAny(patterns: [][]const u8, name: []const u8) bool {
@@ -221,4 +271,14 @@ test "patterns select, and no pattern means everything" {
     try testing.expect(matchesAny(&both, "test/bench"));
     try testing.expect(matchesAny(&both, "lidar/rs16"));
     try testing.expect(!matchesAny(&both, "mesh/zig"));
+}
+
+test "--rx shows a receiver's contract on one line, and skips anything else" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "framing=told max=4096 credit=32 mode=exclusive lease_ms=200 delivery=keep_last keep=1 local",
+        contractOf("tcp://10.0.0.4:5120\nunix:///tmp/qnnt-1000/a.sock\nv=2\nframing=told\nmax=4096\ncredit=32\nmode=exclusive\nlease_ms=200\ndelivery=keep_last\nkeep=1\n", &buf).?,
+    );
+    try testing.expectEqualStrings("framing=told", contractOf("tcp://1.2.3.4:5\nframing=told\n", &buf).?);
+    try testing.expect(contractOf("error: sensors/temp is a topic, not a receiver\n", &buf) == null);
 }

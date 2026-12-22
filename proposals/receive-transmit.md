@@ -1,8 +1,8 @@
 # Receive/transmit: a receiver-paced counterpart to pub/sub
 
 Design proposal, 2026-11-27, revised 2026-12-22 against what adaptive-local-transport steps
-1 to 3 built. Status: phases 1 to 3 built (2026-12-22, Zig only); see "Phase 1 as built",
-"Phase 2 as built" and "Phase 3 as built". Phases 4 and 5 are not started.
+1 to 3 built. Status: phases 1 to 4 built (2026-12-22); see "Phase 1 as built" to "Phase 4 as
+built". Phase 5 is not started.
 
 ## Changes in this revision
 
@@ -639,6 +639,142 @@ Done, Dec 22, 2026: `keep_last` delivery.
 - A transmitter-side event for drops: `dropped()` is polled.
 - Coalescing several held messages into one item. Each goes out in its own write, which
   costs little at the small `keep` a setpoint uses.
+
+## Phase 4 as built
+
+Done, Dec 22, 2026: bindings and tools, plus two fixes to earlier phases that the bindings'
+demos turned up.
+
+**Queued receivers (core).** `Qnnt.addReceiverQueue(name, options)` delivers into the queue
+`poll` drains, for a caller that must not be called on a library thread: C via
+`qnnt_poll`, Python, and Qt's poller.
+- Each message is a whole TOLD frame, with the receiver's name as its topic. Who sent it
+  is not kept.
+- **Unlike a queued subscription, it never drops.** With the queue full, the receiver's
+  thread waits for room. It wakes on a futex that `poll` bumps, and checks the stop flag
+  every 50 ms. While it waits it grants no credit, so the transmitters wait instead.
+- A queued message keeps its topic's slice until the next poll, which can come after
+  `removeReceiver`, so each distinct receiver name is interned for the life of the process.
+
+**C** (`include/qnnt.h`):
+- events 8 to 15;
+- `qnnt_receiver_options` and `qnnt_transmitter_options`, whose zero value means the
+  defaults;
+- `qnnt_add_receiver` (callback with a `told_frame` and `qnnt_transmitter_info`),
+  `qnnt_add_receiver_queue` and `qnnt_remove_receiver`;
+- an opaque `qnnt_transmitter`, with `qnnt_transmit`, `qnnt_try_transmit`,
+  `qnnt_transmitter_heartbeat`, `_credit`, `_connected`, `_lease`, `_dropped` and `_close`;
+- `qnnt_transmit_status` and its names.
+
+`QNNT_DELIVERY_ANY` is strict for a receiver and "follow" for a transmitter, so that zero
+keeps both defaults. Out-of-range enum values are refused with `QNNT_INVALID_ARGUMENT`.
+
+**Python:**
+- `node.receiver(name, credit=, mode=, lease=, delivery=, keep=, schema=, max_bytes=)`,
+  delivered through `poll()`;
+- `node.remove_receiver`;
+- `node.transmitter(name, priority=, schema=, delivery=)`, which returns a `Transmitter`
+  (a context manager) with `transmit` (raises `TransmitError`), `transmit_object`,
+  `try_transmit`, `heartbeat`, `credit`, `connected`, `lease`, `dropped` and
+  `wait_connected`;
+- `EventKind` 8 to 15 and `TransmitStatus`.
+
+ctypes releases the GIL during calls, so a `transmit` blocked on credit holds up only its
+own thread. `Node.close` closes open transmitters first.
+
+**Qt:**
+- `ReceiverOptions` and `TransmitterOptions`, at namespace scope so `= {}` works as a
+  default argument;
+- `QnntNode::addReceiver` and `removeReceiver`, with a `messageReceived(name, frame)` signal
+  delivered on the node's thread. A receiver's name wins over a subscription of the same
+  name, since both arrive on one queue;
+- signals for the eight new events;
+- `QnntTransmitter`, with `transmit`, `tryTransmit`, `transmitPacked<T>`, `heartbeat`,
+  `credit`, `isConnected`, `leaseMs`, `droppedCount` and `close`, and the signals
+  `canTransmit()` and `connectedChanged(bool)`, filtered from the node's events by name.
+
+**Tools:**
+- **`qnnt-ls --rx`** lists receivers with their contract, asking `rx-find` about each listed
+  name.
+- **`qnnt-cat --transmit <name>`** pushes stdin to a receiver: each line as a TOLD string,
+  or `--raw` frames, or `--hex` frames, with `--timeout` and `--priority`. It stops at the
+  first message refused or timed out.
+- **`qnnt-cat --receive <name>`** (not in the plan) is a receiver that writes what it is
+  sent to stdout, in any of qnnt-cat's output formats, with `--credit`. Without it nothing
+  could receive from the shell, so `--transmit` could not be tried there.
+- **`qnnt-perf --transmit <name>`** pushes `{seq, pad}` frames (`--size`, `--rate`,
+  `--duration`) and reports messages and bytes a second, credit stalls, the share of time
+  spent waiting, and the longest wait, as a table or as TSV.
+
+  A receiver cannot be watched the way a topic is, having one input, so stalls are measured
+  from the transmitter side. Each frame is tried without waiting first, and one that finds
+  no credit counts as a stall, timed until it goes.
+
+**Fixes to phases 1 and 2.**
+- **A strict transmitter that closed straight after its last `transmit` could lose messages.**
+  Python's demo lost 2 of 300 this way. The Zig tests had missed it, because each waited for
+  delivery before closing. There were two causes:
+  - The receiver dropped a connection at EOF along with what it had buffered. It now marks
+    the connection ended: it delivers what is buffered, grants it no more credit, leaves it
+    out of the poll set (where its hang-up would spin the loop), and drops it once only a
+    partial item is left. A reset is treated the same way.
+  - Closing a socket with credit still unread on it resets the connection, and the receiver
+    can lose messages it had not read yet. `close` now half-closes (`SHUT_WR`), keeps reading
+    credit, and waits up to 2 s (`tx_close_linger_ms`) for the receiver to close its end,
+    which it does once it has delivered everything.
+
+  So `close` means "let the receiver take what was sent". The reader thread's `keep_last`
+  flush no longer blocks on a `close` that holds the send lock.
+- **A holder whose lease expired came straight back.** It reconnected at once, took the input
+  again, and lost it a lease later, over and over: seven expiries in two seconds in the Qt
+  demo. That is an actuator flapping between its safe state and held. After `lease_lost
+  expired` the transmitter is now dormant, and does not reconnect until its caller calls
+  `transmit`, `tryTransmit` or `heartbeat` again. A preempted transmitter keeps its 2 s
+  retry: being preempted is not its caller's fault.
+
+**Tests and demos.**
+- **Zig:**
+  - a queued receiver with a queue of 4 and a slow drainer gets 200 strict messages in
+    order, with `queueDropped` 0, and `removeReceiver` returns in under 2 s while its
+    thread waits for room;
+  - five transmitters each close straight after 40 transmits to a slow handler, and all
+    200 messages arrive;
+  - a holder silent for ten leases expires once, is not connected, and its next `transmit`
+    reconnects and is delivered.
+- **C demo:** bad options refused; 500 frames through a callback receiver with credit 4,
+  checking order, bytes and `seq`; 500 through a queued receiver, drained while sending,
+  with none dropped; exclusive refusal, heartbeats and expiry seen through
+  `qnnt_poll_events`; `keep_last` with 100 sent in 13 ms and 98 dropped.
+- **Python demo:** 300 through a queue of 8 from a sending thread, in order, none dropped;
+  a non-frame refused; the lease seen as 0.2 s, kept by heartbeats, then lost silently with
+  both events; `keep_last` never waiting, with the newest arriving; strict refused by a
+  `keep_last` receiver.
+- **Qt demo:** 200 `transmitPacked` commands received in order through `messageReceived`;
+  an exclusive holder's lease of 200 ms, expired once and lost once.
+- **Tools, by hand:**
+  - `qnnt-ls --rx` shows the contract;
+  - 1000 lines through `qnnt-cat --transmit` arrive in order at `qnnt-cat --receive`;
+  - a missing receiver times out and stops the run;
+  - `qnnt-perf --transmit` shows a 383 ms stall while the receiver's stdout was not read,
+    and holds 1 kHz with no stalls when paced.
+
+  `contractOf` in qnnt-ls has a unit test.
+
+**Results.**
+- macOS: 441 tests pass, with the C and Python demos, which `zig build test` runs; the Qt
+  demo passes against Qt 6.10.3. Linux, in the container: 275 tests. The demos were run
+  on macOS only.
+- **Mutations:** four were each caught:
+  - a full queue dropping a received message;
+  - a closed transmitter's connection dropped undrained;
+  - `close` not lingering;
+  - an expired transmitter coming straight back.
+
+**Not yet.**
+- Who sent a message is not available to queued receivers, in any binding.
+- The Python and Qt bindings have no callback receiver, deliberately (see Python's module
+  notes); C has both.
+- `qnnt-perf` cannot watch a receiver without being one of its transmitters.
 
 ## Open questions
 

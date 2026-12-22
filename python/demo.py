@@ -31,6 +31,14 @@ def check(name, ok, detail=""):
         print(f"  FAIL  {name}  {detail}")
 
 
+def raises(kind, fn):
+    try:
+        fn()
+    except kind:
+        return True
+    return False
+
+
 print(f"qnnt python demo (TOLD wire format v{qnnt.version()})")
 
 print("\nTOLD round-trips through Python natives:")
@@ -412,6 +420,80 @@ with qnnt.Node(registry_port=DEMO_PORT, queue_capacity=1024, local_sockets=True,
                             for n, v in zip(indices, got)))
 
     check("the threshold is fixed once running", node._lib.qnnt_set_ring_threshold(0) != 0)
+
+print()
+
+# ---------------------------------------------------------------- receive / transmit
+#
+# Transmitters push to one receiver, paced by its credit. Received messages arrive through
+# the same poll as subscriptions, with the receiver's name as their topic.
+
+print("receive / transmit")
+with qnnt.Node(registry_port=DEMO_PORT, queue_capacity=8, local_sockets=True) as node:
+    # Strict, with a queue far smaller than what is sent: nothing may be dropped, so the
+    # transmitter, in its own thread, has to wait for the drain.
+    import threading
+
+    node.receiver("py/rx", credit=4)
+    sent_ok = []
+    def send_all():
+        with node.transmitter("py/rx") as tx:
+            try:
+                for i in range(300):
+                    tx.transmit_object({"i": i}, timeout=5.0)
+                sent_ok.append(True)
+            except qnnt.TransmitError as err:
+                print("  transmit failed:", err)
+    sender = threading.Thread(target=send_all)
+    sender.start()
+    got = []
+    deadline = time.time() + 10.0
+    while len(got) < 300 and time.time() < deadline:
+        got += [m.value()["i"] for m in node.poll(timeout=0.05, max_messages=2) if m.topic == "py/rx"]
+        time.sleep(0.001)
+    sender.join()
+    check("300 transmitted through a queue of 8, in order", sent_ok == [True] and got == list(range(300)),
+          f"{len(got)}/300")
+    check("none dropped", node.dropped == 0, str(node.dropped))
+    check("a non-frame is refused", node.transmitter("py/rx").try_transmit(b"plain") is qnnt.TransmitStatus.not_a_frame)
+
+    # Exclusive: heartbeats keep the lease, silence loses it, and both sides hear of it.
+    node.receiver("py/rx-exclusive", mode="exclusive", lease=0.2)
+    with node.transmitter("py/rx-exclusive", priority=1) as holder:
+        check("the holder connects", holder.wait_connected(5.0))
+        check("and sees the lease", holder.lease == 0.2, str(holder.lease))
+        beats = [holder.heartbeat() for _ in range(10) if time.sleep(0.05) is None]
+        check("heartbeats are sent", all(b is qnnt.TransmitStatus.ok for b in beats), str(beats))
+        time.sleep(0.6)
+        kinds = set()
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not {qnnt.EventKind.lease_expired, qnnt.EventKind.lease_lost} <= kinds:
+            kinds |= {e.kind for e in node.poll_events() if e.topic == "py/rx-exclusive"}
+            time.sleep(0.02)
+        check("silence loses it: lease_expired and lease_lost",
+              {qnnt.EventKind.lease_expired, qnnt.EventKind.lease_lost} <= kinds, str(kinds))
+
+    # keep_last: transmit never waits, and the transmitter counts what it dropped.
+    node.receiver("py/rx-keep-last", delivery="keep_last", credit=1)
+    with node.transmitter("py/rx-keep-last") as tx:
+        check("the keep_last transmitter connects", tx.wait_connected(5.0))
+        t0 = time.time()
+        for i in range(200):
+            tx.transmit_object({"i": i})
+        took = time.time() - t0
+        check("200 keep_last transmits never wait", took < 1.0, f"{took * 1000:.0f} ms")
+        last = None
+        deadline = time.time() + 3.0
+        while last != 199 and time.time() < deadline:
+            for m in node.poll(timeout=0.05):
+                if m.topic == "py/rx-keep-last":
+                    last = m.value()["i"]
+        check("the newest arrives", last == 199, str(last))
+        check("and the rest were dropped, and counted", tx.dropped > 0, str(tx.dropped))
+    check("a strict transmitter is refused by a keep_last receiver",
+          node.transmitter("py/rx-keep-last", delivery="strict").try_transmit(told.dumps(1))
+          is qnnt.TransmitStatus.would_block)
+    check("an unknown delivery is refused", raises(ValueError, lambda: node.receiver("py/x", delivery="often")))
 
 print()
 

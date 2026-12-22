@@ -1549,6 +1549,8 @@ pub const Qnnt = struct {
     pub const openTransmitter = &openTransmitterRun;
     pub const ReceiverOptions = @import("qnnt.zig").ReceiverOptions;
     pub const ReceiverMode = @import("qnnt.zig").ReceiverMode;
+    /// A receiver delivering into the queue `poll` drains: see `addReceiverQueueRun`.
+    pub const addReceiverQueue = &@import("qnnt.zig").addReceiverQueueRun;
     pub const Delivery = @import("qnnt.zig").Delivery;
     pub const ReceiverHandler = @import("qnnt.zig").ReceiverHandler;
     pub const TransmitterInfo = @import("qnnt.zig").TransmitterInfo;
@@ -5884,6 +5886,8 @@ var queue_staging: std.ArrayList(QueueSlot) = .empty;
 // Bumped on every push and used as the futex word, so a waiting drainer wakes on arrival
 // rather than polling a flag.
 var queue_seq: std.atomic.Value(u32) = .init(0);
+// Bumped whenever `poll` takes something, for a queued receiver waiting for room.
+var queue_room_seq: std.atomic.Value(u32) = .init(0);
 
 fn queueEnsureCapacity(capacity: usize) !void {
     if (queue_ring.len >= capacity) return;
@@ -5974,6 +5978,80 @@ pub fn subscribePatternQueueRun(pattern: []const u8, mode: QueueMode, rescan_ms:
     };
 }
 
+/// Names queued receivers hand the queue. A queued message keeps its topic's slice until
+/// the next poll, which can be after `removeReceiver` freed the receiver's own copy, so
+/// each distinct name is kept here for the life of the program: bounded by how many names
+/// a program receives on, as with the C binding's retained topics.
+var queue_names: std.ArrayList([]const u8) = .empty;
+var queue_names_mutex: Io.Mutex = .init;
+
+fn internQueueName(name: []const u8) ?[]const u8 {
+    queue_names_mutex.lockUncancelable(io);
+    defer queue_names_mutex.unlock(io);
+    for (queue_names.items) |n| if (std.mem.eql(u8, n, name)) return n;
+    const copy = std.heap.page_allocator.dupe(u8, name) catch return null;
+    queue_names.append(std.heap.page_allocator, copy) catch {
+        std.heap.page_allocator.free(copy);
+        return null;
+    };
+    return copy;
+}
+
+const QueuedRx = struct { name: []const u8, token: *TopicToken };
+
+/// A queued receiver's handler. Unlike a subscription's, it never drops: with the queue
+/// full it waits for the drainer, holding the receiver's thread, so credit stops going
+/// back and the transmitters wait instead. Gives up only when the receiver is stopping.
+fn rxQueuePush(_: []const u8, frame: Told.Frame, _: *const TransmitterInfo, context: ?*anyopaque) void {
+    const q: *const QueuedRx = @ptrCast(@alignCast(context.?));
+    while (true) {
+        queue_mutex.lockUncancelable(io);
+        if (queue_ring.len != 0 and queue_count < queue_ring.len) {
+            queue_mutex.unlock(io);
+            break;
+        }
+        const observed = queue_room_seq.load(.monotonic);
+        queue_mutex.unlock(io);
+        if (q.token.stopping()) return;
+        io.futexWaitTimeout(u32, &queue_room_seq.raw, observed, .{ .duration = .{
+            .raw = Io.Duration.fromMilliseconds(50),
+            .clock = .awake,
+        } }) catch {};
+    }
+    // Only the drainer takes from the queue and only receivers wait for room, so the slot
+    // found is still there unless a subscription filled it meanwhile, which then counts
+    // as that subscription's drop, not this message's: push again until it lands.
+    while (!queuePushIfRoom(q.name, frame.raw)) {
+        if (q.token.stopping()) return;
+        sleepMsFn(1);
+    }
+}
+
+fn queuePushIfRoom(topic: []const u8, msg: []const u8) bool {
+    queue_mutex.lockUncancelable(io);
+    defer queue_mutex.unlock(io);
+    if (queue_ring.len == 0 or queue_count == queue_ring.len) return false;
+    const slot = &queue_ring[(queue_head + queue_count) % queue_ring.len];
+    slot.buf.clearRetainingCapacity();
+    slot.buf.appendSlice(allocator, msg) catch return false;
+    slot.topic = topic;
+    slot.received_us = @intCast(nowMicrosFn());
+    queue_count += 1;
+    _ = queue_seq.fetchAdd(1, .monotonic);
+    io.futexWake(u32, &queue_seq.raw, 1);
+    return true;
+}
+
+/// Receive on `name` into the shared queue that `poll` drains, rather than through a
+/// handler: for a caller that must not be called on a library thread. Each queued message
+/// is a whole TOLD frame, with the receiver's name as its topic; who sent it is not kept.
+/// Nothing is dropped for want of room: a full queue holds up the transmitters instead.
+pub fn addReceiverQueueRun(name: []const u8, options: ReceiverOptions) bool {
+    if (!queueReserveDefault()) return false;
+    const interned = internQueueName(name) orelse return false;
+    return addReceiverInner(name, options, rxQueuePush, null, interned);
+}
+
 fn queuePushFrame(topic: []const u8, frame: Told.Frame, context: ?*anyopaque) void {
     // Queue the whole frame, prefix included, so a consumer can decode it as it stands.
     queuePush(topic, frame.raw, context);
@@ -6040,6 +6118,8 @@ pub fn queuePoll(out: []QueuedMessage, timeout_ms: i32) []QueuedMessage {
 
     queue_head = (queue_head + take) % queue_ring.len;
     queue_count -= take;
+    _ = queue_room_seq.fetchAdd(1, .monotonic);
+    io.futexWake(u32, &queue_room_seq.raw, std.math.maxInt(u32));
     return out[0..take];
 }
 
@@ -6964,6 +7044,8 @@ const ReceiverConfig = struct {
     credit: u16,
     handler: ReceiverHandler,
     context: ?*anyopaque,
+    /// A queued receiver's `QueuedRx`, which the receiver's thread frees as it ends.
+    owns_context: bool = false,
 
     /// Credit goes back once half the window has been consumed, so grants stay a small
     /// fraction of the traffic.
@@ -6985,6 +7067,10 @@ const RxConn = struct {
     peer_len: u8 = 0,
     attached: bool = false,
     dead: bool = false,
+    /// The transmitter closed its end. What it sent before is still delivered: a strict
+    /// transmitter may close straight after its last `transmit`, and those messages were
+    /// accepted. Dropped once its buffer holds no whole message.
+    ended: bool = false,
     /// Until attached: when it must have sent its line.
     deadline_us: u64,
     priority: u8 = 0,
@@ -7067,6 +7153,7 @@ fn newRxConn(stream: net.Stream, local: bool) ?*RxConn {
 /// Read what has arrived, without waiting. Marks the connection dead when it closed, broke,
 /// or sent more than its window allows.
 fn rxRead(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn) void {
+    if (c.ended) return;
     // Move the unconsumed bytes down once they are at most half the buffer.
     if (c.start > 0 and c.start * 2 >= c.buf.items.len) {
         const rest = c.buf.items.len - c.start;
@@ -7096,14 +7183,15 @@ fn rxRead(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn) void {
             continue;
         }
         if (n == 0) {
-            c.dead = true;
+            if (c.attached) c.ended = true else c.dead = true;
             return;
         }
         switch (std.posix.errno(n)) {
             .AGAIN => return,
             .INTR => continue,
+            // A reset ends it as a close does: what was read before it is delivered.
             else => {
-                c.dead = true;
+                if (c.attached) c.ended = true else c.dead = true;
                 return;
             },
         }
@@ -7282,6 +7370,11 @@ fn rxDeliver(cfg: *const ReceiverConfig, name: []const u8, conns: []*RxConn, rr:
                 rxRead(cfg, name, c);
                 if (c.dead) continue;
                 step = rxNext(cfg, c);
+                // Closed and drained: what is left, if anything, is a partial item.
+                if (step == .none and c.ended) {
+                    c.dead = true;
+                    continue;
+                }
             }
             switch (step) {
                 .none => {},
@@ -7299,7 +7392,9 @@ fn rxDeliver(cfg: *const ReceiverConfig, name: []const u8, conns: []*RxConn, rr:
                     const info: TransmitterInfo = .{ .id = c.id, .peer = c.peer(), .priority = c.priority, .seq = m.seq };
                     cfg.handler(name, frame, &info, cfg.context);
                     c.consumed += 1;
-                    if (c.consumed >= cfg.grantAt() and !rxGrant(c)) c.dead = true;
+                    // No credit to a transmitter that has gone: the write would fail, and
+                    // failing drops what it sent that is still to be delivered.
+                    if (!c.ended and c.consumed >= cfg.grantAt() and !rxGrant(c)) c.dead = true;
                 },
             }
         }
@@ -7330,6 +7425,7 @@ fn rxRegisterOnce(name: []const u8, endpoint: net.IpAddress, local: LocalPath, c
 fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
     var cfg = cfg_in;
     defer allocator.free(cfg.schema);
+    defer if (cfg.owns_context) allocator.destroy(@as(*QueuedRx, @ptrCast(@alignCast(cfg.context.?))));
     const name = token.topic;
 
     var server = listenForPublisher(name) catch |err| {
@@ -7401,15 +7497,19 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
         if (local_listener) |*l| fds.append(allocator, .{ .fd = l.server.socket.handle, .events = std.c.POLL.IN, .revents = 0 }) catch break;
         const first_conn = fds.items.len;
         var handshaking = false;
+        var draining = false;
         for (conns.items) |c| {
-            fds.append(allocator, .{ .fd = c.fd(), .events = std.c.POLL.IN, .revents = 0 }) catch break;
+            // An ended connection is only drained, from its buffer; polled, its hang-up
+            // would wake every round. A negative descriptor is skipped by poll.
+            fds.append(allocator, .{ .fd = if (c.ended) -1 else c.fd(), .events = std.c.POLL.IN, .revents = 0 }) catch break;
             if (!c.attached) handshaking = true;
+            if (c.ended) draining = true;
         }
         if (fds.items.len != first_conn + conns.items.len) break;
 
         // A backlog left by the last round: look, but do not wait. A holder's lease ending
         // sooner than the usual wait is a reason to wake for it.
-        var timeout: c_int = if (backlog) 0 else if (handshaking) 20 else 100;
+        var timeout: c_int = if (backlog or draining) 0 else if (handshaking) 20 else 100;
         if (holder) |h| {
             const silent = @as(u64, @intCast(nowMicrosFn())) -| h.heard_us;
             const left_ms: u64 = if (silent >= lease_us) 0 else (lease_us - silent + 999) / 1000;
@@ -7476,6 +7576,11 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
 /// than `options.credit` messages ahead of what `handler` has consumed. False if the
 /// options are out of range or the receiver could not be started; why is printed.
 pub fn addReceiverRun(name: []const u8, options: ReceiverOptions, handler: ReceiverHandler, context: ?*anyopaque) bool {
+    return addReceiverInner(name, options, handler, context, null);
+}
+
+/// `queue_name` set: a queued receiver, whose context is made here once the token exists.
+fn addReceiverInner(name: []const u8, options: ReceiverOptions, handler: ReceiverHandler, context: ?*anyopaque, queue_name: ?[]const u8) bool {
     const limit: u32 = @intCast(@min(maxFrameBytes(), std.math.maxInt(u32)));
     const max_bytes = if (options.max_bytes == 0) limit else options.max_bytes;
     if (max_bytes > limit) {
@@ -7499,14 +7604,26 @@ pub fn addReceiverRun(name: []const u8, options: ReceiverOptions, handler: Recei
         return false;
     }
     const schema = allocator.dupe(u8, options.schema) catch return false;
-    const cfg: ReceiverConfig = .{ .mode = options.mode, .lease_ms = options.lease_ms, .delivery = options.delivery, .keep = if (options.delivery == .keep_last) options.keep else 1, .max_bytes = max_bytes, .schema = schema, .credit = options.credit, .handler = handler, .context = context };
+    var cfg: ReceiverConfig = .{ .mode = options.mode, .lease_ms = options.lease_ms, .delivery = options.delivery, .keep = if (options.delivery == .keep_last) options.keep else 1, .max_bytes = max_bytes, .schema = schema, .credit = options.credit, .handler = handler, .context = context };
 
     const token = createTopicToken(name, .receiver) orelse {
         allocator.free(schema);
         std.debug.print("error tracking receiver {s}\n", .{name});
         return false;
     };
+    if (queue_name) |qn| {
+        const q = allocator.create(QueuedRx) catch {
+            allocator.free(schema);
+            detachTopicTokenPtr(token);
+            destroyTopicToken(token);
+            return false;
+        };
+        q.* = .{ .name = qn, .token = token };
+        cfg.context = q;
+        cfg.owns_context = true;
+    }
     if (!spawnWorkerFor(token, receiverLoop, .{ token, cfg })) {
+        if (cfg.owns_context) allocator.destroy(@as(*QueuedRx, @ptrCast(@alignCast(cfg.context.?))));
         allocator.free(schema);
         std.debug.print("error spawning receiver thread for {s}\n", .{name});
         detachTopicTokenPtr(token);
@@ -7595,6 +7712,10 @@ pub const Transmitter = struct {
     /// `keep_last`: messages dropped here, oldest first, because newer ones came while
     /// there was no credit.
     dropped_count: u64 = 0,
+    /// The lease expired: the caller fell silent. The thread does not reconnect until the
+    /// caller transmits or heartbeats again, or a silent transmitter would take the input
+    /// back, lose it a lease later, and so on, with the receiver's actuator flapping.
+    dormant: bool = false,
     closed: bool = false,
     /// The reader thread writes a byte here whenever credit or the connection changes; a
     /// caller waiting for credit polls the other end. A byte cannot be lost between the
@@ -7662,6 +7783,13 @@ pub const Transmitter = struct {
         };
         tx.mutex.unlock(io);
         tx.flushHeld();
+    }
+
+    /// The caller is active again: let a transmitter whose lease expired reconnect.
+    fn wakeDormant(tx: *Transmitter) void {
+        tx.mutex.lockUncancelable(io);
+        tx.dormant = false;
+        tx.mutex.unlock(io);
     }
 
     fn notify(tx: *Transmitter) void {
@@ -7753,6 +7881,7 @@ pub const Transmitter = struct {
         if (checkFrame(bytes)) |bad| return if (bad == .too_large) error.TooLarge else error.NotAFrame;
         tx.send_mutex.lockUncancelable(io);
         defer tx.send_mutex.unlock(io);
+        tx.wakeDormant();
         const deadline = @as(u64, @intCast(nowMicrosFn())) +| timeout_ms *| 1000;
         while (true) {
             tx.mutex.lockUncancelable(io);
@@ -7796,6 +7925,7 @@ pub const Transmitter = struct {
     /// another thread is inside `transmit`, or no receiver is connected.
     pub fn tryTransmit(tx: *Transmitter, bytes: []const u8) TryTransmit {
         if (checkFrame(bytes)) |bad| return bad;
+        tx.wakeDormant();
         if (!tx.send_mutex.tryLock()) return .would_block;
         defer tx.send_mutex.unlock(io);
         tx.mutex.lockUncancelable(io);
@@ -7830,6 +7960,7 @@ pub const Transmitter = struct {
     /// credit. `would_block` when no receiver is connected or another thread is inside
     /// `transmit`, which keeps the lease itself.
     pub fn heartbeat(tx: *Transmitter) TryTransmit {
+        tx.wakeDormant();
         if (!tx.send_mutex.tryLock()) return .would_block;
         defer tx.send_mutex.unlock(io);
         tx.mutex.lockUncancelable(io);
@@ -7885,6 +8016,22 @@ pub const Transmitter = struct {
         tx.send_mutex.lockUncancelable(io);
         tx.send_mutex.unlock(io);
         if (node_running and tx.run == node_runs) {
+            // Let the receiver take what was sent before the connection goes. Closing a
+            // socket with credit still unread on it resets the connection, and a reset
+            // can cost the receiver messages it had not yet read. So: finish sending,
+            // keep reading, and wait for the receiver to close once it has them all.
+            tx.mutex.lockUncancelable(io);
+            if (tx.fd) |fd| _ = std.c.shutdown(fd, std.c.SHUT.WR);
+            tx.mutex.unlock(io);
+            const deadline = @as(u64, @intCast(nowMicrosFn())) + tx_close_linger_ms * 1000;
+            while (true) {
+                tx.mutex.lockUncancelable(io);
+                const open = tx.fd != null;
+                tx.mutex.unlock(io);
+                const now: u64 = @intCast(nowMicrosFn());
+                if (!open or now >= deadline) break;
+                tx.waitNotified(@min(50, (deadline - now + 999) / 1000));
+            }
             detachTopicTokenPtr(tx.token);
             stopTopicToken(tx.token);
             destroyTopicToken(tx.token);
@@ -8042,11 +8189,7 @@ fn txReadCredit(tx: *Transmitter, name: []const u8, fd: std.c.fd_t) void {
             // Held messages go now, without waiting for the caller's next transmit: the
             // newest value is the one a setpoint receiver is waiting for. A `keep_last`
             // caller never waits holding `send_mutex`, so this takes it only briefly.
-            if (flush) {
-                tx.send_mutex.lockUncancelable(io);
-                tx.flushHeld();
-                tx.send_mutex.unlock(io);
-            }
+            if (flush) flushHeldFromReader(tx);
             continue;
         }
         if (h.kind == .lease_lost) {
@@ -8055,6 +8198,11 @@ fn txReadCredit(tx: *Transmitter, name: []const u8, fd: std.c.fd_t) void {
             if (h.len > reason_buf.len or !readFull(fd, reason_buf[0..h.len])) return;
             const reason = reason_buf[0..h.len];
             std.debug.print("transmitter {s}: lost the receiver's lease ({s})\n", .{ name, reason });
+            if (std.mem.eql(u8, reason, proto.stream.lease_expired)) {
+                tx.mutex.lockUncancelable(io);
+                tx.dormant = true;
+                tx.mutex.unlock(io);
+            }
             emitEvent(.lease_lost, name, reason, 0);
             continue;
         }
@@ -8089,6 +8237,14 @@ fn transmitterLoop(token: *TopicToken, tx: *Transmitter) void {
     const name = token.topic;
     var reported_refusal = false;
     while (!token.stopping()) {
+        // Until the caller does something: see `dormant`.
+        while (true) {
+            tx.mutex.lockUncancelable(io);
+            const dormant = tx.dormant;
+            tx.mutex.unlock(io);
+            if (!dormant) break;
+            if (!sleepMsInterruptibleFor(token, 20)) return;
+        }
         var reason_buf: [proto.stream.max_line]u8 = undefined;
         var conn = switch (txConnect(tx, name, &reason_buf)) {
             .connected => |c| c,
@@ -8129,11 +8285,7 @@ fn transmitterLoop(token: *TopicToken, tx: *Transmitter) void {
         const flush = tx.held.items.len != 0;
         tx.mutex.unlock(io);
         tx.notify();
-        if (flush) {
-            tx.send_mutex.lockUncancelable(io);
-            tx.flushHeld();
-            tx.send_mutex.unlock(io);
-        }
+        if (flush) flushHeldFromReader(tx);
         std.debug.print("transmitting to {s} @ {s}\n", .{ name, conn.peer() });
         emitEvent(.receiver_attached, name, conn.peer(), 0);
 
@@ -8155,6 +8307,24 @@ fn transmitterLoop(token: *TopicToken, tx: *Transmitter) void {
         tx.notify();
         emitEvent(.receiver_detached, name, conn.peer(), 0);
     }
+}
+
+/// How long `close` waits for the receiver to take what was sent.
+const tx_close_linger_ms: u64 = 2000;
+
+/// Send held `keep_last` messages from the reader thread. Never blocks on a `close` that
+/// holds `send_mutex` while it waits for this thread: a closing transmitter sends nothing
+/// more anyway.
+fn flushHeldFromReader(tx: *Transmitter) void {
+    while (!tx.send_mutex.tryLock()) {
+        tx.mutex.lockUncancelable(io);
+        const closed = tx.closed;
+        tx.mutex.unlock(io);
+        if (closed) return;
+        sleepMsFn(1);
+    }
+    tx.flushHeld();
+    tx.send_mutex.unlock(io);
 }
 
 /// Transmit to `name`. Returns at once with a handle: its thread finds the receiver and

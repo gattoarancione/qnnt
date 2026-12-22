@@ -7,6 +7,9 @@
 //!   qnnt-cat --dump 'lidar/*' > cap.tld      capture with arrival times and topics
 //!   qnnt-cat --restore < cap.tld             replay it at the pace it was recorded
 //!   qnnt-cat --publish test/notes            each stdin line becomes a message
+//!   qnnt-cat --transmit arm/targets < cmds   each line, as a TOLD string, to a receiver
+//!   qnnt-cat --transmit --raw arm/targets < frames.bin    frames, verbatim, to a receiver
+//!   qnnt-cat --receive arm/targets           be that receiver: what it is sent, to stdout
 //!
 //! Data goes to STDOUT and everything else to stderr, so a redirect or a pipe carries only
 //! the payload. That is the whole reason this is its own command rather than a flag on
@@ -48,6 +51,12 @@ var opt_time = false;
 var opt_quiet = false;
 var opt_max: u64 = 0;
 var opt_rescan_ms: u64 = 1000;
+/// `--transmit`: the transmitter every message goes through instead of a publisher, how
+/// long each may wait for credit, and its priority for an exclusive receiver.
+var tx_handle: ?*qnnt.Transmitter = null;
+var opt_timeout_ms: u64 = 5000;
+var opt_priority: u8 = 0;
+var tx_failed = false;
 
 /// Period divider. 1.0 leaves timing alone; 4.0 divides every interval by four, so the
 /// stream runs four times faster; 0.25 divides by a quarter, so four times slower. It reads
@@ -170,6 +179,13 @@ fn emit(topic: []const u8, bytes: []const u8, frame: ?told.Frame) void {
 
     line.append(allocator, '\n') catch {};
     writeOut(line.items);
+}
+
+/// `--receive`: as for a topic, with the receiver's name in the topic's place. Returning is
+/// what consumes the message, so a stdout that blocks paces the transmitters.
+fn onReceived(name: []const u8, frame: told.Frame, _: *const qnnt.TransmitterInfo, _: ?*anyopaque) void {
+    if (!countMessage()) return;
+    emit(name, frame.raw, frame);
 }
 
 fn onFrame(topic: []const u8, frame: told.Frame, _: ?*anyopaque) void {
@@ -314,6 +330,18 @@ fn ensurePublisher(topic: []const u8) ?[]const u8 {
 /// Publish `bytes` to every named topic. One stdin message fans out to all of them, which
 /// is what makes `qnnt-cat --publish a b` a tee rather than a choice.
 fn publishAll(list: [][]const u8, bytes: []const u8) void {
+    if (tx_handle) |tx| {
+        if (tx_failed) return;
+        tx.transmit(bytes, opt_timeout_ms) catch |err| {
+            // Stops the run: a receiver not taking messages is not something to type into
+            // for the rest of the input.
+            std.debug.print("qnnt-cat: transmit to {s} failed: {t}\n", .{ list[0], err });
+            tx_failed = true;
+            return;
+        };
+        _ = seen.fetchAdd(1, .monotonic);
+        return;
+    }
     for (list) |topic| {
         qnnt.publish(topic, bytes) catch |err| {
             std.debug.print("qnnt-cat: publish to {s} failed: {t}\n", .{ topic, err });
@@ -334,14 +362,20 @@ fn runPublish(list: [][]const u8, wait_ms: u64, throttle: f64) void {
         return;
     }
 
-    for (list) |topic| {
+    if (tx_handle) |tx| {
+        // The wait is for the receiver, here: a strict transmit would wait for it anyway,
+        // but this says so, once, rather than charging it to the first message's timeout.
+        var waited: u64 = 0;
+        while (!tx.connected() and waited < wait_ms) : (waited += 10) qnnt.sleepMs(10);
+        if (!tx.connected() and !opt_quiet) std.debug.print("qnnt-cat: no receiver {s} yet; sending anyway\n", .{list[0]});
+    } else for (list) |topic| {
         if (ensurePublisher(topic) == null) return;
     }
 
     // Waiting by default, because the alternative is silent data loss: a publisher with no
     // subscriber yet has nowhere to put the first messages, and a replay that drops its
     // opening frames looks like a corrupt capture rather than a race.
-    if (wait_ms > 0) waitForAny(list, wait_ms);
+    if (wait_ms > 0 and tx_handle == null) waitForAny(list, wait_ms);
 
     if (opt_format == .raw and !opt_text) {
         replayFrames(list, &reader.interface);
@@ -354,7 +388,7 @@ fn runPublish(list: [][]const u8, wait_ms: u64, throttle: f64) void {
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
 
-    while (!qnnt.stopRequested()) {
+    while (!qnnt.stopRequested() and !tx_failed) {
         const line = reader.interface.takeDelimiterInclusive('\n') catch break;
         if (opt_max != 0 and seen.load(.monotonic) >= opt_max) break;
 
@@ -364,6 +398,13 @@ fn runPublish(list: [][]const u8, wait_ms: u64, throttle: f64) void {
                 std.debug.print("qnnt-cat: skipping a line that is not hex: {t}\n", .{err});
                 continue;
             };
+            publishAll(list, payload.items);
+        } else if (tx_handle != null and !opt_text) {
+            // A receiver takes TOLD frames only: each line goes as one string, without
+            // its newline, which TOLD's own framing replaces.
+            payload.clearRetainingCapacity();
+            var e = told.Encoder.init(allocator, &payload);
+            e.writeString(std.mem.trimEnd(u8, line, "\r\n")) catch break;
             publishAll(list, payload.items);
         } else {
             publishAll(list, line);
@@ -571,6 +612,8 @@ fn usage() void {
         \\usage: qnnt-cat [options] <pattern>...            topic  -> stdout
         \\       qnnt-cat --publish [topic] [options]       stdin  -> topic(s)
         \\       qnnt-cat --restore [topic] [options]       a dump -> the topics it names
+        \\       qnnt-cat --transmit <receiver> [options]   stdin  -> a receiver
+        \\       qnnt-cat --receive <receiver> [options]    a receiver -> stdout
         \\
         \\  <pattern>...    topic names, or globs when reading. QUOTE globs.
         \\
@@ -578,6 +621,19 @@ fn usage() void {
         \\                  reverse the direction: read stdin and publish it. With a topic,
         \\                  everything goes there. Use --restore instead for a --dump,
         \\                  which carries its own topics and times.
+        \\  -t, --transmit <receiver>
+        \\                  read stdin and push it to a receiver (qnnt-ls --rx), paced by
+        \\                  its credit. Each line goes as a TOLD string; with --raw, stdin
+        \\                  is TOLD frames, sent as they are; with --hex, each line is one
+        \\                  frame in hex. Stops at the first message refused or timed out.
+        \\  --receive <name>
+        \\                  be a receiver called name, and write what transmitters send
+        \\                  it as a read writes a topic's messages (--hex, --raw, --dump)
+        \\  --credit <n>    with --receive, messages each transmitter may have in flight
+        \\                  (default 32)
+        \\  --timeout <ms>  with --transmit, how long each message may wait for credit
+        \\                  (default 5000)
+        \\  --priority <n>  with --transmit, the priority an exclusive receiver weighs
         \\  --hex           hex, in whichever direction is active
         \\  --raw           the bytes themselves: frames verbatim out, replayed in
         \\  --dump          each message wrapped with its arrival time and topic, so the
@@ -622,6 +678,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var patterns: [max_pattern][]const u8 = undefined;
     var pattern_count: usize = 0;
     var publish = false;
+    var transmit = false;
+    var receive_as: ?[]const u8 = null;
+    var credit: u16 = 32;
     var wait_ms: u64 = 2000;
 
     // A one-slot pushback, because the iterator has no peek and `--publish` takes an
@@ -650,6 +709,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     pattern_count += 1;
                 }
             }
+        } else if (std.mem.eql(u8, arg, "--transmit") or std.mem.eql(u8, arg, "-t")) {
+            publish = true;
+            transmit = true;
+            const name = args.next() orelse return usage();
+            if (pattern_count == max_pattern) return usage();
+            patterns[pattern_count] = name;
+            pattern_count += 1;
+        } else if (std.mem.eql(u8, arg, "--receive")) {
+            receive_as = args.next() orelse return usage();
+        } else if (std.mem.eql(u8, arg, "--credit")) {
+            credit = std.fmt.parseInt(u16, args.next() orelse return usage(), 10) catch return usage();
+        } else if (std.mem.eql(u8, arg, "--timeout")) {
+            opt_timeout_ms = std.fmt.parseInt(u64, args.next() orelse return usage(), 10) catch return usage();
+        } else if (std.mem.eql(u8, arg, "--priority")) {
+            opt_priority = std.fmt.parseInt(u8, args.next() orelse return usage(), 10) catch return usage();
         } else if (std.mem.eql(u8, arg, "--hex")) {
             opt_format = .hex;
         } else if (std.mem.eql(u8, arg, "--raw")) {
@@ -704,6 +778,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
+    if (transmit and (pattern_count != 1 or opt_format == .dump or opt_text)) {
+        std.debug.print("qnnt-cat: --transmit takes one receiver, and TOLD frames: not --dump, --restore or --text\n", .{});
+        return;
+    }
+
     // A dump carries its own topic names, so restoring needs no topic at all; given one, it
     // redirects everything there instead.
     if (pattern_count == 0 and publish and opt_format != .dump) {
@@ -717,7 +796,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     // Everything else needs at least one: a read needs to know what to read, and a publish
     // without a dump has no other source of topic names.
-    if (pattern_count == 0 and !publish) return usage();
+    if (pattern_count == 0 and !publish and receive_as == null) return usage();
+    if (receive_as != null and (publish or opt_text)) {
+        std.debug.print("qnnt-cat: --receive reads TOLD frames: not with --publish, --transmit or --text\n", .{});
+        return;
+    }
 
     // A glob selects among topics that exist. Publishing creates the topic, so a wildcard
     // there could only ever match nothing -- refused rather than silently doing so.
@@ -748,12 +831,31 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     defer stdout.flush();
 
+    if (transmit) {
+        tx_handle = qnnt.openTransmitter(patterns[0], .{ .priority = opt_priority }) orelse {
+            std.debug.print("qnnt-cat: cannot transmit to {s}\n", .{patterns[0]});
+            return;
+        };
+        runPublish(patterns[0..1], wait_ms, opt_throttle);
+        // Closing waits for the receiver to take what was sent.
+        tx_handle.?.close();
+        if (!opt_quiet) std.debug.print("qnnt-cat: transmitted {d} message(s)\n", .{seen.load(.monotonic)});
+        return;
+    }
+
     if (publish) {
         runPublish(patterns[0..pattern_count], wait_ms, opt_throttle);
         if (!opt_quiet) {
             std.debug.print("qnnt-cat: published {d} message(s)\n", .{seen.load(.monotonic)});
         }
         return;
+    }
+
+    if (receive_as) |name| {
+        if (!qnnt.addReceiver(name, .{ .credit = credit }, onReceived, null)) {
+            std.debug.print("qnnt-cat: cannot receive on {s}\n", .{name});
+            return;
+        }
     }
 
     // A glob goes to the library, which does the matching, the rescanning and the joining;

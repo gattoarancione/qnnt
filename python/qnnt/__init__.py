@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from typing import Any, Iterator, Sequence
 
 from ._lib import Error, EventRecord as _CEvent, Message as _CMessage, Reply as _CReply, RingStateC as _CRingState, declare, load
+from ._lib import ReceiverOptionsC as _CReceiverOptions, TransmitterOptionsC as _CTransmitterOptions
 
 
 def _import_told():
@@ -66,7 +67,8 @@ def _import_told():
 
 told = _import_told()
 
-__all__ = ["Node", "Message", "Reply", "RpcStatus", "RingState", "Error", "told", "version"]
+__all__ = ["Node", "Message", "Reply", "RpcStatus", "RingState", "Error", "told", "version",
+           "Transmitter", "TransmitStatus", "TransmitError", "EventKind", "Event"]
 
 _QUEUE_TEXT = 0
 _QUEUE_FRAMES = 1
@@ -115,6 +117,121 @@ class EventKind(_enum.IntEnum):
     publisher_resumed = 5
     subscription_refused = 6
     messages_skipped = 7
+    transmitter_attached = 8
+    transmitter_detached = 9
+    receiver_attached = 10
+    receiver_detached = 11
+    credit_available = 12
+    transmit_refused = 13
+    lease_expired = 14
+    lease_lost = 15
+
+
+class TransmitStatus(_enum.IntEnum):
+    """How a transmit ended. Mirrors qnnt_transmit_status in qnnt.h."""
+
+    ok = 0
+    would_block = 1
+    timed_out = 2
+    not_a_frame = 3
+    too_large = 4
+    disconnected = 5
+    closed = 6
+    out_of_memory = 7
+    invalid_argument = 8
+
+
+class TransmitError(Exception):
+    """`Transmitter.transmit` did not send the message; `status` says why."""
+
+    def __init__(self, status: TransmitStatus, name: str) -> None:
+        super().__init__(f"transmit({name}): {status.name.replace('_', ' ')}")
+        self.status = status
+
+
+_DELIVERY = {None: 0, "strict": 1, "keep_last": 2}
+_MODE = {"shared": 0, "exclusive": 1}
+
+
+class Transmitter:
+    """Pushes TOLD frames to the receiver called `name`, wherever it runs. From
+    `Node.transmitter`; close it, or use it as a context manager.
+
+    The calls that wait release the GIL, so a transmit blocked on credit holds up only
+    its own thread.
+    """
+
+    def __init__(self, node: "Node", name: str, handle: int) -> None:
+        self._node = node
+        self._lib = node._lib
+        self.name = name
+        self._handle: int | None = handle
+
+    def __enter__(self) -> "Transmitter":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _h(self) -> int:
+        if self._handle is None:
+            raise TransmitError(TransmitStatus.closed, self.name)
+        return self._handle
+
+    def transmit(self, data: bytes, *, timeout: float = 1.0) -> None:
+        """Send one TOLD frame. Strict: waits up to `timeout` seconds for credit, then
+        raises TransmitError(timed_out) without having sent it. keep_last: never waits."""
+        status = TransmitStatus(self._lib.qnnt_transmit(self._h(), data, len(data), int(timeout * 1000)))
+        if status is not TransmitStatus.ok:
+            raise TransmitError(status, self.name)
+
+    def transmit_object(self, value: Any, *, timeout: float = 1.0) -> None:
+        """Encode `value` as one TOLD frame and transmit it."""
+        self.transmit(told.dumps(value), timeout=timeout)
+
+    def try_transmit(self, data: bytes) -> TransmitStatus:
+        """Send if credit allows it now; never waits, never raises for want of credit."""
+        return TransmitStatus(self._lib.qnnt_try_transmit(self._h(), data, len(data)))
+
+    def heartbeat(self) -> TransmitStatus:
+        """Keep an exclusive receiver's lease with nothing to send. Call it more often
+        than `lease` from the loop the lease stands for: the library never sends one on its
+        own, so a loop that hangs loses the input."""
+        return TransmitStatus(self._lib.qnnt_transmitter_heartbeat(self._h()))
+
+    @property
+    def credit(self) -> int:
+        """Messages that may be sent now without waiting; 0 while not connected."""
+        return int(self._lib.qnnt_transmitter_credit(self._h()))
+
+    @property
+    def connected(self) -> bool:
+        return bool(self._lib.qnnt_transmitter_connected(self._h()))
+
+    @property
+    def lease(self) -> float:
+        """The connected receiver's lease in seconds; 0 for a shared receiver."""
+        return self._lib.qnnt_transmitter_lease(self._h()) / 1000.0
+
+    @property
+    def dropped(self) -> int:
+        """keep_last: messages dropped here because newer ones came first."""
+        return int(self._lib.qnnt_transmitter_dropped(self._h()))
+
+    def wait_connected(self, timeout: float = 5.0) -> bool:
+        deadline = self._node.now_micros() + int(timeout * 1e6)
+        while not self.connected:
+            if self._node.now_micros() >= deadline:
+                return False
+            self._lib.qnnt_sleep_ms(10)
+        return True
+
+    def close(self) -> None:
+        if self._handle is None:
+            return
+        handle, self._handle = self._handle, None
+        self._lib.qnnt_transmitter_close(handle)
+        self._node._transmitters.discard(self)
 
 
 @dataclass(frozen=True)
@@ -341,6 +458,7 @@ class Node:
         self._batch_size = 0
         self._batch: Any = None
         self._count = C.c_size_t()
+        self._transmitters: set[Transmitter] = set()
 
     # --- lifecycle ---------------------------------------------------------------
 
@@ -354,6 +472,10 @@ class Node:
         if self._closed:
             return
         self._closed = True
+        # Before deinit, so a transmitter's thread is stopped by its own close rather than
+        # left to the node's teardown.
+        for tx in list(self._transmitters):
+            tx.close()
         self._lib.qnnt_deinit()
         if Node._open is self:
             Node._open = None
@@ -593,6 +715,63 @@ class Node:
         pat = self._topic_bytes(pattern)
         name = self._topic_bytes(topic)
         return bool(self._lib.qnnt_topic_matches(pat, len(pat), name, len(name)))
+
+    # --- receive / transmit ------------------------------------------------------
+
+    def receiver(
+        self,
+        name: str,
+        *,
+        credit: int = 32,
+        max_bytes: int = 0,
+        schema: str = "",
+        mode: str = "shared",
+        lease: float = 0.5,
+        delivery: str = "strict",
+        keep: int = 1,
+    ) -> None:
+        """Receive on `name`: transmitters anywhere push TOLD frames to it, delivered
+        into the queue `poll` drains, each a `Message` whose topic is `name`.
+
+        Nothing is dropped for want of room: a full queue holds the transmitters up
+        instead, through `credit`, the messages each may have in flight.
+        `mode="exclusive"` admits one transmitter at a time, with a higher priority
+        taking over and silence past `lease` seconds losing it. `delivery="keep_last"`
+        lets transmitters drop all but their newest `keep` messages rather than wait.
+        """
+        if mode not in _MODE or delivery not in ("strict", "keep_last"):
+            raise ValueError(f"receiver({name}): mode is shared or exclusive, delivery strict or keep_last")
+        raw = self._topic_bytes(name)
+        sch = schema.encode("utf-8")
+        opts = _CReceiverOptions(
+            max_bytes=max_bytes, credit=credit, keep=keep, lease_ms=int(lease * 1000),
+            mode=_MODE[mode], delivery=_DELIVERY[delivery], schema=sch or None, schema_len=len(sch),
+        )
+        _check(self._lib, self._lib.qnnt_add_receiver_queue(raw, len(raw), C.byref(opts)), f"receiver({name})")
+
+    def remove_receiver(self, name: str) -> bool:
+        """Stop receiving on `name`. False when no receiver of that name runs here."""
+        raw = self._topic_bytes(name)
+        return self._lib.qnnt_remove_receiver(raw, len(raw)) == 0
+
+    def transmitter(
+        self, name: str, *, priority: int = 0, schema: str = "", delivery: str | None = None
+    ) -> Transmitter:
+        """Open a transmitter to the receiver called `name`. It finds the receiver, and
+        finds it again after a restart, by itself. `delivery` None follows the receiver;
+        naming one is refused by a receiver declaring the other."""
+        if delivery not in _DELIVERY:
+            raise ValueError(f"transmitter({name}): delivery is None, strict or keep_last")
+        raw = self._topic_bytes(name)
+        sch = schema.encode("utf-8")
+        opts = _CTransmitterOptions(schema=sch or None, schema_len=len(sch), priority=priority,
+                                    delivery=_DELIVERY[delivery])
+        handle = self._lib.qnnt_transmitter_open(raw, len(raw), C.byref(opts))
+        if not handle:
+            raise Error(1, "failed", f"transmitter({name})")
+        tx = Transmitter(self, name, handle)
+        self._transmitters.add(tx)
+        return tx
 
     # --- receiving ---------------------------------------------------------------
 
