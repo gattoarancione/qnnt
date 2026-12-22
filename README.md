@@ -122,6 +122,7 @@ zig build cat -- test/topic-a   # read it
 | **Direct data plane** | Subscribers dial publishers. The registry never carries a message. |
 | **Local sockets** | On one host, subscribers reach publishers over a Unix socket; between hosts, over TCP. A failed socket falls back to TCP. |
 | **Procedure** | A name in the same directory, marked as request/reply rather than a stream. One connection per call; a requester dials the responder directly, as a subscriber dials a publisher. |
+| **Receiver** | A name in the same directory that transmitters push to, the reverse of a topic: the receiver grants each transmitter credit, and a transmitter never sends more than it holds. Zig only so far; see `proposals/receive-transmit.md`. |
 | **Federation** | Registries exchange directories over port 2223, gated by `QNNT_CLUSTER_KEY`. Entries carry their origin and version so merges converge without a coordinator. |
 | **Warm standby** | Every node keeps a mirrored copy of the directory, so registry takeover is ~0.2 s instead of a rebuild. |
 | **Node id** | A random per-process id. Identity for merge rules — never parsed as an address. |
@@ -134,7 +135,8 @@ zig build cat -- test/topic-a   # read it
 - **Callback or queue** delivery; the queue is what the managed-runtime bindings use
 - **Per-topic teardown** — `removePublisher` / `removeSubscriber` stop one topic, node stays up
 - **Request/reply** — `addResponder` + `request`, with a non-blocking `requestBegin` that returns a ticket
-- **Events**: subscriber connected/disconnected, publisher connected/disconnected/stale/resumed
+- **Receive/transmit** (Zig only so far) — `addReceiver` + `openTransmitter`: many transmitters push TOLD frames to one receiver, paced by the credit it grants, served in turn
+- **Events**: subscriber connected/disconnected, publisher connected/disconnected/stale/resumed, transmitter and receiver attached/detached
 - **Federation** across hosts, any topology, with observed-address substitution
 - **Registry failover** with a warm directory mirror
 - **Forwardable publisher ports** (`QNNT_PUBLISHER_PORTS`) for firewall and WireGuard setups

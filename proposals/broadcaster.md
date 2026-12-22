@@ -193,7 +193,9 @@ This depends on `proposals/receive-transmit.md`, which isn't implemented yet. Th
 broadcaster's part:
 
 - A transmitter's message is replicated to **every receiver** of that name. Several receivers
-  are expected here: a controller and a logger, or the same setpoint to several drives.
+  are expected here: a controller and a logger, or the same setpoint to several drives. This
+  is the broadcaster's own feature: on the direct path a name has one receiver
+  (`proposals/receive-transmit.md`, open question 7).
 - **Credit across the hop:** the broadcaster grants a transmitter the smallest credit any
   `strict` receiver of the name has left, and refills it as they grant more. A `keep_last`
   receiver doesn't hold the transmitter back; it gets the newest message per transmitter.

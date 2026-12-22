@@ -1794,6 +1794,11 @@ test "the entry kind survives the wire, and a peer that omits it still federates
     const with_kind = "bb" ** 16 ++ " 7 remote/proc 10.0.0.4 7101 0 1";
     var new_it = std.mem.tokenizeAny(u8, with_kind, " \t\r\n");
     try testing.expectEqual(qnnt.EntryKind.responder, parseFedEntry(&new_it).?.kind);
+    const receiver = "bb" ** 16 ++ " 7 arm/targets 10.0.0.4 7103 0 2 2";
+    var receiver_it = std.mem.tokenizeAny(u8, receiver, " \t\r\n");
+    const rx = parseFedEntry(&receiver_it).?;
+    try testing.expectEqual(qnnt.EntryKind.receiver, rx.kind);
+    try testing.expectEqual(@as(u8, 2), rx.stream);
 
     // A kind this build does not know comes from a peer NEWER than it. The entry is still a
     // real endpoint worth holding, so it degrades to a stream rather than being dropped.

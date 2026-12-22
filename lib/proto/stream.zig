@@ -27,8 +27,8 @@
 //!
 //!          offset  size  field
 //!               0     4  length of what follows, little-endian
-//!               4     1  kind: 1 data, 2 bell, 3 to_ring; a reader skips a kind it
-//!                        does not know
+//!               4     1  kind: 1 data, 2 bell, 3 to_ring, 4 credit, 5 heartbeat,
+//!                        6 lease_lost; a reader skips a kind it does not know
 //!               5     1  flags, 0
 //!               6     2  count, little-endian
 //!               8     8  seq of the first message, little-endian
@@ -37,6 +37,20 @@
 //! a `to_ring` item, sent with the segment's descriptor attached (SCM_RIGHTS), carries a
 //! `RingOffer`, and from it on the topic's data is in the ring until a record there hands
 //! back. While a reader sleeps on an empty ring, `bell` items (no body) wake it.
+//!
+//! Receive/transmit (proposals/receive-transmit.md) uses the same framing the other way
+//! round. The transmitter dials and speaks first with its own verb, so neither side can
+//! take the other's peer for its own:
+//!
+//!          QNNT/2 transmit arm/targets framing=told priority=0 delivery=strict schema=arm/2
+//!
+//! The receiver answers as a publisher does, with the window and the largest message:
+//!
+//!          \xFFQNNT/2 welcome delivery=strict credit=32 max=4096
+//!
+//! Then the transmitter sends `data` items, never more messages than it holds credit for,
+//! and the receiver returns credit in `credit` items, bare headers whose `count` is the
+//! grant.
 //!
 //! The numbers are what make dropped messages countable once a subscriber may ask for only
 //! the newest (`keep_last`): a gap in `seq` is exactly the messages it did not get. On a
@@ -71,6 +85,12 @@ pub const Kind = enum(u8) {
     bell = 2,
     /// Move to the ring whose descriptor came with this item; body a `RingOffer`.
     to_ring = 3,
+    /// Receiver to transmitter: `count` more messages may be sent. No body.
+    credit = 4,
+    /// Transmitter to receiver: still here, with nothing to send. No body.
+    heartbeat = 5,
+    /// Receiver to transmitter: the exclusive lease is gone; body the reason, then close.
+    lease_lost = 6,
     _,
 };
 
@@ -184,15 +204,19 @@ pub const Hello = struct {
 };
 
 pub const Answer = union(enum) {
-    welcome: struct { delivery: Delivery, keep: u16 = 1 },
+    /// `credit` and `max` are a receiver's, and 0 in a publisher's welcome, which omits them.
+    welcome: struct { delivery: Delivery, keep: u16 = 1, credit: u32 = 0, max: u32 = 0 },
     /// The reason, borrowed from the line.
     refuse: []const u8,
 
     pub fn format(a: Answer, buf: []u8) []const u8 {
         return switch (a) {
-            .welcome => |w| switch (w.delivery) {
+            .welcome => |w| if (w.credit == 0) switch (w.delivery) {
                 .strict => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=strict\n", .{version}),
                 .keep_last => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=keep_last keep={d}\n", .{ version, w.keep }),
+            } else switch (w.delivery) {
+                .strict => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=strict credit={d} max={d}\n", .{ version, w.credit, w.max }),
+                .keep_last => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=keep_last keep={d} credit={d} max={d}\n", .{ version, w.keep, w.credit, w.max }),
             },
             .refuse => |reason| std.fmt.bufPrint(buf, "\xffQNNT/{d} refuse {s}\n", .{ version, reason }),
         } catch unreachable;
@@ -209,16 +233,92 @@ pub const Answer = union(enum) {
         if (std.mem.eql(u8, verb, "welcome")) {
             var delivery: Delivery = .strict;
             var keep: u16 = 1;
+            var credit: u32 = 0;
+            var max: u32 = 0;
             while (it.next()) |kv| {
                 if (std.mem.startsWith(u8, kv, "delivery=")) delivery = Delivery.parse(kv["delivery=".len..]) orelse return null;
                 if (std.mem.startsWith(u8, kv, "keep=")) keep = std.fmt.parseInt(u16, kv["keep=".len..], 10) catch return null;
+                if (std.mem.startsWith(u8, kv, "credit=")) credit = std.fmt.parseInt(u32, kv["credit=".len..], 10) catch return null;
+                if (std.mem.startsWith(u8, kv, "max=")) max = std.fmt.parseInt(u32, kv["max=".len..], 10) catch return null;
             }
-            return .{ .welcome = .{ .delivery = delivery, .keep = keep } };
+            return .{ .welcome = .{ .delivery = delivery, .keep = keep, .credit = credit, .max = max } };
         }
         if (std.mem.eql(u8, verb, "refuse")) return .{ .refuse = std.mem.trim(u8, it.rest(), " ") };
         return null;
     }
 };
+
+/// The largest window a receiver may grant: a grant rides in a header's 16-bit `count`.
+pub const max_credit: u32 = std.math.maxInt(u16);
+
+/// Why a receiver refuses, the first word after `refuse`. A transmitter reports the line.
+pub const refuse_framing = "framing";
+pub const refuse_schema = "schema";
+pub const refuse_delivery = "delivery";
+pub const refuse_not_a_receiver = "not_a_receiver";
+pub const refuse_not_a_topic = "not_a_topic";
+
+/// A transmitter's first line. Its own verb, not `hello`, so a publisher that is dialled
+/// by one by mistake can tell, and a receiver can tell a misdirected subscriber.
+pub const Transmit = struct {
+    /// The receiver it means to reach; checked against the one it reached.
+    name: []const u8,
+    /// `told` is the only framing so far. Carried so a later one is refused, not misread.
+    framing: []const u8 = "told",
+    /// Empty when the transmitter states none, which any receiver accepts.
+    schema: []const u8 = "",
+    priority: u8 = 0,
+    delivery: Delivery = .strict,
+    keep: u16 = 1,
+
+    /// The line, newline included, or null if it would not fit in `max_line`.
+    pub fn format(t: Transmit, buf: []u8) ?[]const u8 {
+        var w: std.Io.Writer = .fixed(buf[0..@min(buf.len, max_line)]);
+        w.print("QNNT/{d} transmit {s} framing={s} priority={d} delivery={t}", .{ version, t.name, t.framing, t.priority, t.delivery }) catch return null;
+        if (t.delivery == .keep_last) w.print(" keep={d}", .{t.keep}) catch return null;
+        if (t.schema.len != 0) w.print(" schema={s}", .{t.schema}) catch return null;
+        w.writeByte('\n') catch return null;
+        return w.buffered();
+    }
+
+    /// Null for anything that is not a `transmit` of this version or later. Slices borrow
+    /// from `line`. Unknown keys are ignored, as in `hello`.
+    pub fn parse(line: []const u8) ?Transmit {
+        var it = std.mem.tokenizeAny(u8, line, " \t\r\n");
+        const magic = it.next() orelse return null;
+        if (!std.mem.startsWith(u8, magic, "QNNT/")) return null;
+        const v = std.fmt.parseInt(u8, magic["QNNT/".len..], 10) catch return null;
+        if (v < version) return null;
+        const verb = it.next() orelse return null;
+        if (!std.mem.eql(u8, verb, "transmit")) return null;
+        var t: Transmit = .{ .name = it.next() orelse return null };
+        if (std.mem.indexOfScalar(u8, t.name, '=') != null) return null;
+        while (it.next()) |kv| {
+            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+            const key = kv[0..eq];
+            const value = kv[eq + 1 ..];
+            if (std.mem.eql(u8, key, "framing")) {
+                t.framing = value;
+            } else if (std.mem.eql(u8, key, "schema")) {
+                t.schema = value;
+            } else if (std.mem.eql(u8, key, "priority")) {
+                t.priority = std.fmt.parseInt(u8, value, 10) catch return null;
+            } else if (std.mem.eql(u8, key, "delivery")) {
+                t.delivery = Delivery.parse(value) orelse return null;
+            } else if (std.mem.eql(u8, key, "keep")) {
+                t.keep = std.fmt.parseInt(u16, value, 10) catch return null;
+                if (t.keep == 0 or t.keep > max_keep) return null;
+            }
+        }
+        return t;
+    }
+};
+
+/// Whether `line` is some `QNNT/` handshake line, of any verb: what a publisher refuses when
+/// it is not a `hello`, rather than serve it as a subscriber that predates the handshake.
+pub fn isHandshakeLine(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "QNNT/");
+}
 
 // -- tests ------------------------------------------------------------------------------
 
@@ -279,4 +379,53 @@ test "a ring offer round trips" {
     const o: RingOffer = .{ .capacity = 4 << 20, .control_bytes = 16384, .slot = 59 };
     const b = o.encode();
     try testing.expectEqual(o, RingOffer.decode(&b));
+}
+
+test "a transmit line round-trips, and is neither a hello nor taken for one" {
+    var buf: [max_line]u8 = undefined;
+    const line = (Transmit{ .name = "arm/targets", .schema = "arm/2", .priority = 7 }).format(&buf).?;
+    try testing.expectEqualStrings("QNNT/2 transmit arm/targets framing=told priority=7 delivery=strict schema=arm/2\n", line);
+    const t = Transmit.parse(line).?;
+    try testing.expectEqualStrings("arm/targets", t.name);
+    try testing.expectEqualStrings("told", t.framing);
+    try testing.expectEqualStrings("arm/2", t.schema);
+    try testing.expectEqual(@as(u8, 7), t.priority);
+    try testing.expectEqual(Delivery.strict, t.delivery);
+    try testing.expect(Hello.parse(line) == null);
+    try testing.expect(Transmit.parse("QNNT/2 hello delivery=strict ring=0\n") == null);
+    try testing.expect(isHandshakeLine(line));
+
+    const lossy = Transmit.parse((Transmit{ .name = "x", .delivery = .keep_last, .keep = 3 }).format(&buf).?).?;
+    try testing.expectEqual(Delivery.keep_last, lossy.delivery);
+    try testing.expectEqual(@as(u16, 3), lossy.keep);
+    try testing.expectEqualStrings("", lossy.schema);
+
+    // A name is required, and a key in its place is not one.
+    try testing.expect(Transmit.parse("QNNT/2 transmit\n") == null);
+    try testing.expect(Transmit.parse("QNNT/2 transmit framing=told\n") == null);
+    try testing.expect(Transmit.parse("QNNT/2 transmit x priority=300\n") == null);
+    try testing.expect(Transmit.parse("QNNT/1 transmit x\n") == null);
+    // Too long for a handshake line: refused at the source.
+    const long_name: [max_line]u8 = @splat('n');
+    try testing.expect((Transmit{ .name = &long_name }).format(&buf) == null);
+}
+
+test "a receiver's welcome carries the window and the size; a publisher's does not" {
+    var buf: [max_line]u8 = undefined;
+    const rx = (Answer{ .welcome = .{ .delivery = .strict, .credit = 32, .max = 4096 } }).format(&buf);
+    try testing.expectEqualStrings("\xffQNNT/2 welcome delivery=strict credit=32 max=4096\n", rx);
+    const w = Answer.parse(rx).?.welcome;
+    try testing.expectEqual(@as(u32, 32), w.credit);
+    try testing.expectEqual(@as(u32, 4096), w.max);
+    const pubw = (Answer{ .welcome = .{ .delivery = .strict } }).format(&buf);
+    try testing.expectEqualStrings("\xffQNNT/2 welcome delivery=strict\n", pubw);
+    try testing.expectEqual(@as(u32, 0), Answer.parse(pubw).?.welcome.credit);
+}
+
+test "a credit item is a bare header whose count is the grant" {
+    const b = (Header{ .len = 0, .kind = .credit, .count = 16, .seq = 0 }).encode();
+    const h = Header.decode(&b);
+    try testing.expectEqual(Kind.credit, h.kind);
+    try testing.expectEqual(@as(u16, 16), h.count);
+    try testing.expectEqual(@as(u32, 0), h.len);
 }

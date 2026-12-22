@@ -434,7 +434,8 @@ Q_SIGNALS:
     /// topic now has, so `count == 1` is the moment publishing becomes worthwhile.
     void subscriberConnected(const QString& topic, const QString& peer, int count);
 
-    /// A subscriber's connection was found broken while publishing to it.
+    /// A subscriber left: a write to it failed, or the publisher found it had hung up,
+    /// which it looks for when another subscriber arrives and every 2 s.
     void subscriberDisconnected(const QString& topic, const QString& peer, int count);
 
     /// One of this node's subscriptions attached to a publisher.

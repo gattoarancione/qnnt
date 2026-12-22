@@ -771,7 +771,8 @@ instead of sleeping for a guess.
 eight events
 
     subscriber_connected      a subscriber attached to one of this node's publishers
-    subscriber_disconnected   its connection was found broken while publishing to it
+    subscriber_disconnected   it left: a write to it failed, or the publisher found it had
+                              hung up (looked for on each arrival and every 2 s)
     publisher_connected       one of this node's subscriptions attached
     publisher_disconnected    the publisher closed the stream (the subscription retries)
     publisher_stale           nothing has arrived for the stale timeout, if one is set

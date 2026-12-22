@@ -124,6 +124,41 @@ pub const conflict_window_us: u64 = 30 * std.time.us_per_s;
 /// lib/proto/fed_entry.zig with the line that carries it.
 pub const EntryKind = proto.EntryKind;
 
+/// A receiver's contract text, held inline like `LocalPath` so an entry owns no allocation
+/// for it.
+pub const Contract = struct {
+    buf: [max_len]u8 = undefined,
+    len: u8 = 0,
+
+    pub const max_len = 200;
+
+    pub fn slice(c: *const Contract) []const u8 {
+        return c.buf[0..c.len];
+    }
+
+    /// Appends one token, separated by a space; false when it would not fit.
+    fn append(c: *Contract, token: []const u8) bool {
+        const sep: usize = @intFromBool(c.len != 0);
+        if (c.len + sep + token.len > max_len) return false;
+        if (sep == 1) {
+            c.buf[c.len] = ' ';
+            c.len += 1;
+        }
+        @memcpy(c.buf[c.len..][0..token.len], token);
+        c.len += @intCast(token.len);
+        return true;
+    }
+};
+
+/// What an entry of `kind` is called in a refusal.
+fn kindNoun(kind: EntryKind) []const u8 {
+    return switch (kind) {
+        .topic => "topic",
+        .responder => "procedure",
+        .receiver => "receiver",
+    };
+}
+
 pub const TopicEntry = struct {
     endpoint: net.IpAddress,
     /// The same publisher's Unix socket, for subscribers on this host. Only meaningful
@@ -140,6 +175,10 @@ pub const TopicEntry = struct {
     /// `sub` replies, for tools and for a subscriber to know before it dials; not federated,
     /// since the handshake says the same thing on every connection.
     never_blocks: bool = false,
+    /// A receiver's accept contract as it registered it, `key=value` tokens separated by
+    /// spaces, for `rx-find` and tools. Empty for every other kind. Not federated: the
+    /// handshake states it on every connection, which is what a transmitter goes by.
+    contract: Contract = .{},
     first_us: u64, // first time this topic was registered
     last_us: u64, // most recent refresh
 
@@ -293,7 +332,7 @@ pub fn isShuttingDown() bool {
 // global flag OR this token's, so a topic can be stopped on its own and a node shutdown
 // still stops all of them.
 
-const TopicKind = enum { publisher, subscriber, responder };
+const TopicKind = enum { publisher, subscriber, responder, receiver, transmitter };
 
 const TopicToken = struct {
     /// Owned, and the name the workers themselves use -- so a topic's name outlives the
@@ -1104,7 +1143,8 @@ fn forgetTopicDelivery(topic: []const u8) void {
 pub const Event = enum(c_int) {
     /// A subscriber connected to one of this node's publishers.
     subscriber_connected = 0,
-    /// A subscriber's connection was found broken while publishing to it.
+    /// A subscriber left: a write to it failed, or its publisher found it had hung up,
+    /// which it looks for when another subscriber arrives and every 2 s.
     subscriber_disconnected = 1,
     /// This node's subscription attached to a publisher.
     publisher_connected = 2,
@@ -1123,6 +1163,20 @@ pub const Event = enum(c_int) {
     /// `subscribers` is how many, since the previous such event. At most one a second per
     /// subscription, and one more when the stream ends.
     messages_skipped = 7,
+    /// A transmitter connected to one of this node's receivers; `subscribers` is how many
+    /// that receiver now has.
+    transmitter_attached = 8,
+    /// A transmitter's connection to one of this node's receivers ended.
+    transmitter_detached = 9,
+    /// This node's transmitter connected to its receiver.
+    receiver_attached = 10,
+    /// This node's transmitter lost its receiver; it keeps trying to reach one.
+    receiver_detached = 11,
+    /// Credit arrived for a transmitter that `tryTransmit` had found without any.
+    credit_available = 12,
+    /// The receiver refused this node's transmitter; `peer` is its reason. Once per run of
+    /// refusals, as for `subscription_refused`.
+    transmit_refused = 13,
 };
 
 /// `peer` is the address the event concerns, as text, or empty when there is none to name.
@@ -1480,6 +1534,19 @@ pub const Qnnt = struct {
     pub const addResponder = &addResponderRun;
     /// Stop serving it, and drop its registration. Sibling of `removePublisher`.
     pub const removeResponder = &@import("qnnt.zig").removeResponder;
+    /// Receive on a name: transmitters push to it, paced by the credit it grants.
+    /// proposals/receive-transmit.md.
+    pub const addReceiver = &addReceiverRun;
+    pub const removeReceiver = &@import("qnnt.zig").removeReceiver;
+    /// Transmit to a named receiver; see `Transmitter`.
+    pub const openTransmitter = &openTransmitterRun;
+    pub const ReceiverOptions = @import("qnnt.zig").ReceiverOptions;
+    pub const ReceiverHandler = @import("qnnt.zig").ReceiverHandler;
+    pub const TransmitterInfo = @import("qnnt.zig").TransmitterInfo;
+    pub const TransmitterOptions = @import("qnnt.zig").TransmitterOptions;
+    pub const Transmitter = @import("qnnt.zig").Transmitter;
+    pub const TransmitError = @import("qnnt.zig").TransmitError;
+    pub const TryTransmit = @import("qnnt.zig").TryTransmit;
 
     /// One request, on the calling thread, returning when the reply arrives or the timeout
     /// expires. A control-plane call: it costs a connection. See `requestRun`.
@@ -1718,6 +1785,57 @@ fn clientCommand(command: []const u8) !Reply {
         const local = if (it.next()) |extra| parseUnixUri(extra) orelse LocalPath{} else LocalPath{};
         try registerTopic(name, endpoint, node_id, .responder, local, 1, false);
         try buffer.print(allocator, "ok\n", .{});
+    } else if (eqlAny(verb, &.{"rx"})) {
+        // "rx <name> tcp://<host>:<port> [unix://path] [v=2] key=value..." -- a receiver
+        // registering its endpoint and its accept contract (proposals/receive-transmit.md).
+        const name = it.next() orelse return usageReply(&buffer, "rx <name> <uri> [unix://path] [v=2] [key=value...]");
+        const uri = it.next() orelse return usageReply(&buffer, "rx <name> <uri> [unix://path] [v=2] [key=value...]");
+        const endpoint = parseTcpUri(uri) catch {
+            try buffer.print(allocator, "error: malformed uri '{s}', expected tcp://<host>:<port>\n", .{uri});
+            return ownedReply(&buffer);
+        };
+        var local: LocalPath = .{};
+        var stream: u8 = 1;
+        var contract: Contract = .{};
+        while (it.next()) |extra| {
+            if (parseUnixUri(extra)) |path| {
+                local = path;
+            } else if (std.mem.eql(u8, extra, proto.stream.advert_token)) {
+                stream = proto.stream.version;
+            } else if (std.mem.indexOfScalar(u8, extra, '=') != null) {
+                // A contract longer than the entry holds is cut at a token boundary: it is a
+                // hint for tools, and the handshake states it in full anyway.
+                _ = contract.append(extra);
+            }
+        }
+        try registerTopic(name, endpoint, node_id, .receiver, local, stream, false);
+        setContract(name, contract);
+        try buffer.print(allocator, "ok\n", .{});
+    } else if (eqlAny(verb, &.{"rx-find"})) {
+        // `sub` for receivers, refusing any other kind so a transmitter never dials a
+        // publisher or a responder.
+        const name = it.next() orelse return usageReply(&buffer, "rx-find <name>");
+        directory_mutex.lockUncancelable(io);
+        defer directory_mutex.unlock(io);
+        if (directory.get(name)) |entry| {
+            if (entry.kind != .receiver) {
+                try buffer.print(allocator, "error: {s} is a {s}, not a receiver\n", .{ name, kindNoun(entry.kind) });
+            } else if (!federation.entryIsServable(&entry, @intCast(nowMicrosFn()))) {
+                try buffer.print(allocator, "error: receiver {s} expired\n", .{name});
+            } else {
+                try buffer.print(allocator, "tcp://{f}\n", .{entry.endpoint});
+                if (entry.local and entry.local_path.isSet()) {
+                    try buffer.print(allocator, "unix://{s}\n", .{entry.local_path.slice()});
+                }
+                if (entry.stream >= proto.stream.version) {
+                    try buffer.print(allocator, "{s}\n", .{proto.stream.advert_token});
+                }
+                var tokens = std.mem.tokenizeScalar(u8, entry.contract.slice(), ' ');
+                while (tokens.next()) |token| try buffer.print(allocator, "{s}\n", .{token});
+            }
+        } else {
+            try buffer.print(allocator, "error: receiver {s} not found\n", .{name});
+        }
     } else if (eqlAny(verb, &.{"rpc-find"})) {
         // `sub` for procedures, and deliberately a separate verb: it refuses to answer for
         // a streaming topic. A requester that got a publisher's address here would send a
@@ -1727,7 +1845,7 @@ fn clientCommand(command: []const u8) !Reply {
         defer directory_mutex.unlock(io);
         if (directory.get(name)) |entry| {
             if (entry.kind != .responder) {
-                try buffer.print(allocator, "error: {s} is a topic, not a procedure\n", .{name});
+                try buffer.print(allocator, "error: {s} is a {s}, not a procedure\n", .{ name, kindNoun(entry.kind) });
             } else if (!federation.entryIsServable(&entry, @intCast(nowMicrosFn()))) {
                 try buffer.print(allocator, "error: procedure {s} expired\n", .{name});
             } else {
@@ -1751,7 +1869,7 @@ fn clientCommand(command: []const u8) !Reply {
             // The mirror of `rpc-find`'s check: a subscriber handed a responder's address
             // would connect and wait for a stream that only arrives in reply to a request.
             if (entry.kind != .topic) {
-                try buffer.print(allocator, "error: {s} is a procedure, not a topic\n", .{topic});
+                try buffer.print(allocator, "error: {s} is a {s}, not a topic\n", .{ topic, kindNoun(entry.kind) });
             } else
             // A remote entry whose origin has gone quiet is withheld rather than handed
             // out: pointing a subscriber at an unreachable host only makes it retry.
@@ -1908,6 +2026,9 @@ fn writeHelp(buffer: *std.ArrayList(u8)) !void {
         \\#                        refuses strict subscribers
         \\#   pub <topic> <uri> [unix://path] [v=2] [block=never]
         \\#                        register or refresh a topic's publisher endpoint
+        \\#   rx <name> <uri> [unix://path] [v=2] [key=value...]
+        \\#                        register or refresh a receiver and its accept contract
+        \\#   rx-find <name>       resolve a receiver: its URI, unix:// path, v=2, contract
         \\#   epoch                who holds the directory, and its version
         \\#   port <topic> [skip n] the port that topic should listen on, 0 for 'any'
         \\#   mirror [id epoch]    the directory, or 'unchanged' if you are current
@@ -2190,6 +2311,15 @@ fn writeStatus(buffer: *std.ArrayList(u8)) !void {
 // Record (or refresh) a topic's publisher endpoint in the discovery directory.
 // The topic key arrives in a transient network buffer, so it is heap-owned on
 // first insert and left untouched on refresh.
+/// Set a receiver entry's contract, after `registerTopic` has made or refreshed it.
+fn setContract(name: []const u8, contract: Contract) void {
+    directory_mutex.lockUncancelable(io);
+    defer directory_mutex.unlock(io);
+    if (directory.getPtr(name)) |entry| {
+        if (entry.kind == .receiver) entry.contract = contract;
+    }
+}
+
 fn registerTopic(topic: []const u8, endpoint: net.IpAddress, origin: NodeId, kind: EntryKind, local_path: LocalPath, stream: u8, never_blocks: bool) !void {
     const now_us: u64 = @intCast(nowMicrosFn());
 
@@ -3123,6 +3253,8 @@ pub const default_registry_port = 2222;
 // env var or a constant.
 var registry_port: u16 = default_registry_port;
 pub var node_running = false;
+/// How many times the node has been started, so a handle that outlives a run can tell.
+var node_runs: u64 = 0;
 
 /// Set the port the next `run()` will use. Returns false while a node is running, since
 /// the value is already in use by its workers; stop the node first.
@@ -3519,8 +3651,10 @@ fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
 /// Subscribers dropped while the lock was held, reported once it is released: an event
 /// handler may call back into the library.
 const Lost = struct {
-    names: [8][64]u8 = undefined,
-    lens: [8]usize = @splat(0),
+    // Enough for a sweep that finds a backlog of departures at once, the first after an
+    // upgrade from a build that never looked; beyond it, they are still dropped and printed.
+    names: [64][64]u8 = undefined,
+    lens: [64]usize = @splat(0),
     len: usize = 0,
 
     fn add(l: *Lost, address: net.IpAddress) void {
@@ -3551,6 +3685,66 @@ fn dropSubscriber(topic: []const u8, list: *std.ArrayList(QnntNode), idx: usize,
     // Close before dropping it: swapRemove alone leaked the descriptor.
     releaseNode(node);
     _ = list.swapRemove(idx);
+}
+
+/// Whether a subscriber whose socket polled `revents` has gone. A subscriber sends nothing
+/// after its handshake but a ring reader's wake-ups, which mean nothing once read, so what
+/// is readable is read and dropped, and a read of 0 is the peer gone. Its next look sees
+/// what this one left: a peer that sent a wake-up and then closed is found on the next.
+fn subscriberGone(fd: std.c.fd_t, revents: @FieldType(std.c.pollfd, "revents")) bool {
+    if (revents & (std.c.POLL.ERR | std.c.POLL.NVAL) != 0) return true;
+    if (revents & (std.c.POLL.IN | std.c.POLL.HUP) == 0) return false;
+    var buf: [64]u8 = undefined;
+    const rc = std.c.recv(fd, &buf, buf.len, std.c.MSG.DONTWAIT);
+    if (rc == 0) return true;
+    if (rc > 0) return false;
+    const e = std.posix.errno(rc);
+    return e != .INTR and e != .AGAIN;
+}
+
+/// Drop the subscribers of `topic` that have hung up. Under `subscribers_mutex`.
+///
+/// Without this a publisher learned of a departure only when a write to it failed, so a
+/// topic published rarely kept every departed subscriber's socket, one per reconnect,
+/// until accept ran out of descriptors. Called when a subscriber arrives, which is when
+/// churn happens, and from the publisher's refresh loop for when nobody arrives.
+fn reapDeparted(topic: []const u8, list: *std.ArrayList(QnntNode), lost: *Lost) void {
+    const batch = 64;
+    var hi = list.items.len;
+    // From the back, a batch at a time: a drop swaps the last subscriber into its place,
+    // and every one after it has already been looked at.
+    while (hi > 0) {
+        const lo = hi -| batch;
+        var fds: [batch]std.c.pollfd = undefined;
+        for (list.items[lo..hi], fds[0 .. hi - lo]) |node, *f| {
+            f.* = .{ .fd = node.client.socket.handle, .events = std.c.POLL.IN, .revents = 0 };
+        }
+        const ready = std.c.poll(&fds, @intCast(hi - lo), 0);
+        if (ready > 0) {
+            var k = hi - lo;
+            while (k > 0) {
+                k -= 1;
+                if (fds[k].revents != 0 and subscriberGone(fds[k].fd, fds[k].revents)) {
+                    dropSubscriber(topic, list, lo + k, "closed", lost);
+                }
+            }
+        }
+        hi = lo;
+    }
+}
+
+/// `reapDeparted` for a publisher's refresh loop: takes the lock, and reports after it.
+fn sweepDeparted(topic: []const u8) void {
+    var lost: Lost = .{};
+    var remaining: usize = 0;
+    {
+        subscribers_mutex.lockUncancelable(io);
+        defer subscribers_mutex.unlock(io);
+        const list = subscribers.getPtr(topic) orelse return;
+        reapDeparted(topic, list, &lost);
+        remaining = list.items.len;
+    }
+    lost.emit(topic, remaining);
 }
 
 // -- the ring, publisher's side -------------------------------------------------------------
@@ -3782,15 +3976,8 @@ fn ringWaitRoom(w: *ring.Writer, topic: []const u8, list: *std.ArrayList(QnntNod
         var k = n;
         while (k > 0) {
             k -= 1;
-            const ev = fds[k].revents;
-            if (ev == 0) continue;
-            var gone = ev & (std.c.POLL.ERR | std.c.POLL.NVAL) != 0;
-            if (!gone and ev & (std.c.POLL.IN | std.c.POLL.HUP) != 0) {
-                var buf: [64]u8 = undefined;
-                const rc = std.c.recv(fds[k].fd, &buf, buf.len, 0);
-                gone = rc == 0 or (rc < 0 and std.posix.errno(rc) != .INTR and std.posix.errno(rc) != .AGAIN);
-            }
-            if (gone) dropSubscriber(topic, list, at[k], "closed", lost);
+            if (fds[k].revents == 0) continue;
+            if (subscriberGone(fds[k].fd, fds[k].revents)) dropSubscriber(topic, list, at[k], "closed", lost);
         }
     }
 }
@@ -4366,7 +4553,21 @@ fn acceptHandshake(client: net.Stream, topic: []const u8) ?Accepted {
         filled += got.data.len;
     }
 
-    const hello = proto.stream.Hello.parse(line[0..filled]) orelse return legacy;
+    const hello = proto.stream.Hello.parse(line[0..filled]) orelse {
+        // A handshake line that is not a `hello` it can read -- a transmitter sent here by a
+        // directory gone wrong, or a subscriber asking for what it cannot have -- is
+        // refused by name rather than served as a subscriber that predates the handshake.
+        if (!proto.stream.isHandshakeLine(line[0..filled])) return legacy;
+        var refuse_buf: [proto.stream.max_line]u8 = undefined;
+        var reason_buf: [proto.stream.max_line - 32]u8 = undefined;
+        const reason = if (proto.stream.Transmit.parse(line[0..filled]) != null)
+            std.fmt.bufPrint(&reason_buf, "{s} {s} is a topic; subscribe to it", .{ proto.stream.refuse_not_a_receiver, topic }) catch proto.stream.refuse_not_a_receiver
+        else
+            "an unreadable hello";
+        var w = client.writer(io, &.{});
+        w.interface.writeAll((proto.stream.Answer{ .refuse = reason }).format(&refuse_buf)) catch {};
+        return null;
+    };
     var answer_buf: [proto.stream.max_line]u8 = undefined;
     var writer = client.writer(io, &.{});
     if (hello.delivery == .strict and neverBlocks(topic)) {
@@ -4397,10 +4598,17 @@ fn addSubscriber(token: *TopicToken, client: net.Stream, local: bool, accepted: 
     }
     const address: net.IpAddress = if (local) .{ .ip4 = .loopback(0) } else client.socket.address;
     var now_count: usize = 0;
+    // Departures found on the way in, reported after the lock, before the arrival.
+    var lost: Lost = .{};
+    var reaped_remaining: usize = 0;
+    var lost_emitted = false;
+    defer if (!lost_emitted) lost.emit(topic, reaped_remaining);
     {
         subscribers_mutex.lockUncancelable(io);
         defer subscribers_mutex.unlock(io);
         if (subscribers.getPtr(topic)) |list_ptr| {
+            reapDeparted(topic, list_ptr, &lost);
+            reaped_remaining = list_ptr.items.len;
             const id = next_subscriber_id;
             next_subscriber_id += 1;
             try list_ptr.append(allocator, .{
@@ -4433,6 +4641,9 @@ fn addSubscriber(token: *TopicToken, client: net.Stream, local: bool, accepted: 
     if (start_sender) |hub| {
         if (!spawnWorkerFor(token, lossySender, .{ token, hub })) hub.started = false;
     }
+
+    lost.emit(topic, reaped_remaining);
+    lost_emitted = true;
 
     // Emitted after the lock is released: a handler is free to call back into the
     // library, and `subscriberCount` would deadlock against this very mutex.
@@ -4549,6 +4760,8 @@ fn registerOnce(topic: []const u8, endpoint: net.IpAddress, local: LocalPath) !v
 
 fn registerLoop(token: *TopicToken, endpoint: net.IpAddress, local: LocalPath) void {
     while (!token.stopping()) {
+        // First, so the subscriber list reported is the live one.
+        sweepDeparted(token.topic);
         registerOnce(token.topic, endpoint, local) catch {}; // registry not up yet / mid-failover
         if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
     }
@@ -5914,6 +6127,7 @@ pub fn nodeRun() bool {
     shutting_down.store(false, .monotonic);
     registry_since_us.store(0, .monotonic);
     node_running = true;
+    node_runs += 1;
 
     // Before the allocator and the workers, so there is as little already-faulted memory
     // as possible and MCL_FUTURE covers everything that follows.
@@ -6624,6 +6838,1047 @@ fn statusFromWire(value: u8) RpcStatus {
         5 => .too_large,
         else => .failed,
     };
+}
+
+// ---------------------------------------------------------------- receive / transmit
+//
+// proposals/receive-transmit.md, phase 1: shared receivers, strict delivery, credit.
+//
+// A receiver is one thread polling its listeners and every transmitter's socket, so the
+// handler sees one message at a time, as a responder's does, and the transmitters are
+// served round-robin by construction: each pass hands over at most one message from each.
+// Credit, not the thread, is what keeps a fast transmitter from crowding out the others:
+// it can never have more than its window in flight, so its share of the passes is its
+// share of the windows.
+//
+// A transmitter is a handle and one thread. The thread finds the receiver, holds the
+// connection and reads credit; the caller's own thread writes, so a message is on the
+// wire when `transmit` returns, and nothing is queued behind the caller's back.
+
+pub const ReceiverOptions = struct {
+    /// The largest message accepted; 0 means the node's `maxFrameBytes()`, and more than
+    /// that is refused.
+    max_bytes: u32 = 0,
+    /// A schema name and version such as `arm.targets/2`, compared as an opaque string.
+    /// Empty accepts any transmitter; otherwise one stating another schema, or none, is
+    /// refused at connect.
+    schema: []const u8 = "",
+    /// Messages each transmitter may have in flight, 1 to 65535.
+    credit: u16 = 32,
+};
+
+/// Who sent a message, as a receiver's handler is told. Borrowed for the call.
+pub const TransmitterInfo = struct {
+    /// This connection, unique on this node while it runs. A transmitter that reconnects
+    /// gets a new one.
+    id: u64,
+    /// The transmitter's address over TCP, "unix" over a Unix socket.
+    peer: []const u8,
+    priority: u8,
+    /// The message's number on its connection, from 1, with no gaps.
+    seq: u64,
+};
+
+/// Runs on the receiver's thread, one message at a time across all its transmitters. The
+/// frame borrows from the receiver's buffer and is valid for the call only. Returning is
+/// what consumes the message: credit goes back to its transmitter as handlers return.
+pub const ReceiverHandler = *const fn (name: []const u8, frame: Told.Frame, from: *const TransmitterInfo, context: ?*anyopaque) void;
+
+/// How long an accepted connection may take to send its first line. Nothing waits on it:
+/// the receiver polls, so a peer that says nothing costs only its socket until then.
+const rx_handshake_ms: u64 = 2000;
+
+/// Passes over the transmitters per poll round, at one message each. Bounded so new
+/// connections and the stop flag are seen while a backlog drains.
+const rx_passes_per_round = 64;
+
+const schema_max = 64;
+
+var rx_conn_ids: std.atomic.Value(u64) = .init(0);
+
+/// No SIGPIPE from a write to a peer that has gone: MSG_NOSIGNAL on each send where the
+/// system has it (`ring_nosignal`), and the socket option on Darwin, which does not.
+fn noSigpipe(fd: std.c.fd_t) void {
+    if (@hasDecl(std.c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+}
+
+/// Small writes both ways -- credit one way, small messages the other -- are the pattern
+/// Nagle's algorithm and delayed acknowledgements stall on.
+fn noDelay(fd: std.c.fd_t) void {
+    const one: c_int = 1;
+    _ = std.c.setsockopt(fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, &one, @sizeOf(c_int));
+}
+
+fn setNonBlocking(fd: std.c.fd_t) bool {
+    const flags = std.c.fcntl(fd, std.c.F.GETFL);
+    if (flags < 0) return false;
+    return std.c.fcntl(fd, std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) >= 0;
+}
+
+fn validSchema(schema: []const u8) bool {
+    if (schema.len > schema_max) return false;
+    for (schema) |ch| if (ch <= ' ' or ch == '=' or ch == 0x7f) return false;
+    return true;
+}
+
+// -- receiver ----------------------------------------------------------------------------
+
+const ReceiverConfig = struct {
+    max_bytes: u32,
+    /// Owned by the receiver's thread, which frees it.
+    schema: []u8,
+    credit: u16,
+    handler: ReceiverHandler,
+    context: ?*anyopaque,
+
+    /// Credit goes back once half the window has been consumed, so grants stay a small
+    /// fraction of the traffic.
+    fn grantAt(cfg: *const ReceiverConfig) u32 {
+        return @max(1, cfg.credit / 2);
+    }
+
+    /// The most bytes a transmitter keeping to its window can have buffered here: every
+    /// message it holds credit for, each in an item of its own, plus slack for heartbeats.
+    fn bufferLimit(cfg: *const ReceiverConfig) usize {
+        return @as(usize, cfg.credit) * (cfg.max_bytes + proto.stream.header_len) + 64 * 1024;
+    }
+};
+
+const RxConn = struct {
+    stream: net.Stream,
+    id: u64,
+    peer_buf: [64]u8 = undefined,
+    peer_len: u8 = 0,
+    attached: bool = false,
+    dead: bool = false,
+    /// Until attached: when it must have sent its line.
+    deadline_us: u64,
+    priority: u8 = 0,
+    /// Received and not yet consumed: `buf.items[start..]`.
+    buf: std.ArrayList(u8) = .empty,
+    start: usize = 0,
+    /// Messages left in the `data` item being consumed, which ends at `item_end`.
+    item_left: u32 = 0,
+    item_end: usize = 0,
+    /// The number of the next message in that item.
+    msg_seq: u64 = 0,
+    /// Messages it may still send: its credit, as this side counts it.
+    outstanding: u32 = 0,
+    /// Consumed since the last grant.
+    consumed: u32 = 0,
+    /// The `seq` its next `data` item must carry.
+    next_seq: u64 = 1,
+
+    fn fd(c: *const RxConn) std.c.fd_t {
+        return c.stream.socket.handle;
+    }
+
+    fn peer(c: *const RxConn) []const u8 {
+        return c.peer_buf[0..c.peer_len];
+    }
+
+    fn destroy(c: *RxConn) void {
+        c.buf.deinit(allocator);
+        c.stream.close(io);
+        allocator.destroy(c);
+    }
+
+    /// All of it or nothing: a transmitter whose socket will not take a few bytes is not
+    /// reading, and the receiver never waits on one.
+    fn send(c: *RxConn, bytes: []const u8) bool {
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const n = std.c.send(c.fd(), bytes[at..].ptr, bytes.len - at, ring_nosignal);
+            if (n > 0) {
+                at += @intCast(n);
+                continue;
+            }
+            if (n < 0 and std.posix.errno(n) == .INTR) continue;
+            return false;
+        }
+        return true;
+    }
+};
+
+fn newRxConn(stream: net.Stream, local: bool) ?*RxConn {
+    const fd = stream.socket.handle;
+    if (!setNonBlocking(fd)) {
+        stream.close(io);
+        return null;
+    }
+    noSigpipe(fd);
+    if (local) widenBuffers(fd) else noDelay(fd);
+    const c = allocator.create(RxConn) catch {
+        stream.close(io);
+        return null;
+    };
+    c.* = .{
+        .stream = stream,
+        .id = rx_conn_ids.fetchAdd(1, .monotonic) + 1,
+        .deadline_us = @as(u64, @intCast(nowMicrosFn())) + rx_handshake_ms * 1000,
+    };
+    const text = if (local) "unix" else std.fmt.bufPrint(&c.peer_buf, "{f}", .{stream.socket.address}) catch "?";
+    if (text.ptr != &c.peer_buf) @memcpy(c.peer_buf[0..text.len], text);
+    c.peer_len = @intCast(text.len);
+    return c;
+}
+
+/// Read what has arrived, without waiting. Marks the connection dead when it closed, broke,
+/// or sent more than its window allows.
+fn rxRead(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn) void {
+    // Move the unconsumed bytes down once they are at most half the buffer.
+    if (c.start > 0 and c.start * 2 >= c.buf.items.len) {
+        const rest = c.buf.items.len - c.start;
+        std.mem.copyForwards(u8, c.buf.items[0..rest], c.buf.items[c.start..]);
+        c.buf.items.len = rest;
+        if (c.item_left > 0) c.item_end -= c.start;
+        c.start = 0;
+    }
+    const limit = if (c.attached) cfg.bufferLimit() else proto.stream.max_line;
+    var taken: usize = 0;
+    while (taken < 1 << 20) {
+        c.buf.ensureUnusedCapacity(allocator, 64 * 1024) catch {
+            c.dead = true;
+            return;
+        };
+        const spare = c.buf.unusedCapacitySlice();
+        const n = std.c.read(c.fd(), spare.ptr, spare.len);
+        if (n > 0) {
+            c.buf.items.len += @intCast(n);
+            taken += @intCast(n);
+            if (c.buf.items.len - c.start > limit) {
+                if (c.attached) std.debug.print("receiver {s}: dropped {s}: it sent past its window\n", .{ name, c.peer() });
+                c.dead = true;
+                return;
+            }
+            continue;
+        }
+        if (n == 0) {
+            c.dead = true;
+            return;
+        }
+        switch (std.posix.errno(n)) {
+            .AGAIN => return,
+            .INTR => continue,
+            else => {
+                c.dead = true;
+                return;
+            },
+        }
+    }
+}
+
+/// Answer an accepted connection's first line, once it has arrived.
+fn rxHandshake(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn, attached: *usize) void {
+    const pending = c.buf.items[c.start..];
+    const nl = std.mem.indexOfScalar(u8, pending, '\n') orelse {
+        // Nothing yet. A subscriber that predates the handshake never sends anything,
+        // and is closed here once the wait is over.
+        if (@as(u64, @intCast(nowMicrosFn())) >= c.deadline_us or pending.len >= proto.stream.max_line) c.dead = true;
+        return;
+    };
+    const line = pending[0 .. nl + 1];
+    c.start += nl + 1;
+
+    var answer_buf: [proto.stream.max_line]u8 = undefined;
+    var reason_buf: [proto.stream.max_line - 32]u8 = undefined;
+    const t = proto.stream.Transmit.parse(line) orelse {
+        // A subscriber, sent here by a directory that took this receiver for a topic: tell
+        // it, so it reports a refusal instead of retrying blind. Anything else is closed.
+        if (proto.stream.Hello.parse(line) != null) {
+            const reason = std.fmt.bufPrint(&reason_buf, "{s} {s} is a receiver; transmit to it", .{ proto.stream.refuse_not_a_topic, name }) catch proto.stream.refuse_not_a_topic;
+            _ = c.send((proto.stream.Answer{ .refuse = reason }).format(&answer_buf));
+        }
+        c.dead = true;
+        return;
+    };
+
+    const refusal: ?[]const u8 = if (!std.mem.eql(u8, t.name, name))
+        std.fmt.bufPrint(&reason_buf, "{s} this is {s}, not {s}", .{ proto.stream.refuse_not_a_receiver, name, t.name }) catch proto.stream.refuse_not_a_receiver
+    else if (!std.mem.eql(u8, t.framing, "told"))
+        std.fmt.bufPrint(&reason_buf, "{s} {s} takes told frames, not {s}", .{ proto.stream.refuse_framing, name, t.framing }) catch proto.stream.refuse_framing
+    else if (cfg.schema.len != 0 and !std.mem.eql(u8, t.schema, cfg.schema))
+        std.fmt.bufPrint(&reason_buf, "{s} {s} takes {s}, not {s}", .{ proto.stream.refuse_schema, name, cfg.schema, if (t.schema.len == 0) "a transmitter stating none" else t.schema }) catch proto.stream.refuse_schema
+    else if (t.delivery != .strict)
+        std.fmt.bufPrint(&reason_buf, "{s} {s} takes strict delivery only, so far", .{ proto.stream.refuse_delivery, name }) catch proto.stream.refuse_delivery
+    else
+        null;
+    if (refusal) |reason| {
+        _ = c.send((proto.stream.Answer{ .refuse = reason }).format(&answer_buf));
+        c.dead = true;
+        return;
+    }
+
+    const welcome = (proto.stream.Answer{ .welcome = .{ .delivery = .strict, .credit = cfg.credit, .max = cfg.max_bytes } }).format(&answer_buf);
+    if (!c.send(welcome)) {
+        c.dead = true;
+        return;
+    }
+    c.attached = true;
+    c.outstanding = cfg.credit;
+    c.priority = t.priority;
+    attached.* += 1;
+    emitEvent(.transmitter_attached, name, c.peer(), attached.*);
+}
+
+const RxStep = union(enum) {
+    none,
+    message: struct { bytes: []const u8, seq: u64 },
+    violation: []const u8,
+};
+
+/// The next whole message buffered from `c`, if any. Everything a transmitter could get
+/// wrong is checked here, before a byte reaches the handler.
+fn rxNext(cfg: *const ReceiverConfig, c: *RxConn) RxStep {
+    const header_len = proto.stream.header_len;
+    while (true) {
+        if (c.item_left > 0) {
+            const rest = c.buf.items[c.start..c.item_end];
+            const size = (Told.frameSize(rest) catch return .{ .violation = "a malformed frame" }) orelse
+                return .{ .violation = "a frame cut short by its item" };
+            if (size > rest.len) return .{ .violation = "a frame longer than its item" };
+            if (size > cfg.max_bytes) return .{ .violation = "a message over the receiver's limit" };
+            if (c.item_left == 1 and size != rest.len) return .{ .violation = "bytes after an item's last frame" };
+            const seq = c.msg_seq;
+            c.start += size;
+            c.item_left -= 1;
+            c.msg_seq += 1;
+            return .{ .message = .{ .bytes = rest[0..size], .seq = seq } };
+        }
+        const avail = c.buf.items[c.start..];
+        if (avail.len < header_len) return .none;
+        const h = proto.stream.Header.decode(avail[0..header_len]);
+        switch (h.kind) {
+            .data => {
+                if (h.count == 0) return .{ .violation = "an empty data item" };
+                if (h.count > c.outstanding) return .{ .violation = "more messages than its credit" };
+                if (h.seq != c.next_seq) return .{ .violation = "a gap in its sequence numbers" };
+                if (@as(u64, h.len) > @as(u64, h.count) * cfg.max_bytes) return .{ .violation = "an item larger than its messages can be" };
+                if (avail.len < header_len + h.len) return .none;
+                c.start += header_len;
+                c.item_end = c.start + h.len;
+                c.item_left = h.count;
+                c.msg_seq = h.seq;
+                c.outstanding -= h.count;
+                c.next_seq += h.count;
+            },
+            .heartbeat => {
+                if (h.len != 0) return .{ .violation = "a heartbeat with a body" };
+                c.start += header_len;
+            },
+            // Kinds a transmitter has no business sending, and kinds this build does not
+            // know: skipped whole, as every stream reader skips them.
+            else => {
+                if (h.len > cfg.max_bytes) return .{ .violation = "an oversized item of a kind a receiver does not use" };
+                if (avail.len < header_len + h.len) return .none;
+                c.start += header_len + h.len;
+            },
+        }
+    }
+}
+
+/// Return what `c` has consumed as credit.
+fn rxGrant(c: *RxConn) bool {
+    const item = (proto.stream.Header{ .len = 0, .kind = .credit, .count = @intCast(c.consumed), .seq = 0 }).encode();
+    if (!c.send(&item)) return false;
+    c.outstanding += c.consumed;
+    c.consumed = 0;
+    return true;
+}
+
+/// Hand buffered messages to the handler, one per transmitter per pass. True if some are
+/// still waiting when the round's passes run out.
+fn rxDeliver(cfg: *const ReceiverConfig, name: []const u8, conns: []*RxConn, rr: *usize) bool {
+    if (conns.len == 0) return false;
+    var passes: usize = 0;
+    while (passes < rx_passes_per_round) : (passes += 1) {
+        var delivered = false;
+        for (0..conns.len) |k| {
+            const c = conns[(rr.* + k) % conns.len];
+            if (!c.attached or c.dead) continue;
+            var step = rxNext(cfg, c);
+            // Nothing buffered: look at the socket again before passing it over. What it
+            // sent since the round began is its turn too, and without this a transmitter
+            // whose buffer ran dry mid-round would watch the others be served alone.
+            if (step == .none) {
+                rxRead(cfg, name, c);
+                if (c.dead) continue;
+                step = rxNext(cfg, c);
+            }
+            switch (step) {
+                .none => {},
+                .violation => |why| {
+                    std.debug.print("receiver {s}: dropped {s}: {s}\n", .{ name, c.peer(), why });
+                    c.dead = true;
+                },
+                .message => |m| {
+                    const frame = Told.decode(m.bytes) catch {
+                        std.debug.print("receiver {s}: dropped {s}: a frame that does not decode\n", .{ name, c.peer() });
+                        c.dead = true;
+                        continue;
+                    };
+                    delivered = true;
+                    const info: TransmitterInfo = .{ .id = c.id, .peer = c.peer(), .priority = c.priority, .seq = m.seq };
+                    cfg.handler(name, frame, &info, cfg.context);
+                    c.consumed += 1;
+                    if (c.consumed >= cfg.grantAt() and !rxGrant(c)) c.dead = true;
+                },
+            }
+        }
+        // The next pass starts one further on, so no transmitter is always served first.
+        rr.* +%= 1;
+        if (!delivered) return false;
+    }
+    return true;
+}
+
+fn rxRegisterLoop(token: *TopicToken, endpoint: net.IpAddress, local: LocalPath, contract: Contract) void {
+    while (!token.stopping()) {
+        rxRegisterOnce(token.topic, endpoint, local, &contract) catch {}; // registry not up yet / mid-failover
+        if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
+    }
+}
+
+fn rxRegisterOnce(name: []const u8, endpoint: net.IpAddress, local: LocalPath, contract: *const Contract) !void {
+    var cmd_buf: [768]u8 = undefined;
+    const command = if (local.isSet())
+        try std.fmt.bufPrint(&cmd_buf, "rx {s} tcp://{f} unix://{s} {s} {s}", .{ name, endpoint, local.slice(), proto.stream.advert_token, contract.slice() })
+    else
+        try std.fmt.bufPrint(&cmd_buf, "rx {s} tcp://{f} {s} {s}", .{ name, endpoint, proto.stream.advert_token, contract.slice() });
+    var reply_buf: [256]u8 = undefined;
+    _ = try registryCommand(command, &reply_buf);
+}
+
+fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
+    var cfg = cfg_in;
+    defer allocator.free(cfg.schema);
+    const name = token.topic;
+
+    var server = listenForPublisher(name) catch |err| {
+        if (err != error.ShuttingDown) std.debug.print("receiver {s}: not started\n", .{name});
+        return;
+    };
+    defer server.deinit(io);
+    if (!trackSocketFor(token, server.socket, .listener)) return;
+    defer untrackSocketFor(token, server.socket);
+
+    var endpoint: net.IpAddress = net.IpAddress.parse(advertiseText(), 0) catch return;
+    endpoint.setPort(server.socket.address.getPort());
+
+    var local_listener: ?LocalListener = listenLocal();
+    defer if (local_listener) |*l| l.close();
+    if (local_listener) |*l| {
+        if (!trackLocalListenerFor(token, l.server.socket, l.path)) {
+            l.close();
+            local_listener = null;
+        }
+    }
+    defer if (local_listener) |*l| untrackSocketFor(token, l.server.socket);
+
+    var contract: Contract = .{};
+    var token_buf: [96]u8 = undefined;
+    _ = contract.append("framing=told");
+    _ = contract.append(std.fmt.bufPrint(&token_buf, "max={d}", .{cfg.max_bytes}) catch "");
+    _ = contract.append(std.fmt.bufPrint(&token_buf, "credit={d}", .{cfg.credit}) catch "");
+    _ = contract.append("mode=shared");
+    _ = contract.append("delivery=strict");
+    if (cfg.schema.len != 0) _ = contract.append(std.fmt.bufPrint(&token_buf, "schema={s}", .{cfg.schema}) catch "");
+
+    if (local_listener) |*l| {
+        std.debug.print("receiver {s} listening on tcp://{f} and unix://{s}\n", .{ name, endpoint, l.path.slice() });
+    } else {
+        std.debug.print("receiver {s} listening on tcp://{f}\n", .{ name, endpoint });
+    }
+    const local_path: LocalPath = if (local_listener) |l| l.path else .{};
+    if (!spawnWorkerFor(token, rxRegisterLoop, .{ token, endpoint, local_path, contract })) {
+        std.debug.print("failed to spawn register loop for receiver {s}\n", .{name});
+    }
+
+    var conns: std.ArrayList(*RxConn) = .empty;
+    var attached: usize = 0;
+    defer {
+        // Stopping ends every transmitter's connection, and each hears of it the same way.
+        for (conns.items) |c| {
+            if (c.attached) {
+                attached -= 1;
+                emitEvent(.transmitter_detached, name, c.peer(), attached);
+            }
+            c.destroy();
+        }
+        conns.deinit(allocator);
+    }
+    var fds: std.ArrayList(std.c.pollfd) = .empty;
+    defer fds.deinit(allocator);
+    var rr: usize = 0;
+    var backlog = false;
+
+    while (!token.stopping()) {
+        fds.clearRetainingCapacity();
+        fds.append(allocator, .{ .fd = server.socket.handle, .events = std.c.POLL.IN, .revents = 0 }) catch break;
+        if (local_listener) |*l| fds.append(allocator, .{ .fd = l.server.socket.handle, .events = std.c.POLL.IN, .revents = 0 }) catch break;
+        const first_conn = fds.items.len;
+        var handshaking = false;
+        for (conns.items) |c| {
+            fds.append(allocator, .{ .fd = c.fd(), .events = std.c.POLL.IN, .revents = 0 }) catch break;
+            if (!c.attached) handshaking = true;
+        }
+        if (fds.items.len != first_conn + conns.items.len) break;
+
+        // A backlog left by the last round: look, but do not wait.
+        const timeout: c_int = if (backlog) 0 else if (handshaking) 20 else 100;
+        const ready = std.c.poll(fds.items.ptr, @intCast(fds.items.len), timeout);
+        if (ready < 0 and std.posix.errno(ready) != .INTR) break;
+        if (token.stopping()) break;
+
+        for (conns.items, 0..) |c, i| {
+            if (fds.items[first_conn + i].revents != 0) rxRead(&cfg, name, c);
+        }
+        if (fds.items[0].revents & std.c.POLL.IN != 0) {
+            if (server.accept(io)) |stream| {
+                if (newRxConn(stream, false)) |c| conns.append(allocator, c) catch c.destroy();
+            } else |_| {}
+        }
+        if (local_listener) |*l| if (fds.items[1].revents & std.c.POLL.IN != 0) {
+            if (l.server.accept(io)) |stream| {
+                if (newRxConn(stream, true)) |c| conns.append(allocator, c) catch c.destroy();
+            } else |_| {}
+        };
+        for (conns.items) |c| if (!c.attached and !c.dead) rxHandshake(&cfg, name, c, &attached);
+
+        backlog = rxDeliver(&cfg, name, conns.items, &rr);
+
+        var i: usize = conns.items.len;
+        while (i > 0) {
+            i -= 1;
+            const c = conns.items[i];
+            if (!c.dead) continue;
+            _ = conns.orderedRemove(i);
+            if (c.attached) {
+                attached -= 1;
+                emitEvent(.transmitter_detached, name, c.peer(), attached);
+            }
+            c.destroy();
+        }
+    }
+}
+
+/// Receive on `name`: transmitters on this host and others dial it and push, never more
+/// than `options.credit` messages ahead of what `handler` has consumed. False if the
+/// options are out of range or the receiver could not be started; why is printed.
+pub fn addReceiverRun(name: []const u8, options: ReceiverOptions, handler: ReceiverHandler, context: ?*anyopaque) bool {
+    const limit: u32 = @intCast(@min(maxFrameBytes(), std.math.maxInt(u32)));
+    const max_bytes = if (options.max_bytes == 0) limit else options.max_bytes;
+    if (max_bytes > limit) {
+        std.debug.print("addReceiver {s}: max_bytes {d} is over this node's frame limit of {d} (QNNT_MAX_FRAME_BYTES)\n", .{ name, max_bytes, limit });
+        return false;
+    }
+    if (options.credit == 0) {
+        std.debug.print("addReceiver {s}: credit must be at least 1\n", .{name});
+        return false;
+    }
+    if (!validSchema(options.schema)) {
+        std.debug.print("addReceiver {s}: a schema is at most {d} printable bytes, without spaces or '='\n", .{ name, schema_max });
+        return false;
+    }
+    const schema = allocator.dupe(u8, options.schema) catch return false;
+    const cfg: ReceiverConfig = .{ .max_bytes = max_bytes, .schema = schema, .credit = options.credit, .handler = handler, .context = context };
+
+    const token = createTopicToken(name, .receiver) orelse {
+        allocator.free(schema);
+        std.debug.print("error tracking receiver {s}\n", .{name});
+        return false;
+    };
+    if (!spawnWorkerFor(token, receiverLoop, .{ token, cfg })) {
+        allocator.free(schema);
+        std.debug.print("error spawning receiver thread for {s}\n", .{name});
+        detachTopicTokenPtr(token);
+        destroyTopicToken(token);
+        return false;
+    }
+    sleepMsFn(5);
+    return true;
+}
+
+/// Stop receiving on `name`: joins its thread, which closes every transmitter's
+/// connection, and drops its registration. Refused from the receiver's own handler.
+pub fn removeReceiver(name: []const u8) bool {
+    return stopAndForget(name, .receiver, "removeReceiver");
+}
+
+// -- transmitter -------------------------------------------------------------------------
+
+pub const TransmitterOptions = struct {
+    /// The schema this transmitter's messages follow; a receiver that names one refuses a
+    /// transmitter stating another, or none. Same rules as `ReceiverOptions.schema`.
+    schema: []const u8 = "",
+    /// For exclusive receivers (not yet built): a higher priority takes the input over.
+    priority: u8 = 0,
+};
+
+pub const TransmitError = error{
+    /// Not one TOLD frame.
+    NotAFrame,
+    /// Larger than the receiver accepts, or than this node's frame limit.
+    TooLarge,
+    /// No credit within the timeout: the receiver is behind, or there is none.
+    TimedOut,
+    /// The connection broke during the write; whether the receiver got it is unknown.
+    Disconnected,
+    /// `close` was called.
+    Closed,
+};
+
+pub const TryTransmit = enum { ok, would_block, not_a_frame, too_large, disconnected, closed };
+
+pub const Transmitter = struct {
+    token: *TopicToken,
+    /// Which run of the node it belongs to: a `close` after `deinit` finds its token gone.
+    run: u64,
+    schema: []u8,
+    priority: u8,
+    /// Held by a caller for the whole of `transmit`, waits included, so messages go out
+    /// one at a time and in the order the calls were made.
+    send_mutex: Io.Mutex = .init,
+    /// Guards everything below. Never held across a wait or a write.
+    mutex: Io.Mutex = .init,
+    fd: ?std.c.fd_t = null,
+    credit: u32 = 0,
+    max_bytes: u32 = 0,
+    /// The next message's number on this connection.
+    seq: u64 = 1,
+    /// A caller is writing on `fd`; the reader thread waits for it before closing.
+    writing: bool = false,
+    /// `tryTransmit` found no credit since the last grant: the next one is announced.
+    starved: bool = false,
+    closed: bool = false,
+    /// The reader thread writes a byte here whenever credit or the connection changes; a
+    /// caller waiting for credit polls the other end. A byte cannot be lost between the
+    /// caller's check and its wait, which is why this is a pipe and not a condition.
+    wake: [2]std.c.fd_t,
+
+    fn notify(tx: *Transmitter) void {
+        const b = [1]u8{1};
+        _ = std.c.write(tx.wake[1], &b, 1);
+    }
+
+    fn waitNotified(tx: *Transmitter, ms: u64) void {
+        var pfd = [_]std.c.pollfd{.{ .fd = tx.wake[0], .events = std.c.POLL.IN, .revents = 0 }};
+        _ = std.c.poll(&pfd, 1, @intCast(@min(ms, 1 << 30)));
+        var drain: [64]u8 = undefined;
+        while (std.c.read(tx.wake[0], &drain, drain.len) > 0) {}
+    }
+
+    fn checkFrame(bytes: []const u8) ?TryTransmit {
+        if (bytes.len > maxFrameBytes()) return .too_large;
+        const size = (Told.frameSize(bytes) catch return .not_a_frame) orelse return .not_a_frame;
+        if (size != bytes.len) return .not_a_frame;
+        return null;
+    }
+
+    /// Called with `mutex` held and credit available; returns with it released.
+    fn sendLocked(tx: *Transmitter, fd: std.c.fd_t, bytes: []const u8) bool {
+        tx.credit -= 1;
+        const seq = tx.seq;
+        tx.seq += 1;
+        tx.writing = true;
+        tx.mutex.unlock(io);
+
+        const header = (proto.stream.Header{ .len = @intCast(bytes.len), .seq = seq }).encode();
+        var iov = [_]std.posix.iovec_const{
+            .{ .base = &header, .len = header.len },
+            .{ .base = bytes.ptr, .len = bytes.len },
+        };
+        var ok = true;
+        var vec: []std.posix.iovec_const = &iov;
+        while (vec.len > 0) {
+            const msg: std.c.msghdr_const = .{ .name = null, .namelen = 0, .iov = vec.ptr, .iovlen = @intCast(vec.len), .control = null, .controllen = 0, .flags = 0 };
+            const n = std.c.sendmsg(fd, &msg, ring_nosignal);
+            if (n < 0) {
+                if (std.posix.errno(n) == .INTR) continue;
+                ok = false;
+                break;
+            }
+            var sent: usize = @intCast(n);
+            while (vec.len > 0 and sent >= vec[0].len) {
+                sent -= vec[0].len;
+                vec = vec[1..];
+            }
+            if (vec.len > 0) {
+                vec[0].base += sent;
+                vec[0].len -= sent;
+            }
+        }
+
+        tx.mutex.lockUncancelable(io);
+        tx.writing = false;
+        // The reader notices a broken connection by its read failing; make sure it does.
+        if (!ok) _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
+        tx.mutex.unlock(io);
+        return ok;
+    }
+
+    /// Send one TOLD frame, waiting up to `timeout_ms` for credit, which includes waiting
+    /// for a receiver to connect to. Nothing is dropped: on `TimedOut` the message was not
+    /// sent, and the caller decides what to do with it.
+    pub fn transmit(tx: *Transmitter, bytes: []const u8, timeout_ms: u64) TransmitError!void {
+        if (checkFrame(bytes)) |bad| return if (bad == .too_large) error.TooLarge else error.NotAFrame;
+        tx.send_mutex.lockUncancelable(io);
+        defer tx.send_mutex.unlock(io);
+        const deadline = @as(u64, @intCast(nowMicrosFn())) +| timeout_ms *| 1000;
+        while (true) {
+            tx.mutex.lockUncancelable(io);
+            if (tx.closed) {
+                tx.mutex.unlock(io);
+                return error.Closed;
+            }
+            if (tx.fd) |fd| if (tx.credit > 0) {
+                if (bytes.len > tx.max_bytes) {
+                    tx.mutex.unlock(io);
+                    return error.TooLarge;
+                }
+                return if (tx.sendLocked(fd, bytes)) {} else error.Disconnected;
+            };
+            tx.mutex.unlock(io);
+            const now: u64 = @intCast(nowMicrosFn());
+            if (now >= deadline) return error.TimedOut;
+            tx.waitNotified((deadline - now + 999) / 1000);
+        }
+    }
+
+    /// Send one TOLD frame if credit allows it now, never waiting. `would_block` also when
+    /// another thread is inside `transmit`, or no receiver is connected.
+    pub fn tryTransmit(tx: *Transmitter, bytes: []const u8) TryTransmit {
+        if (checkFrame(bytes)) |bad| return bad;
+        if (!tx.send_mutex.tryLock()) return .would_block;
+        defer tx.send_mutex.unlock(io);
+        tx.mutex.lockUncancelable(io);
+        if (tx.closed) {
+            tx.mutex.unlock(io);
+            return .closed;
+        }
+        if (tx.fd) |fd| if (tx.credit > 0) {
+            if (bytes.len > tx.max_bytes) {
+                tx.mutex.unlock(io);
+                return .too_large;
+            }
+            return if (tx.sendLocked(fd, bytes)) .ok else .disconnected;
+        };
+        tx.starved = true;
+        tx.mutex.unlock(io);
+        return .would_block;
+    }
+
+    /// Messages that may be sent now without waiting: 0 while no receiver is connected.
+    pub fn availableCredit(tx: *Transmitter) u32 {
+        tx.mutex.lockUncancelable(io);
+        defer tx.mutex.unlock(io);
+        return if (tx.fd != null) tx.credit else 0;
+    }
+
+    /// Whether a receiver is connected.
+    pub fn connected(tx: *Transmitter) bool {
+        tx.mutex.lockUncancelable(io);
+        defer tx.mutex.unlock(io);
+        return tx.fd != null;
+    }
+
+    /// Disconnect, stop the transmitter's thread and free it. A call blocked in `transmit`
+    /// on another thread returns `Closed`. After the node's `deinit`, only frees.
+    pub fn close(tx: *Transmitter) void {
+        tx.mutex.lockUncancelable(io);
+        tx.closed = true;
+        tx.mutex.unlock(io);
+        tx.notify();
+        // Wait out a caller still inside `transmit`, now on its way out.
+        tx.send_mutex.lockUncancelable(io);
+        tx.send_mutex.unlock(io);
+        if (node_running and tx.run == node_runs) {
+            detachTopicTokenPtr(tx.token);
+            stopTopicToken(tx.token);
+            destroyTopicToken(tx.token);
+        }
+        _ = std.c.close(tx.wake[0]);
+        _ = std.c.close(tx.wake[1]);
+        allocator.free(tx.schema);
+        allocator.destroy(tx);
+    }
+};
+
+fn resolveReceiver(name: []const u8) ?Resolved {
+    var cmd_buf: [320]u8 = undefined;
+    const command = std.fmt.bufPrint(&cmd_buf, "rx-find {s}", .{name}) catch return null;
+    var reply_buf: [1024]u8 = undefined;
+    const reply = registryCommand(command, &reply_buf) catch return null;
+    // The TCP endpoint first, then `unix://` when the receiver is on this host; the
+    // contract lines after them are for tools, since the handshake states it anyway.
+    var endpoint: ?net.IpAddress = null;
+    var local: LocalPath = .{};
+    var lines = std.mem.splitScalar(u8, reply, '\n');
+    while (lines.next()) |line| {
+        const text = std.mem.trim(u8, line, " \t\r");
+        if (text.len == 0 or text[0] == '#') continue;
+        if (std.mem.startsWith(u8, text, "error:")) return null;
+        if (parseUnixUri(text)) |path| {
+            local = path;
+        } else if (endpoint == null and std.mem.startsWith(u8, text, "tcp://")) {
+            endpoint = parseTcpUri(text) catch return null;
+        }
+    }
+    return .{ .endpoint = endpoint orelse return null, .local = local, .stream = proto.stream.version };
+}
+
+const TxConn = struct {
+    stream: net.Stream,
+    credit: u32,
+    max: u32,
+    peer_buf: [64]u8 = undefined,
+    peer_len: u8 = 0,
+
+    fn peer(c: *const TxConn) []const u8 {
+        return c.peer_buf[0..c.peer_len];
+    }
+};
+
+/// How long a transmitter waits for the receiver's answer.
+const tx_answer_ms: u64 = 3000;
+
+/// Read the answer line, one byte at a time so nothing after it is taken: nothing follows
+/// a welcome until credit, but a refusal's reason ends the connection.
+fn txReadAnswer(fd: std.c.fd_t, buf: []u8) ?[]const u8 {
+    const deadline = @as(u64, @intCast(nowMicrosFn())) + tx_answer_ms * 1000;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const now: u64 = @intCast(nowMicrosFn());
+        if (now >= deadline) return null;
+        var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+        const ready = std.c.poll(&pfd, 1, @intCast((deadline - now + 999) / 1000));
+        if (ready < 0 and std.posix.errno(ready) == .INTR) continue;
+        if (ready <= 0) return null;
+        const n = std.c.read(fd, buf[got..].ptr, 1);
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) return null;
+        got += 1;
+        // Not an answer at all: a publisher's data, from a directory gone wrong.
+        if (got == 1 and buf[0] != proto.stream.answer_marker) return buf[0..1];
+        if (buf[got - 1] == '\n') return buf[0..got];
+    }
+    return null;
+}
+
+const TxDial = union(enum) {
+    connected: TxConn,
+    /// No receiver, or it could not be reached: try again later, quietly.
+    absent,
+    /// It answered and said no; the reason is in the buffer.
+    refused: []const u8,
+};
+
+fn txConnect(tx: *Transmitter, name: []const u8, reason_buf: []u8) TxDial {
+    const resolved = resolveReceiver(name) orelse return .absent;
+    const dialed = dial(&resolved) catch return .absent;
+    var stream = dialed.stream;
+    const fd = stream.socket.handle;
+    noSigpipe(fd);
+    if (!dialed.local) noDelay(fd);
+
+    var line_buf: [proto.stream.max_line]u8 = undefined;
+    const line = (proto.stream.Transmit{ .name = name, .schema = tx.schema, .priority = tx.priority }).format(&line_buf) orelse {
+        stream.close(io);
+        return .{ .refused = std.fmt.bufPrint(reason_buf, "the name is too long for a handshake line", .{}) catch "" };
+    };
+    var at: usize = 0;
+    while (at < line.len) {
+        const n = std.c.send(fd, line[at..].ptr, line.len - at, ring_nosignal);
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) {
+            stream.close(io);
+            return .absent;
+        }
+        at += @intCast(n);
+    }
+
+    var answer_buf: [proto.stream.max_line]u8 = undefined;
+    const answer_line = txReadAnswer(fd, &answer_buf) orelse {
+        stream.close(io);
+        return .absent;
+    };
+    const answer = proto.stream.Answer.parse(answer_line) orelse {
+        stream.close(io);
+        return .{ .refused = std.fmt.bufPrint(reason_buf, "{s} {s} did not answer as a receiver", .{ proto.stream.refuse_not_a_receiver, name }) catch "" };
+    };
+    switch (answer) {
+        .refuse => |reason| {
+            const copy = std.fmt.bufPrint(reason_buf, "{s}", .{reason}) catch "";
+            stream.close(io);
+            return .{ .refused = copy };
+        },
+        .welcome => |w| {
+            if (w.credit == 0 or w.credit > proto.stream.max_credit or w.max == 0) {
+                stream.close(io);
+                return .{ .refused = std.fmt.bufPrint(reason_buf, "{s} welcomed without credit", .{name}) catch "" };
+            }
+            var c: TxConn = .{ .stream = stream, .credit = w.credit, .max = w.max };
+            var peer_buf: [64]u8 = undefined;
+            const text = dialedPeer(&peer_buf, &resolved, dialed.local);
+            @memcpy(c.peer_buf[0..text.len], text);
+            c.peer_len = @intCast(text.len);
+            return .{ .connected = c };
+        },
+    }
+}
+
+/// Read from the receiver until the connection ends: credit, and kinds skipped whole.
+fn txReadCredit(tx: *Transmitter, name: []const u8, fd: std.c.fd_t) void {
+    var header: [proto.stream.header_len]u8 = undefined;
+    while (true) {
+        if (!readFull(fd, &header)) return;
+        const h = proto.stream.Header.decode(&header);
+        if (h.kind == .credit) {
+            tx.mutex.lockUncancelable(io);
+            tx.credit += h.count;
+            const was_starved = tx.starved;
+            tx.starved = false;
+            tx.mutex.unlock(io);
+            tx.notify();
+            if (was_starved) emitEvent(.credit_available, name, "", 0);
+            continue;
+        }
+        // Nothing else is sent to a transmitter yet; a later receiver may, and it is
+        // skipped. A body too large to be anything of the kind means a broken peer.
+        if (h.len > 64 * 1024) return;
+        var skip: [4096]u8 = undefined;
+        var left: usize = h.len;
+        while (left > 0) {
+            const take = @min(left, skip.len);
+            if (!readFull(fd, skip[0..take])) return;
+            left -= take;
+        }
+    }
+}
+
+fn readFull(fd: std.c.fd_t, dest: []u8) bool {
+    var got: usize = 0;
+    while (got < dest.len) {
+        const n = std.c.read(fd, dest[got..].ptr, dest.len - got);
+        if (n > 0) {
+            got += @intCast(n);
+            continue;
+        }
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        return false;
+    }
+    return true;
+}
+
+fn transmitterLoop(token: *TopicToken, tx: *Transmitter) void {
+    const name = token.topic;
+    var reported_refusal = false;
+    while (!token.stopping()) {
+        var reason_buf: [proto.stream.max_line]u8 = undefined;
+        var conn = switch (txConnect(tx, name, &reason_buf)) {
+            .connected => |c| c,
+            .absent => {
+                if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
+                continue;
+            },
+            .refused => |reason| {
+                // Once per run of refusals, as for a refused subscription: it keeps trying,
+                // quietly, in case the receiver changes.
+                if (!reported_refusal) {
+                    std.debug.print("transmitter {s}: refused: {s}\n", .{ name, reason });
+                    emitEvent(.transmit_refused, name, reason, 0);
+                    reported_refusal = true;
+                }
+                if (!sleepMsInterruptibleFor(token, registry_probe_interval_ms)) return;
+                continue;
+            },
+        };
+        reported_refusal = false;
+        const fd = conn.stream.socket.handle;
+        if (!trackSocketFor(token, conn.stream.socket, .stream)) {
+            conn.stream.close(io);
+            return;
+        }
+        tx.mutex.lockUncancelable(io);
+        tx.fd = fd;
+        tx.credit = conn.credit;
+        tx.max_bytes = conn.max;
+        tx.seq = 1;
+        tx.mutex.unlock(io);
+        tx.notify();
+        std.debug.print("transmitting to {s} @ {s}\n", .{ name, conn.peer() });
+        emitEvent(.receiver_attached, name, conn.peer(), 0);
+
+        txReadCredit(tx, name, fd);
+
+        tx.mutex.lockUncancelable(io);
+        tx.credit = 0;
+        // A caller mid-write finishes, or fails, first: the descriptor must not be closed,
+        // and its number reused, under it.
+        while (tx.writing) {
+            tx.mutex.unlock(io);
+            sleepMsFn(1);
+            tx.mutex.lockUncancelable(io);
+        }
+        tx.fd = null;
+        tx.mutex.unlock(io);
+        untrackSocketFor(token, conn.stream.socket);
+        conn.stream.close(io);
+        tx.notify();
+        emitEvent(.receiver_detached, name, conn.peer(), 0);
+    }
+}
+
+/// Transmit to `name`. Returns at once with a handle: its thread finds the receiver and
+/// keeps the connection, and `transmit` waits for it. Null when the options are out of
+/// range or the node is not running; why is printed.
+pub fn openTransmitterRun(name: []const u8, options: TransmitterOptions) ?*Transmitter {
+    if (!node_running) return null;
+    if (!validSchema(options.schema)) {
+        std.debug.print("openTransmitter {s}: a schema is at most {d} printable bytes, without spaces or '='\n", .{ name, schema_max });
+        return null;
+    }
+    var line_buf: [proto.stream.max_line]u8 = undefined;
+    if ((proto.stream.Transmit{ .name = name, .schema = options.schema, .priority = options.priority }).format(&line_buf) == null or
+        std.mem.indexOfAny(u8, name, " \t\r\n") != null or name.len == 0)
+    {
+        std.debug.print("openTransmitter: '{s}' is not a name a handshake line can carry\n", .{name});
+        return null;
+    }
+    var wake: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&wake) != 0) return null;
+    for (wake) |fd| {
+        _ = setNonBlocking(fd);
+        _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    }
+    const tx = allocator.create(Transmitter) catch {
+        for (wake) |fd| _ = std.c.close(fd);
+        return null;
+    };
+    const schema = allocator.dupe(u8, options.schema) catch {
+        allocator.destroy(tx);
+        for (wake) |fd| _ = std.c.close(fd);
+        return null;
+    };
+    const token = createTopicToken(name, .transmitter) orelse {
+        allocator.free(schema);
+        allocator.destroy(tx);
+        for (wake) |fd| _ = std.c.close(fd);
+        return null;
+    };
+    tx.* = .{ .token = token, .run = node_runs, .schema = schema, .priority = options.priority, .wake = wake };
+    if (!spawnWorkerFor(token, transmitterLoop, .{ token, tx })) {
+        detachTopicTokenPtr(token);
+        destroyTopicToken(token);
+        allocator.free(schema);
+        allocator.destroy(tx);
+        for (wake) |fd| _ = std.c.close(fd);
+        return null;
+    }
+    return tx;
 }
 
 // Stop the node and release everything it holds. Safe to call once per `nodeRun`, and a

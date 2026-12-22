@@ -1,6 +1,31 @@
 # Receive/transmit: a receiver-paced counterpart to pub/sub
 
-Design proposal, 2026-11-27. Status: draft for review; nothing here is implemented.
+Design proposal, 2026-11-27, revised 2026-12-22 against what adaptive-local-transport steps
+1 to 3 built. Status: phase 1 built (2026-12-22, Zig only); see "Phase 1 as built". Phases 2
+to 5 are not started.
+
+## Changes in this revision
+
+The first draft predates the stream handshake, `keep_last` delivery and the shared-memory
+ring. This revision builds on them instead of beside them:
+
+- **One framing, not two.** Connections use the handshake lines and the 16-byte item header
+  of `lib/proto/stream.zig`, with three new item kinds. The draft's own header, with TOLD
+  objects for control, is gone.
+- **Misdirected peers end in a named refusal.** A subscriber that dials a receiver sends
+  `hello` and is refused by name. A transmitter that dials a publisher is refused too, once
+  publishers refuse a `QNNT/` line that isn't `hello`.
+- **The compatibility trap is narrower than the draft thought.** Current nodes' `sub` and
+  `rpc-find` already refuse an entry of the wrong kind. Only peers that predate the new kind
+  would hand a receiver out as a topic, and the receiver advertises `v=2`, so their
+  subscribers too are refused by name.
+- **`keep_last` follows pub/sub's,** with `keep=n` rather than a single slot, and skips are
+  counted from sequence gaps by the same `messages_skipped` event.
+- **Shared memory looks simpler now.** One ring per transmitter, written by the transmitter
+  and read by the receiver, is the built `lib/ring.zig` with one reader. No new ring design
+  is needed, only a reversed offer.
+- **One receiver per name,** decided; several receivers of a name stay a broadcaster
+  feature (open question 7).
 
 ## Summary
 
@@ -12,13 +37,13 @@ Receive/transmit is consumer-paced: the receiver decides what arrives and how fa
 
 It fits inputs rather than broadcasts: an actuator taking setpoints, a logger collecting
 events from many nodes, a recorder that can only absorb so much. It reuses qnnt's directory,
-listeners, local/remote transports and the planned connect handshake. The new parts are a
-directory entry kind, a credit-based flow-control protocol, and an exclusive mode with leases
-for inputs that must have one controller at a time.
+listeners, local and remote transports, and the stream handshake and item header. The new
+parts are a directory entry kind, credit-based flow control, and an exclusive mode with
+leases for inputs that must have one controller at a time.
 
 ## Why
 
-| | Pub/sub (today) | Receive/transmit (proposed) |
+| | Pub/sub | Receive/transmit (proposed) |
 |---|---|---|
 | Registers in the directory | the publisher, a producer | the receiver, a consumer |
 | Who dials whom | subscriber → publisher | transmitter → receiver |
@@ -26,11 +51,12 @@ for inputs that must have one controller at a time.
 | Fan | one to many | many to one |
 | Order | per topic | per transmitter |
 
-Two things pub/sub cannot express today:
+Two things pub/sub cannot express:
 
-- **A consumer that must not be flooded.** `publishAll` writes to each subscriber in turn,
-  blocking. A slow subscriber stalls the publisher and every other subscriber; a fast
-  publisher has no way to learn what a consumer can take until its write blocks.
+- **A consumer that sets the pace for its own producers.** Since step 2 a pub/sub subscriber
+  chooses between `strict`, which holds the publisher back for every subscriber at once, and
+  `keep_last`, which drops. Neither lets one consumer say how much it will take from each
+  producer, or lets a producer learn that before it sends.
 - **An input with a contract.** A motor controller wants exactly one source of setpoints,
   of one schema, no larger than a known size, at most so many in flight. Pub/sub has no
   place to state any of that: a topic is whatever its publisher sends.
@@ -60,6 +86,7 @@ Non-goals:
 - Ordering across transmitters. Each transmitter's messages arrive in its order; how the
   receiver interleaves several transmitters is not specified beyond fairness.
 - Text framing in the first version. Receivers carry TOLD frames only; text can follow.
+- Shared memory in the first version (see Transports).
 
 ## The accept contract
 
@@ -73,30 +100,39 @@ A receiver declares, once, at registration:
 | `credit` | messages a transmitter may have in flight | 32 |
 | `mode` | `shared` or `exclusive` | `shared` |
 | `delivery` | `strict` or `keep_last` | `strict` |
+| `keep` | `keep_last`: how many of the newest messages a transmitter holds while it has no credit, 1 to `max_keep` (1024) as in pub/sub | 1 |
 | `lease_ms` | exclusive mode: silence after which the holder loses the input | 500 |
 
-All of it is advertised in the directory, so `qnnt-ls` can show it and a transmitter can
-refuse itself before dialling. The receiver enforces it at connect regardless: the
-advertisement is a hint, the handshake is the authority.
+It is advertised to the registry, so `qnnt-ls` can show it and a transmitter can refuse
+itself before dialling. The receiver enforces it at connect regardless: the advertisement is
+a hint, the handshake is the authority. Federation carries the entry but not the contract in
+the first version (see Directory and federation); a remote transmitter learns it from the
+`welcome` or the `refuse`.
 
 ## Flow control: credit
 
 The core mechanism, and what makes this "push what the receiver can accept".
 
-1. At connect the receiver grants each transmitter an initial window of `credit` messages.
+1. At connect the receiver grants each transmitter an initial window of `credit` messages,
+   in its `welcome`.
 2. Each message the transmitter sends uses one credit. With none left it cannot send.
-3. As the receiver's handler consumes messages, the receiver returns credit. It batches the
-   grants, returning them once half the window has been consumed, so credit traffic stays
-   a small fraction of data traffic.
+3. As the receiver consumes messages, it returns credit. It batches the grants, returning
+   them once half the window has been consumed, so credit traffic stays a small fraction of
+   data traffic.
+
+"Consumed" means handed to the application: when a callback receiver's handler returns, or
+when a queued receiver's message is drained by `poll`. A slow application therefore slows
+its transmitters, which is the point, and the shared queue never holds more than the
+windows it granted.
 
 ```
-transmitter                                   receiver
-    | -- hello {name, schema, priority} -------> |  checks framing, schema, mode
-    | <------------------ welcome {credit: 32} -- |
-    | -- data #1 ... data #32 ------------------> |  handler runs per message
-    |    (window empty: transmit waits)           |
-    | <------------------------- credit {16} ---- |  after 16 consumed
-    | -- data #33 ... --------------------------> |
+transmitter                                        receiver
+    | -- QNNT/2 transmit arm/joint-targets ... -----> |  checks framing, schema, mode, size
+    | <------- \xffQNNT/2 welcome credit=32 max=4096 -- |
+    | -- data seq=1 count=32 -----------------------> |  handler runs per message
+    |    (window empty: transmit waits)                |
+    | <---------------------------- credit count=16 -- |  after 16 consumed
+    | -- data seq=33 ... ---------------------------> |
 ```
 
 What a transmitter does with an empty window depends on the call (see API) and the delivery
@@ -104,21 +140,27 @@ mode:
 
 - **`strict`:** `transmit` waits for credit up to its timeout; `tryTransmit` returns
   `would_block` at once. Nothing is dropped.
-- **`keep_last`:** the transmitter never waits. With no credit it overwrites a single
-  pending slot, and sends whatever is newest once credit arrives. The receiver sees only the
-  latest value, which is what a setpoint input wants. Skipped messages show as gaps in the
-  sequence numbers.
+- **`keep_last`:** the transmitter never waits. With no credit it holds the newest `keep`
+  messages, dropping the oldest, and sends them once credit arrives. A `keep=1` receiver sees
+  only the latest value, which is what a setpoint input wants. Skipped messages show as gaps
+  in the sequence numbers, and the receiver reports them with `messages_skipped`, as a
+  `keep_last` subscriber does.
 
 With several transmitters in `shared` mode, each has its own window, so one transmitter's
 burst uses only its own credit and cannot starve the others. The receiver serves ready
 transmitters round-robin.
+
+The receiver's own writes, credit and `lease_lost`, never wait on a transmitter: they are
+small, and the receiver sends them as `keep_last` publishers send, on a non-blocking
+descriptor. A transmitter whose socket will not take a credit item is not reading, and is
+dropped.
 
 ## Admission: shared and exclusive
 
 - **`shared`:** any number of transmitters, each with its own window.
 - **`exclusive`:** one transmitter holds the input at a time.
   - A second transmitter is refused with `busy`, unless its priority is higher than the
-    holder's: then the holder receives `lease_lost {preempted}` and is disconnected, and
+    holder's: then the holder receives `lease_lost preempted` and is disconnected, and
     the newcomer takes over.
   - The holder keeps the lease by transmitting or sending a heartbeat at least every
     `lease_ms`. Silence past that raises `lease_expired` on the receiver, which is the
@@ -128,51 +170,103 @@ transmitters round-robin.
 
 ## Wire protocol
 
-Every message on a receive/transmit connection, in either direction, starts with a
-16-byte header:
+A receive/transmit connection is a version-2 stream (`lib/proto/stream.zig`): a handshake
+of two lines, then items, each a 16-byte header and a body. Only the verbs and three item
+kinds are new.
 
-| Bytes | Field |
-|---|---|
-| 0–3 | payload length, u32 little-endian |
-| 4–5 | kind, u16 |
-| 6–7 | flags, u16, zero for now |
-| 8–15 | sequence number, u64, per direction, starting at 1 |
+### Handshake
 
-| Kind | Direction | Payload |
-|---|---|---|
-| `hello` | T → R | TOLD object: protocol version, receiver name, framing, schema, priority |
-| `welcome` | R → T | TOLD object: protocol version, initial credit, `max_bytes`, `lease_ms`, delivery |
-| `refuse` | R → T | TOLD object: reason (`schema`, `framing`, `busy`, `too_large`, `version`), detail |
-| `data` | T → R | one message: a TOLD frame, at most `max_bytes` |
-| `credit` | R → T | u32: messages granted |
-| `heartbeat` | T → R | empty: keeps an exclusive lease while there is nothing to send |
-| `lease_lost` | R → T | TOLD object: reason (`preempted`, `expired`), then the receiver closes |
+The transmitter speaks first, as a subscriber does, with a line of its own verb:
 
-Why a header rather than raw TOLD frames as pub/sub uses: control and data share one stream
-in each direction, so each message needs a kind; and the sequence number is what makes
-`keep_last` skips countable, the same need the adaptive-transport design has. TOLD's
-EXTENDED frame was considered for control messages, but TOLD's roadmap notes that EXTENDED is
-the one frame a reader cannot measure, which rules it out for a stream.
+```
+QNNT/2 transmit arm/joint-targets framing=told schema=arm.targets/2 priority=10 delivery=keep_last keep=1
+```
+
+The receiver answers with the marker byte 0xFF, as a publisher does:
+
+```
+\xffQNNT/2 welcome credit=32 max=4096 delivery=keep_last keep=1 lease_ms=200
+\xffQNNT/2 refuse <reason> <detail>
+```
+
+Reasons: `schema`, `framing`, `busy`, `too_large`, `delivery`, `not_a_receiver`, and
+`not_a_topic` for a subscriber (below). Unknown keys are ignored on both lines, as they are
+in `hello` and `welcome` today, so later versions can add some.
+
+A transmitter names the receiver in its line because one Unix socket or port could later
+serve several receivers; in the first version each receiver has its own listener, as each
+publisher does, and the name is checked against it.
+
+### Why its own verb
+
+A transmitter sends `transmit` and not `hello` so that each side can tell a misdirected peer
+from a real one by its first line:
+
+- **A subscriber that dials a receiver** sends `hello`, and is refused with `not_a_topic`. A
+  current subscriber reports that as `subscription_refused` and retries quietly, which is
+  what it does today for a refusal. A subscriber that predates the handshake sends nothing,
+  and the receiver closes the connection after 2 s. That is longer than a publisher's
+  200 ms because nothing waits on it: the receiver polls every connection at once.
+- **A transmitter that dials a publisher** sends a line that `Hello.parse` rejects. Today a
+  publisher then serves the connection as an old subscriber and would send it topic data.
+  Phase 1 changes `acceptHandshake` to refuse any `QNNT/` line that is not `hello`, with
+  `not_a_receiver`. A publisher that predates this change still serves it as a subscriber;
+  the transmitter sees a first byte that is not 0xFF, reports `transmit_refused`, and closes.
+
+Both mistakes need a stale or wrong directory answer to happen at all, since `rx-find`
+refuses topics and `sub` refuses receivers.
+
+### Items
+
+After `welcome`, both directions carry items with the existing header: length u32, kind u8,
+flags u8, count u16, sequence u64, little-endian.
+
+| Kind | Value | Direction | Body | `count`, `seq` |
+|---|---|---|---|---|
+| `data` | 1 (existing) | T → R | `count` whole TOLD frames, back to back, each at most `max_bytes` | messages in the item; seq of the first |
+| `credit` | 4 | R → T | none | messages granted; 0 |
+| `heartbeat` | 5 | T → R | none | 0; 0 |
+| `lease_lost` | 6 | R → T | the reason as text: `preempted` or `expired`; then the receiver closes | 0; 0 |
+
+Kinds 2 (`bell`) and 3 (`to_ring`) keep their pub/sub meaning and are not sent on a
+receive/transmit connection in the first version. The values are disjoint across both
+paradigms, so one reader can skip any kind it does not know, as it does today.
+
+A `data` item may hold several messages: a transmitter with credit for several queued
+messages writes them as one item, one write, the way a coalesced publish batch is written.
+It uses `count` credits. The receiver reads it with the same framed reader subscribers use.
+
+Credit rides in the header's `count` rather than a body. A grant is never more than a
+window, and a window is at most 65535 messages, so it fits; the item is then a bare header.
 
 ## Directory and federation
 
-- A new entry kind, `receiver`, beside `topic` and `responder`, registered with a new verb
-  carrying the accept contract as tokens, as the `unix://` token is today:
+- **A new entry kind,** `receiver` (2), beside `topic` (0) and `responder` (1), registered
+  with a new verb that carries the accept contract as tokens, as `pub` carries `unix://`,
+  `v=2` and `block=never` today:
 
   ```
-  rx arm/joint-targets tcp://10.0.0.4:5120 unix:///tmp/qnnt-1000/3f9a-4.sock framing=told max=4096 schema=arm.targets/2 mode=exclusive credit=32
+  rx arm/joint-targets tcp://10.0.0.4:5120 unix:///tmp/qnnt-1000/3f9a-4.sock v=2 framing=told max=4096 schema=arm.targets/2 mode=exclusive credit=32 delivery=keep_last keep=1 lease_ms=200
   ```
 
-- `rx-find <name>` resolves it, as `rpc-find` resolves a procedure, and refuses a topic or a
-  procedure by name, so a transmitter never dials a publisher.
-- Federation carries receiver entries, so a transmitter on another host reaches the
-  receiver over TCP. Local-socket paths are never federated, as today.
-- **Compatibility trap:** `EntryKind.fromWire` makes an older node read an unknown kind as a
-  `topic`. An old node's subscriber could therefore dial a receiver believing it a
-  publisher. The receiver refuses any connection whose first bytes are not a `hello`, so the
-  mistake ends in a clean refusal; the old subscriber then retries on its usual 2 s cycle.
-  Whether to also withhold receiver entries from peers too old to know the kind is an open
-  question.
+- **`rx-find <name>`** resolves it: the TCP address first, then extra lines as `sub` gives
+  them (`unix://...`, then the contract tokens), which an older client never reads. It
+  refuses a topic or a procedure by name, so a transmitter never dials a publisher. `sub`
+  and `rpc-find` already refuse any kind but their own, so they refuse receivers with no
+  change.
+- **Federation** carries receiver entries as fed-entries of kind 2 with `stream` 2, so a
+  transmitter on another host reaches the receiver over TCP. Local-socket paths are never
+  federated, as today. The contract is not carried: a fed-entry has no field for it, and
+  adding one is a format change for every peer. A remote transmitter learns it from the
+  handshake. Phase 5 decides whether `qnnt-ls` needs it remotely enough to add the field.
+- **Peers that predate the kind.** `EntryKind.fromWire` makes such a peer read kind 2 as a
+  `topic`, so its `sub` would hand a receiver out to its own subscribers. They dial, and:
+  - a subscriber that speaks the handshake sends `hello`, because the entry says `stream` 2,
+    and is refused with `not_a_topic`;
+  - one that predates the handshake is closed after 200 ms and retries on its 2 s cycle.
+
+  Either way it ends in a refusal and costs one connection per retry. Whether to also
+  withhold receiver entries from such peers is open question 5.
 
 ## API
 
@@ -182,7 +276,7 @@ Zig, the reference; the other bindings mirror it.
 // Receiver
 try Qnnt.addReceiver("arm/joint-targets", .{
     .max_bytes = 4096, .schema = "arm.targets/2", .credit = 32,
-    .mode = .exclusive, .delivery = .keep_last, .lease_ms = 200,
+    .mode = .exclusive, .delivery = .keep_last, .keep = 1, .lease_ms = 200,
 }, onTarget, ctx);            // handler: fn (name, frame: Told.Frame, from: TransmitterInfo, ctx) void
 Qnnt.removeReceiver("arm/joint-targets");
 
@@ -196,11 +290,12 @@ tx.credit();                  // credit currently available, for a caller pacing
 
 | Binding | Receiver | Transmitter |
 |---|---|---|
-| C | `qnnt_add_receiver` with a callback, or a queue drained by `qnnt_poll` | `qnnt_transmitter_open`, `qnnt_transmit`, `qnnt_try_transmit`, `qnnt_transmitter_close` |
+| C | `qnnt_add_receiver` with a callback, or the queue drained by `qnnt_poll` | `qnnt_transmitter_open`, `qnnt_transmit`, `qnnt_try_transmit`, `qnnt_transmitter_close` |
 | C++/Qt | `QnntNode::addReceiver`, a `messageReceived` signal | `QnntTransmitter` with `transmit()` and a `canTransmit` signal |
 | Python | `node.receiver(name, ...)`, then the existing `poll()` / `stream()` | `node.transmitter(name, ...)`, with `transmit()` and `try_transmit()` |
 
-Events, through the existing event handler and queue:
+Events, through the existing handler and queue. The `Event` enum ends at
+`messages_skipped` (7); these follow it:
 
 | Event | Where | Meaning |
 |---|---|---|
@@ -208,19 +303,24 @@ Events, through the existing event handler and queue:
 | `lease_expired` | receiver | the exclusive holder went silent |
 | `receiver_attached` / `receiver_detached` | transmitter | the input became reachable or was lost |
 | `credit_available` | transmitter | a waiting transmitter can send again |
-| `transmit_refused` | transmitter | the handshake was refused, with the reason |
+| `transmit_refused` | transmitter | the handshake was refused; `peer` is the reason, once per run of refusals as for `subscription_refused` |
 | `lease_lost` | transmitter | preempted, or the lease expired |
+| `messages_skipped` (existing) | receiver | a `keep_last` transmitter skipped messages; how many, from the sequence gaps |
 
 ## Transports
 
 - **Local and remote:** receivers listen on TCP and a Unix socket, exactly as publishers and
   responders do, with the same fallback.
-- **Coalescing:** a transmitter with credit for several queued messages writes them together,
-  the same mechanism scheduled publishers use.
-- **Shared memory, later:** the adaptive-transport ring is one writer, many readers. A
-  receiver would need the inverse, a ring the receiver owns and many transmitters write
-  into, with credit as the reservation. That is a separate design, after the socket version
-  has proven the protocol.
+- **Coalescing:** a transmitter with credit for several queued messages writes them as one
+  `data` item (see Items).
+- **Shared memory, later.** The built ring is one writer and up to 60 readers, each with a
+  slot. A receiver doesn't need the inverse, a ring many transmitters write into: one ring
+  per transmitter, created and written by the transmitter and read by the receiver, is the
+  built `lib/ring.zig` with one reader. The offer travels the other way, a `to_ring` item
+  from transmitter to receiver with the descriptor attached. Credit still bounds what is in
+  flight, and the ring's space bounds bytes. The policy (threshold, growth, hand-back)
+  would follow pub/sub's. This waits until the socket version has proven the protocol, and
+  until rings are on by default in pub/sub.
 
 ## Failure modes
 
@@ -229,9 +329,12 @@ Events, through the existing event handler and queue:
 | Receiver restarts | Transmitters see the connection close, get `receiver_detached`, and redial on the 2 s cycle; their windows reset at the next `welcome` |
 | Transmitter crashes | The receiver frees its window; in exclusive mode the input is free at once, without waiting out the lease |
 | Exclusive holder goes silent | `lease_expired` after `lease_ms`; the input is free |
-| Higher-priority transmitter arrives | The holder gets `lease_lost {preempted}`; the newcomer is welcomed |
+| Higher-priority transmitter arrives | The holder gets `lease_lost preempted`; the newcomer is welcomed |
 | Message larger than `max_bytes` | Refused locally by `transmit`, never sent; the receiver also closes any connection that sends one |
-| Old subscriber dials a receiver | Refused, because it sends no `hello` |
+| Transmitter sends past its window | The receiver closes the connection: a transmitter that ignores credit is broken, and serving it would let it starve the others |
+| A transmitter stops reading | Its credit items stop fitting; the receiver drops it rather than wait |
+| A subscriber dials a receiver | Refused with `not_a_topic`, or closed after 200 ms if it predates the handshake |
+| A transmitter dials a publisher | Refused with `not_a_receiver` from phase 1 on; an older publisher's data is not a `welcome`, and the transmitter closes |
 
 ## Security
 
@@ -244,38 +347,167 @@ directory limits the fast path to the same user, as for publishers.
 
 ## Testing
 
+As for the ring, misbehaving peers are played by hand in the tests: a socket that speaks the
+protocol directly, so the library's real code meets them. Each mechanism gets a mutation
+that must fail a test.
+
 - Credit: a transmitter never sends past its window, under load and across credit batching;
-  a mutation that drops the check must fail a test.
+  a fake transmitter that ignores credit is disconnected; a queued receiver returns credit
+  only as `poll` drains.
 - Fairness: with several shared transmitters, a fast one cannot starve a slow one.
-- `keep_last`: a stalled receiver gets only the newest message per transmitter, and the
-  sequence gaps equal the skips exactly.
+- `keep_last`: a stalled receiver gets only the newest `keep` messages per transmitter, and
+  the sequence gaps equal the skips exactly.
 - Exclusive: refusal at equal priority, takeover at higher priority, `lease_expired` after
   silence, immediate release on a crash.
-- Compatibility: an old subscriber dialling a receiver is refused cleanly; a receiver entry
-  survives federation to a current peer.
+- Misdirection: a subscriber's `hello` to a receiver is refused by name; a transmitter's line
+  to a publisher is refused by name; a fake old publisher's data makes the transmitter close.
+- Compatibility: a receiver entry survives federation to a current peer; a fake old peer that
+  reads it as a topic sends subscribers that are refused cleanly.
 - Bindings: the C, C++ and Python demos each run a receiver and a transmitter.
 - On the i.MX: an exclusive setpoint receiver fed from a remote transmitter, with latency
   and lease timing measured.
 
 ## Phases
 
-1. **Core:** entry kind, listener, handshake, credit, `transmit` and `tryTransmit`; shared
-   mode, strict delivery; the credit and fairness tests.
-2. **Exclusive mode:** leases, priority takeover, `lease_expired`.
-3. **`keep_last` delivery** and refusal on a schema mismatch.
+1. **Core:**
+   - the `receiver` entry kind, with `rx` and `rx-find`;
+   - the listener and the handshake;
+   - the `credit` kind, `transmit` and `tryTransmit`;
+   - shared mode and strict delivery;
+   - publishers refusing a `QNNT/` line that isn't `hello`;
+   - the credit, fairness and misdirection tests.
+2. **Exclusive mode:** leases, heartbeats, priority takeover, `lease_expired`.
+3. **`keep_last` delivery.** The schema refusal, first planned here, came with phase 1.
 4. **Bindings and tools:** C, C++/Qt, Python; `qnnt-ls` lists receivers and their contract,
    `qnnt-cat --transmit` pushes stdin, `qnnt-perf` reports credit stalls.
 5. **Federation and documentation,** and the i.MX run.
 
+Shared memory is not a phase here; it follows once rings are on by default for pub/sub.
+
+## Phase 1 as built
+
+Done, Dec 22, 2026, in `lib/qnnt.zig` ("receive / transmit") and `lib/proto/stream.zig`.
+Zig only: the C, Qt and Python bindings are phase 4.
+
+**API.** `Qnnt.addReceiver(name, options, handler, context)`, `Qnnt.removeReceiver(name)`
+and `Qnnt.openTransmitter(name, options)`, which returns a `*Transmitter`:
+- `transmit(bytes, timeout_ms)` waits for credit, which includes waiting for a receiver to
+  connect. It fails with `NotAFrame`, `TooLarge`, `TimedOut`, `Disconnected` or `Closed`.
+- `tryTransmit(bytes)` never waits, and returns `ok`, `would_block`, `not_a_frame`,
+  `too_large`, `disconnected` or `closed`.
+- `availableCredit()`, `connected()` and `close()`.
+
+A message is one TOLD frame, and the handler gets it decoded, with a `TransmitterInfo`
+(connection id, peer, priority, sequence number). Options: receivers take `max_bytes`,
+`schema` and `credit`; transmitters take `schema` and `priority`, the latter carried but
+unused until phase 2.
+
+**How it works.**
+- **The receiver is one thread** polling its two listeners and every transmitter's socket.
+  The handler runs on it, one message at a time, as a responder's does. Delivery goes in
+  passes, one message from each transmitter per pass, starting one further on each time.
+  A transmitter with nothing buffered is read again, without waiting, before it is passed
+  over. Without that, one whose buffer ran dry mid-round watched the others be served
+  alone, in runs of 8 to 16; the fairness test found it.
+- **Credit** goes back in `credit` items once half the window has been consumed, that is
+  once handlers have returned. The receiver checks every item before a byte reaches the
+  handler, and drops a transmitter that sends:
+  - more messages than its credit;
+  - a gap in its sequence numbers;
+  - a malformed frame, or one over `max_bytes`;
+  - more bytes than its window could hold;
+  - or that will not take a credit item.
+- **The transmitter** is a handle and a thread. The thread resolves with `rx-find`, dials (the
+  Unix socket first), does the handshake, reads credit, and reconnects every 2 s when the
+  receiver is gone. The caller's thread writes each message as one `sendmsg`, header and
+  frame together, so a message is on the wire when `transmit` returns. A caller waiting for
+  credit waits on a pipe the reader thread writes to, since `Io.Condition` has no timed
+  wait. Calls are serialised, so messages keep the order of the calls.
+- **TCP connections** both ways set `TCP_NODELAY`: credit one way and small messages the
+  other is the pattern Nagle's algorithm stalls on.
+- **The registry** has `rx` and `rx-find`. The contract is stored on the entry (at most 200
+  bytes) and given by `rx-find` one token a line. `sub` and `rpc-find` name the kind they
+  found when they refuse. The entry kind `receiver` (2) federates like any other, but no test
+  covers that end to end yet.
+- **Publishers refuse** any `QNNT/` line they cannot read as a `hello`: a `transmit` line with
+  `not_a_receiver`, anything else as "an unreadable hello". Before this, an unreadable hello
+  was served as a subscriber that predates the handshake, as strict; now its sender gets a
+  refusal it can report.
+- **Events** 8 to 13: `transmitter_attached`, `transmitter_detached`, `receiver_attached`,
+  `receiver_detached`, `credit_available`, `transmit_refused`. They are in the Zig `Event`
+  enum only; `qnnt.h` and the bindings get them in phase 4, and nothing a binding can create
+  emits them before then.
+
+**Departures from the design above.**
+- **The schema refusal** is in phase 1, not phase 3: the handshake already carried it.
+- **A transmitter asking for `keep_last`** is refused with `delivery` until phase 3.
+- **A silent connection** is closed after 2 s, not 200 ms (see "Why its own verb").
+- **`transmit` sends one message per item.** The receiver takes items of several messages, and
+  a test sends one, but the transmitter does not coalesce yet.
+
+**Tests,** in `lib/qnnt.test.zig` ("receive / transmit"). Every frame carries its index, and
+the receiver's checker also checks each connection's numbers start at 1 with no gap:
+- 200 frames, over six windows, arrive in order, and both sides get their attach events;
+  `rx-find` shows the contract, and `sub` and `rpc-find` refuse the receiver;
+- with the handler held, exactly the window (4) goes out, then `tryTransmit` would block and
+  `transmit` times out; releasing it brings credit, `credit_available`, and the rest;
+- two transmitters blasting 400 frames each, at 300 µs a message, are never served more
+  than 6 times in a row through the middle of the run;
+- hand-played transmitters that send more than their credit, a gap, or a malformed frame are
+  dropped with nothing delivered; one sending a valid three-message item is served; then a
+  real transmitter is served, and `TooLarge` and `NotAFrame` are refused locally;
+- a subscriber's `hello` at a receiver is refused `not_a_topic`, a `transmit` line at a
+  publisher is refused `not_a_receiver`, and `rx-find` refuses a topic;
+- a schema mismatch is refused, reported once, and leaves `transmit` timing out; the right
+  schema is served. A directory entry that says receiver, in front of something answering
+  with data, is reported as refused;
+- a transmitter follows its receiver through `removeReceiver` and `addReceiver`, with both
+  detach events, and numbers from 1 again;
+- closing a transmitter releases a caller blocked in `transmit` with `Closed`, and one
+  closed after the node's `deinit` is only freed.
+
+**Results.**
+- **macOS:** 428 tests pass, on four runs in a row.
+- **Linux** (the Alpine container): 263 tests pass.
+- **Mutations:** six were each caught:
+  - a transmitter ignoring credit;
+  - a receiver not checking credit;
+  - a receiver not checking sequence numbers;
+  - credit never returned;
+  - no re-read during delivery passes;
+  - publishers serving a `transmit` line as a subscriber.
+
+  The first one hung at first, because the credit test's failing check left the handler
+  holding the receiver's thread. The test now releases it on the way out, and the mutation
+  fails instead.
+
+**Not yet.**
+- Bindings, `qnnt.h`'s event values, queued receivers, and the tools (phase 4).
+- Exclusive mode and leases (phase 2); `keep_last` (phase 3).
+- Federation end to end, and the i.MX run (phase 5).
+- A transmitter that coalesces several messages into one item.
+- Any measurement of throughput or latency.
+
 ## Open questions
 
-1. **Names.** Receiver and transmitter, or another pair such as inlet/outlet or sink/source?
+Questions 1, 3, 4 and 7, which phase 1 needs, were decided on 2026-12-22, each as proposed.
+The rest can wait for the phase that needs them.
+
+1. **Names.** *Decided: receiver and transmitter,* with the verbs `rx`, `rx-find` and
+   `transmit`. Sink and source were set aside because `source` already names a publisher's
+   callback in the C API.
 2. **Default mode.** `shared` is proposed, with `exclusive` explicit, since a takeover is a
-   safety-relevant choice.
-3. **Default transmit behaviour.** Wait for credit with a required timeout, plus
-   `tryTransmit` for real-time loops, is proposed.
-4. **Credit unit.** Messages are proposed. Bytes suit receivers whose cost is per byte; both
-   at once is possible but adds a second window.
+   safety-relevant choice. (Phase 2.)
+3. **Default transmit behaviour.** *Decided:* `transmit` waits for credit with a required
+   timeout, and `tryTransmit` never waits, for real-time loops.
+4. **Credit unit.** *Decided: messages.* With `max_bytes` bounding each message, messages
+   also bound bytes, at `credit × max_bytes`, and a grant fits the header's `count`. Byte
+   credit, for receivers whose cost is per byte, can be added later as a second window.
 5. **Old peers.** Withhold receiver entries from federation peers that do not know the kind,
-   or rely on the receiver's refusal?
-6. **Text framing.** Needed in the first version, or later?
+   or rely on the refusal? The refusal is now by name and costs one connection per retry,
+   so relying on it is proposed. (Phase 5.)
+6. **Text framing.** Needed in the first version, or later? Later is proposed.
+7. **One receiver per name, or several.** *Decided: one per name,* keeping the directory's
+   first-wins rule and a single credit window per transmitter on the direct path. Several
+   receivers of one name (a controller and a logger of the same setpoints) is a broadcaster
+   feature: the broadcaster proposal fans a transmitter's messages out to all of them.

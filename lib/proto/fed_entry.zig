@@ -25,6 +25,8 @@ pub const verb = "fed-entry";
 pub const EntryKind = enum(u8) {
     topic = 0,
     responder = 1,
+    /// A receive/transmit input (proposals/receive-transmit.md): transmitters dial it.
+    receiver = 2,
 
     /// A kind off the wire. An unrecognised one comes from a peer newer than this build,
     /// and degrades to `.topic` rather than being dropped: the entry is still a real
@@ -34,6 +36,7 @@ pub const EntryKind = enum(u8) {
         return switch (value) {
             0 => .topic,
             1 => .responder,
+            2 => .receiver,
             else => .topic,
         };
     }

@@ -964,8 +964,9 @@ test "a subscriber that leaves does not leak the publisher's descriptor" {
             try testing.expect(qnnt.subscribe("test/leak/feed", &onMessage, null));
             try testing.expect(qnnt.waitForSubscriber("test/leak/feed", 5000));
             try testing.expect(qnnt.removeSubscriber("test/leak/feed"));
-            // The publisher learns of the departure only by writing: keep publishing
-            // until the failed write drops the subscriber (deliver, in qnnt.zig).
+            // Publishing finds the departure at once, by a failed write (deliver, in
+            // qnnt.zig); the tests under "departed subscribers" cover a topic that is
+            // never published.
             var waited: usize = 0;
             while (qnnt.subscriberCount("test/leak/feed") != 0) : (waited += 10) {
                 if (waited > 5000) return error.SubscriberNeverDropped;
@@ -2901,4 +2902,579 @@ test "a message over the ring cap goes over the socket, and the topic returns to
     try testing.expect(check.waitFor(20, 5000));
     try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
     try testing.expectEqual(@as(u64, 19), check.last.load(.monotonic));
+}
+
+// ---------------------------------------------------------------- receive / transmit
+//
+// proposals/receive-transmit.md, phase 1. Every frame carries its index, as in the ring
+// tests, so a message lost, reordered or damaged shows; the receiver's checker also checks
+// each connection's sequence numbers start at 1 and have no gap.
+
+const RxCheck = struct {
+    got: std.atomic.Value(u64) = .init(0),
+    bad: std.atomic.Value(u64) = .init(0),
+    /// While false the handler holds the receiver's thread, consuming nothing.
+    open: std.atomic.Value(bool) = .init(true),
+    delay_us: u64 = 0,
+    // Written only on the receiver's thread; read by the test after `waitFor`.
+    ids: [8]u64 = @splat(0),
+    next_index: [8]u64 = @splat(0),
+    next_seq: [8]u64 = @splat(0),
+    order: [2048]u8 = undefined,
+    order_len: usize = 0,
+
+    fn handler(_: []const u8, frame: told.Frame, from: *const qnnt.TransmitterInfo, context: ?*anyopaque) void {
+        const self: *RxCheck = @ptrCast(@alignCast(context.?));
+        while (!self.open.load(.acquire)) qnnt.sleepMs(1);
+        if (self.delay_us != 0) qnnt.sleepUs(self.delay_us);
+        const slot = for (&self.ids, 0..) |*id, i| {
+            if (id.* == from.id) break i;
+            if (id.* == 0) {
+                id.* = from.id;
+                self.next_seq[i] = 1;
+                self.next_index[i] = std.math.maxInt(u64);
+                break i;
+            }
+        } else {
+            _ = self.bad.fetchAdd(1, .monotonic);
+            return;
+        };
+        if (from.seq != self.next_seq[slot]) _ = self.bad.fetchAdd(1, .monotonic);
+        self.next_seq[slot] = from.seq + 1;
+        const b = frame.asBuffer() catch {
+            _ = self.bad.fetchAdd(1, .monotonic);
+            return;
+        };
+        if (b.len < 8) {
+            _ = self.bad.fetchAdd(1, .monotonic);
+            return;
+        }
+        const index = std.mem.readInt(u64, b[0..8], .little);
+        const want = self.next_index[slot];
+        if (want != std.math.maxInt(u64) and index != want) _ = self.bad.fetchAdd(1, .monotonic);
+        self.next_index[slot] = index + 1;
+        for (b[8..]) |byte| if (byte != @as(u8, @truncate(index))) {
+            _ = self.bad.fetchAdd(1, .monotonic);
+            break;
+        };
+        if (self.order_len < self.order.len) {
+            self.order[self.order_len] = @intCast(slot);
+            self.order_len += 1;
+        }
+        _ = self.got.fetchAdd(1, .release);
+    }
+
+    fn waitFor(self: *RxCheck, n: u64, ms: usize) bool {
+        var waited: usize = 0;
+        while (self.got.load(.acquire) < n) : (waited += 10) {
+            if (waited >= ms) return false;
+            qnnt.sleepMs(10);
+        }
+        return true;
+    }
+};
+
+fn waitForReceiver(name: []const u8, ms: usize) !void {
+    var cmd_buf: [128]u8 = undefined;
+    var reply_buf: [512]u8 = undefined;
+    const cmd = try std.fmt.bufPrint(&cmd_buf, "rx-find {s}", .{name});
+    var waited: usize = 0;
+    while (waited < ms) : (waited += 20) {
+        const reply = qnnt.registryCommand(cmd, &reply_buf) catch "";
+        if (std.mem.startsWith(u8, reply, "tcp://")) return;
+        qnnt.sleepMs(20);
+    }
+    return error.NoReceiver;
+}
+
+fn waitConnected(tx: *qnnt.Transmitter, ms: usize) !void {
+    var waited: usize = 0;
+    while (!tx.connected()) : (waited += 10) {
+        if (waited >= ms) return error.NotConnected;
+        qnnt.sleepMs(10);
+    }
+}
+
+/// The receiver's TCP endpoint, from `rx-find`.
+fn receiverEndpoint(name: []const u8) !std.Io.net.IpAddress {
+    var cmd_buf: [128]u8 = undefined;
+    var reply_buf: [512]u8 = undefined;
+    const reply = try qnnt.registryCommand(try std.fmt.bufPrint(&cmd_buf, "rx-find {s}", .{name}), &reply_buf);
+    var lines = std.mem.splitScalar(u8, reply, '\n');
+    const first = std.mem.trim(u8, lines.first(), " \r");
+    if (!std.mem.startsWith(u8, first, "tcp://")) return error.NoReceiver;
+    const text = first["tcp://".len..];
+    const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.BadEndpoint;
+    return std.Io.net.IpAddress.parse(text[0..colon], try std.fmt.parseInt(u16, text[colon + 1 ..], 10));
+}
+
+/// A transmitter played by hand: connect, send `line`, read the answer.
+fn rawTransmitter(addr: std.Io.net.IpAddress, line: []const u8, answer_buf: []u8) !struct { conn: std.Io.net.Stream, answer: wire.Answer } {
+    var conn = try addr.connect(lib.io, .{ .mode = .stream });
+    errdefer conn.close(lib.io);
+    var w = conn.writer(lib.io, &.{});
+    try w.interface.writeAll(line);
+    const answer = wire.Answer.parse(try readLine(conn, answer_buf)) orelse return error.NotAnAnswer;
+    return .{ .conn = conn, .answer = answer };
+}
+
+/// True once the peer has closed `conn`, within `ms`.
+fn closedByPeer(conn: std.Io.net.Stream, ms: i32) bool {
+    var buf: [256]u8 = undefined;
+    const deadline = qnnt.nowMicros() + @as(i64, ms) * 1000;
+    while (qnnt.nowMicros() < deadline) {
+        var pfd = [_]std.c.pollfd{.{ .fd = conn.socket.handle, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&pfd, 1, 100) != 1) continue;
+        const n = std.c.read(conn.socket.handle, &buf, buf.len);
+        if (n <= 0) return true;
+    }
+    return false;
+}
+
+test "a transmitter's frames reach the receiver in order, numbered from 1, and both sides hear of it" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(EventLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    const name = "test/rx/basic";
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{}, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // More than one window (32), so credit has to come back for it to finish.
+    for (0..200) |i| try tx.transmit(try encodeIndexed(&out, i, 1000), 3000);
+    try testing.expect(check.waitFor(200, 5000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    try testing.expect(EventLog.seen(.receiver_attached, name));
+    try testing.expect(EventLog.seen(.transmitter_attached, name));
+
+    // The directory knows it as a receiver, with its contract, and no other verb takes it.
+    var buf: [512]u8 = undefined;
+    const found = try qnnt.registryCommand("rx-find " ++ name, &buf);
+    try testing.expect(std.mem.indexOf(u8, found, "credit=32") != null);
+    try testing.expect(std.mem.indexOf(u8, found, "framing=told") != null);
+    try testing.expect(std.mem.indexOf(u8, found, "v=2") != null);
+    try testing.expect(std.mem.indexOf(u8, try qnnt.registryCommand("sub " ++ name, &buf), "is a receiver, not a topic") != null);
+    try testing.expect(std.mem.indexOf(u8, try qnnt.registryCommand("rpc-find " ++ name, &buf), "is a receiver, not a procedure") != null);
+}
+
+test "a transmitter never has more in flight than its credit, and waits or would block without it" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(EventLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    const name = "test/rx/credit";
+    var check: RxCheck = .{};
+    check.open.store(false, .release);
+    // Opened on the way out too, or a failed check below leaves the receiver's thread in
+    // the handler and the node's deinit waiting on it for ever.
+    defer check.open.store(true, .release);
+    try testing.expect(qnnt.addReceiver(name, .{ .credit = 4 }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+    try waitConnected(tx, 3000);
+    try testing.expectEqual(@as(u32, 4), tx.availableCredit());
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // The handler holds the first message, so nothing is consumed and no credit returns:
+    // exactly the window goes out.
+    for (0..4) |i| try testing.expectEqual(qnnt.TryTransmit.ok, tx.tryTransmit(try encodeIndexed(&out, i, 100)));
+    try testing.expectEqual(qnnt.TryTransmit.would_block, tx.tryTransmit(try encodeIndexed(&out, 4, 100)));
+    try testing.expectError(error.TimedOut, tx.transmit(try encodeIndexed(&out, 4, 100), 200));
+    try testing.expectEqual(@as(u64, 0), check.got.load(.monotonic));
+
+    // Consuming returns credit, and the transmitter that found none is told.
+    check.open.store(true, .release);
+    try tx.transmit(try encodeIndexed(&out, 4, 100), 3000);
+    for (5..40) |i| try tx.transmit(try encodeIndexed(&out, i, 100), 3000);
+    try testing.expect(check.waitFor(40, 5000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    var waited: usize = 0;
+    while (!EventLog.seen(.credit_available, name) and waited < 2000) : (waited += 10) qnnt.sleepMs(10);
+    try testing.expect(EventLog.seen(.credit_available, name));
+}
+
+const Blaster = struct {
+    tx: *qnnt.Transmitter,
+    first: u64,
+    count: u64,
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Blaster) void {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        for (0..self.count) |i| {
+            const frame = encodeIndexed(&out, self.first + i, 200) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+            self.tx.transmit(frame, 5000) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+        }
+    }
+};
+
+test "two busy transmitters take turns at the receiver" {
+    try startNode();
+    defer qnnt.deinit();
+
+    const name = "test/rx/fair";
+    var check: RxCheck = .{ .delay_us = 300 };
+    try testing.expect(qnnt.addReceiver(name, .{ .credit = 16 }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    const a = qnnt.openTransmitter(name, .{}).?;
+    defer a.close();
+    const b = qnnt.openTransmitter(name, .{}).?;
+    defer b.close();
+    try waitConnected(a, 3000);
+    try waitConnected(b, 3000);
+
+    var ba: Blaster = .{ .tx = a, .first = 0, .count = 400 };
+    var bb: Blaster = .{ .tx = b, .first = 0, .count = 400 };
+    const ta = try std.Thread.spawn(.{}, Blaster.run, .{&ba});
+    const tb = try std.Thread.spawn(.{}, Blaster.run, .{&bb});
+    ta.join();
+    tb.join();
+    try testing.expect(!ba.failed.load(.acquire) and !bb.failed.load(.acquire));
+    try testing.expect(check.waitFor(800, 5000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+
+    // While both have messages waiting, neither is served many times in a row. The window
+    // checked is the middle, where both are surely backlogged.
+    const order = check.order[200..600];
+    var longest: usize = 1;
+    var run: usize = 1;
+    for (order[1..], 0..) |slot, i| {
+        run = if (slot == order[i]) run + 1 else 1;
+        longest = @max(longest, run);
+    }
+    try testing.expect(longest <= 6);
+}
+
+test "a receiver drops a transmitter that breaks the rules, and serves the others" {
+    try startNode();
+    defer qnnt.deinit();
+
+    const name = "test/rx/rules";
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{ .credit = 4, .max_bytes = 4096 }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    const addr = try receiverEndpoint(name);
+    var line_buf: [wire.max_line]u8 = undefined;
+    const line = (wire.Transmit{ .name = name }).format(&line_buf).?;
+    var answer_buf: [wire.max_line]u8 = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    const Case = struct { count: u16, seq: u64, garbage: bool };
+    for ([_]Case{
+        .{ .count = 5, .seq = 1, .garbage = false }, // more messages than its credit
+        .{ .count = 1, .seq = 7, .garbage = false }, // a gap in its numbers
+        .{ .count = 1, .seq = 1, .garbage = true }, // not a TOLD frame
+    }) |case| {
+        const raw = try rawTransmitter(addr, line, &answer_buf);
+        defer raw.conn.close(lib.io);
+        try testing.expectEqual(@as(u32, 4), raw.answer.welcome.credit);
+        try testing.expectEqual(@as(u32, 4096), raw.answer.welcome.max);
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        for (0..case.count) |i| {
+            if (case.garbage) {
+                try body.appendSlice(testing.allocator, &.{ 0xF0, 1, 2, 3 });
+            } else {
+                try body.appendSlice(testing.allocator, try encodeIndexed(&out, i, 100));
+            }
+        }
+        const h = (wire.Header{ .len = @intCast(body.items.len), .count = case.count, .seq = case.seq }).encode();
+        var w = raw.conn.writer(lib.io, &.{});
+        try w.interface.writeAll(&h);
+        try w.interface.writeAll(body.items);
+        try testing.expect(closedByPeer(raw.conn, 3000));
+    }
+    try testing.expectEqual(@as(u64, 0), check.got.load(.monotonic));
+
+    // Several messages in one item, within the window, as a coalescing transmitter sends
+    // them: each reaches the handler with its own number.
+    {
+        const raw = try rawTransmitter(addr, line, &answer_buf);
+        defer raw.conn.close(lib.io);
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        for (0..3) |i| try body.appendSlice(testing.allocator, try encodeIndexed(&out, i, 100));
+        const h = (wire.Header{ .len = @intCast(body.items.len), .count = 3, .seq = 1 }).encode();
+        var w = raw.conn.writer(lib.io, &.{});
+        try w.interface.writeAll(&h);
+        try w.interface.writeAll(body.items);
+        try testing.expect(check.waitFor(3, 3000));
+        try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    }
+
+    // A transmitter that keeps to the rules is still served.
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+    for (0..10) |i| try tx.transmit(try encodeIndexed(&out, i, 100), 3000);
+    try testing.expect(check.waitFor(13, 3000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    // And one over the receiver's limit never leaves.
+    try testing.expectError(error.TooLarge, tx.transmit(try encodeIndexed(&out, 10, 8000), 1000));
+    try testing.expectError(error.NotAFrame, tx.transmit("not a frame", 1000));
+}
+
+test "a subscriber that reaches a receiver, and a transmitter that reaches a publisher, are refused by name" {
+    try startNode();
+    defer qnnt.deinit();
+
+    const name = "test/rx/misdirected";
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{}, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var line_buf: [wire.max_line]u8 = undefined;
+    var answer_buf: [wire.max_line]u8 = undefined;
+
+    {
+        const raw = try rawTransmitter(try receiverEndpoint(name), (wire.Hello{}).format(&line_buf), &answer_buf);
+        defer raw.conn.close(lib.io);
+        try testing.expect(raw.answer == .refuse);
+        try testing.expect(std.mem.startsWith(u8, raw.answer.refuse, wire.refuse_not_a_topic));
+    }
+
+    const topic = "test/rx/a-topic";
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    {
+        const ep = try publisherEndpoint(topic);
+        const raw = try rawTransmitter(ep.addr, (wire.Transmit{ .name = topic }).format(&line_buf).?, &answer_buf);
+        defer raw.conn.close(lib.io);
+        try testing.expect(raw.answer == .refuse);
+        try testing.expect(std.mem.startsWith(u8, raw.answer.refuse, wire.refuse_not_a_receiver));
+    }
+    // rx-find will not hand a transmitter a publisher.
+    var buf: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try qnnt.registryCommand("rx-find " ++ topic, &buf), "is a topic, not a receiver") != null);
+}
+
+test "a transmitter whose receiver is something else, or wants another schema, is refused and says why once" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(EventLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // Another schema.
+    const name = "test/rx/schema";
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{ .schema = "arm/2" }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    {
+        const tx = qnnt.openTransmitter(name, .{ .schema = "arm/1" }).?;
+        defer tx.close();
+        try testing.expectError(error.TimedOut, tx.transmit(try encodeIndexed(&out, 0, 100), 500));
+        try testing.expect(EventLog.seen(.transmit_refused, name));
+    }
+    {
+        const tx = qnnt.openTransmitter(name, .{ .schema = "arm/2" }).?;
+        defer tx.close();
+        try tx.transmit(try encodeIndexed(&out, 0, 100), 3000);
+        try testing.expect(check.waitFor(1, 3000));
+    }
+
+    // A directory entry that says receiver, in front of something that answers with data,
+    // as a publisher older than the refusal would.
+    const odd = "test/rx/odd";
+    var fake = try FakePublisher.start(odd, "rx-odd");
+    defer fake.stop();
+    var cmd_buf: [256]u8 = undefined;
+    var reply_buf: [256]u8 = undefined;
+    _ = try qnnt.registryCommand(try std.fmt.bufPrint(&cmd_buf, "rx {s} tcp://127.0.0.1:9 unix://{s} v=2", .{ odd, fake.path() }), &reply_buf);
+    const tx = qnnt.openTransmitter(odd, .{}).?;
+    defer tx.close();
+    const conn = try fake.accept(5000);
+    defer _ = std.c.close(conn);
+    var hello_buf: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try FakePublisher.readHello(conn, &hello_buf), "transmit " ++ odd) != null);
+    var data_out: std.ArrayList(u8) = .empty;
+    defer data_out.deinit(testing.allocator);
+    try FakePublisher.send(conn, try encodeIndexed(&data_out, 0, 100));
+    var waited: usize = 0;
+    while (!EventLog.seen(.transmit_refused, odd) and waited < 3000) : (waited += 10) qnnt.sleepMs(10);
+    try testing.expect(EventLog.seen(.transmit_refused, odd));
+    try testing.expect(!tx.connected());
+}
+
+test "a transmitter follows its receiver through a restart, numbering from 1 again" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(EventLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    const name = "test/rx/restart";
+    var first: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{}, &RxCheck.handler, &first));
+    try waitForReceiver(name, 3000);
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for (0..5) |i| try tx.transmit(try encodeIndexed(&out, i, 100), 3000);
+    try testing.expect(first.waitFor(5, 3000));
+
+    try testing.expect(qnnt.removeReceiver(name));
+    var waited: usize = 0;
+    while (!EventLog.seen(.receiver_detached, name) and waited < 3000) : (waited += 10) qnnt.sleepMs(10);
+    try testing.expect(EventLog.seen(.receiver_detached, name));
+    try testing.expect(EventLog.seen(.transmitter_detached, name));
+    try testing.expectError(error.TimedOut, tx.transmit(try encodeIndexed(&out, 5, 100), 100));
+
+    var second: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{}, &RxCheck.handler, &second));
+    for (5..10) |i| try tx.transmit(try encodeIndexed(&out, i, 100), 8000);
+    try testing.expect(second.waitFor(5, 3000));
+    // RxCheck starts each new connection at seq 1 and counts anything else as bad.
+    try testing.expectEqual(@as(u64, 0), second.bad.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), first.bad.load(.monotonic));
+}
+
+const BlockedTransmit = struct {
+    tx: *qnnt.Transmitter,
+    result: ?qnnt.TransmitError = null,
+    returned_us: i64 = 0,
+
+    fn run(self: *BlockedTransmit) void {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        const frame = encodeIndexed(&out, 0, 100) catch return;
+        self.tx.transmit(frame, 10_000) catch |err| {
+            self.result = err;
+        };
+        self.returned_us = qnnt.nowMicros();
+    }
+};
+
+test "closing a transmitter releases a caller waiting for credit, and one closed after deinit is only freed" {
+    try startNode();
+    const tx = qnnt.openTransmitter("test/rx/nobody", .{}).?;
+    var blocked: BlockedTransmit = .{ .tx = tx };
+    const t = try std.Thread.spawn(.{}, BlockedTransmit.run, .{&blocked});
+    qnnt.sleepMs(100);
+    const closed_us = qnnt.nowMicros();
+    tx.close();
+    t.join();
+    try testing.expectEqual(@as(?qnnt.TransmitError, error.Closed), blocked.result);
+    try testing.expect(blocked.returned_us - closed_us < 1_000_000);
+
+    const late = qnnt.openTransmitter("test/rx/nobody", .{}).?;
+    qnnt.deinit();
+    late.close();
+    try testing.expect(qnnt.openTransmitter("test/rx/nobody", .{}) == null);
+}
+
+// ---------------------------------------------------------------- departed subscribers
+//
+// A subscriber never writes after its handshake, so a publisher that does not publish has
+// no write to fail and, before these, never learned that one had gone: a topic published
+// rarely kept every departed subscriber's socket, one per reconnect, until the process ran
+// out of descriptors (seen on a Raspberry Pi with an event topic, 384 of them in 22 hours).
+
+const ConnectCount = struct {
+    var connected = std.atomic.Value(u64).init(0);
+    var disconnected = std.atomic.Value(u64).init(0);
+    var topic_buf: [64]u8 = undefined;
+    var topic_len: usize = 0;
+
+    fn watch(topic: []const u8) void {
+        @memcpy(topic_buf[0..topic.len], topic);
+        topic_len = topic.len;
+        connected.store(0, .monotonic);
+        disconnected.store(0, .monotonic);
+    }
+
+    fn record(event: qnnt.Event, topic: []const u8, _: []const u8, _: usize, _: ?*anyopaque) void {
+        if (!std.mem.eql(u8, topic, topic_buf[0..topic_len])) return;
+        switch (event) {
+            .subscriber_connected => _ = connected.fetchAdd(1, .release),
+            .subscriber_disconnected => _ = disconnected.fetchAdd(1, .release),
+            else => {},
+        }
+    }
+
+    fn waitConnected(n: u64, ms: usize) bool {
+        var waited: usize = 0;
+        while (connected.load(.acquire) < n) : (waited += 10) {
+            if (waited >= ms) return false;
+            qnnt.sleepMs(10);
+        }
+        return true;
+    }
+};
+
+test "subscribers that come and go on a topic never published do not pile up" {
+    try startNode();
+    defer qnnt.deinit();
+    const topic = "test/leak/quiet";
+    ConnectCount.watch(topic);
+    qnnt.setEventHandler(ConnectCount.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+
+    // One cycle first, so whatever the library opens once and keeps is in the baseline.
+    try testing.expect(qnnt.subscribe(topic, &onMessage, null));
+    try testing.expect(ConnectCount.waitConnected(1, 5000));
+    try testing.expect(qnnt.removeSubscriber(topic));
+    const before = openDescriptors();
+
+    // Nothing is ever published: the departures can only be found by looking.
+    const cycles = 20;
+    for (0..cycles) |i| {
+        try testing.expect(qnnt.subscribe(topic, &onMessage, null));
+        try testing.expect(ConnectCount.waitConnected(i + 2, 5000));
+        try testing.expect(qnnt.removeSubscriber(topic));
+    }
+    // Each arrival clears out those that left before it, so at most the last is counted.
+    try testing.expect(qnnt.subscriberCount(topic) <= 1);
+    const after = openDescriptors();
+    if (after > before + 2) {
+        std.debug.print("descriptors: {d} before {d} cycles, {d} after\n", .{ before, cycles, after });
+        return error.DescriptorLeak;
+    }
+}
+
+test "a publisher notices a subscriber has gone without publishing, and says so" {
+    try startNode();
+    defer qnnt.deinit();
+    const topic = "test/leak/sweep";
+    ConnectCount.watch(topic);
+    qnnt.setEventHandler(ConnectCount.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    try testing.expect(qnnt.runPublisher(topic, null, null, null));
+    try waitForTopic(topic, true, 3000);
+    try testing.expect(qnnt.subscribe(topic, &onMessage, null));
+    try testing.expect(ConnectCount.waitConnected(1, 5000));
+    try testing.expect(qnnt.removeSubscriber(topic));
+
+    // No one else arrives either: the publisher's own periodic look finds it.
+    var waited: usize = 0;
+    while (qnnt.subscriberCount(topic) != 0) : (waited += 50) {
+        if (waited > 6000) return error.SubscriberNeverDropped;
+        qnnt.sleepMs(50);
+    }
+    try testing.expectEqual(@as(u64, 1), ConnectCount.disconnected.load(.acquire));
 }

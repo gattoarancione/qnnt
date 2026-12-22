@@ -303,7 +303,8 @@ qnnt_status qnnt_publish(const char *topic, size_t topic_len,
 typedef enum {
     /* A subscriber connected to one of this node's publishers. */
     QNNT_EVENT_SUBSCRIBER_CONNECTED = 0,
-    /* A subscriber's connection was found broken while publishing to it. */
+    /* A subscriber left: a write to it failed, or the publisher found it had hung up,
+     * which it looks for when another subscriber arrives and every 2 s. */
     QNNT_EVENT_SUBSCRIBER_DISCONNECTED = 1,
     /* One of this node's subscriptions attached to a publisher. */
     QNNT_EVENT_PUBLISHER_CONNECTED = 2,
