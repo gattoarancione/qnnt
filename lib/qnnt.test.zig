@@ -3478,3 +3478,157 @@ test "a publisher notices a subscriber has gone without publishing, and says so"
     }
     try testing.expectEqual(@as(u64, 1), ConnectCount.disconnected.load(.acquire));
 }
+
+// -- exclusive receivers (phase 2) -------------------------------------------------------
+
+fn waitEvent(event: qnnt.Event, topic: []const u8, ms: usize) bool {
+    var waited: usize = 0;
+    while (!EventLog.seen(event, topic)) : (waited += 10) {
+        if (waited >= ms) return false;
+        qnnt.sleepMs(10);
+    }
+    return true;
+}
+
+/// Reads one item from a hand-played transmitter's connection: its header and body.
+fn readItem(conn: std.Io.net.Stream, body: []u8) !struct { header: wire.Header, body: []const u8 } {
+    var h: [wire.header_len]u8 = undefined;
+    try readExact(conn, &h);
+    const header = wire.Header.decode(&h);
+    if (header.len > body.len) return error.TooLarge;
+    try readExact(conn, body[0..header.len]);
+    return .{ .header = header, .body = body[0..header.len] };
+}
+
+test "an exclusive receiver has one holder: the same priority is refused, a higher one takes over" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(EventLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    const name = "test/rx/exclusive";
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{ .mode = .exclusive, .lease_ms = 5000 }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var buf: [512]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try qnnt.registryCommand("rx-find " ++ name, &buf), "mode=exclusive") != null);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const first = qnnt.openTransmitter(name, .{ .priority = 3 }).?;
+    defer first.close();
+    try first.transmit(try encodeIndexed(&out, 0, 100), 3000);
+    try testing.expectEqual(@as(u32, 5000), first.lease());
+
+    // A peer of the same priority never takes it.
+    const peer = qnnt.openTransmitter(name, .{ .priority = 3 }).?;
+    try testing.expectError(error.TimedOut, peer.transmit(try encodeIndexed(&out, 0, 100), 500));
+    try testing.expect(EventLog.seen(.transmit_refused, name));
+    peer.close();
+    try first.transmit(try encodeIndexed(&out, 1, 100), 3000);
+
+    // A higher one does, and the holder is told why.
+    const boss = qnnt.openTransmitter(name, .{ .priority = 9 }).?;
+    defer boss.close();
+    try boss.transmit(try encodeIndexed(&out, 100, 100), 3000);
+    try testing.expect(waitEvent(.lease_lost, name, 3000));
+    try testing.expect(waitEvent(.receiver_detached, name, 3000));
+    for (101..110) |i| try boss.transmit(try encodeIndexed(&out, i, 100), 3000);
+    try testing.expect(check.waitFor(12, 3000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+    // The one it took over from cannot take it back: it is refused while the boss holds it.
+    try testing.expectError(error.TimedOut, first.transmit(try encodeIndexed(&out, 2, 100), 2500));
+}
+
+test "a holder that falls silent loses the input: the receiver hears lease_expired, the holder lease_lost" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(EventLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    const name = "test/rx/lease";
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{ .mode = .exclusive, .lease_ms = 200 }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // On the wire first: a hand-played holder that says nothing is sent `lease_lost
+    // expired`, then closed.
+    {
+        var line_buf: [wire.max_line]u8 = undefined;
+        var answer_buf: [wire.max_line]u8 = undefined;
+        const raw = try rawTransmitter(try receiverEndpoint(name), (wire.Transmit{ .name = name }).format(&line_buf).?, &answer_buf);
+        defer raw.conn.close(lib.io);
+        try testing.expectEqual(@as(u32, 200), raw.answer.welcome.lease_ms);
+        const t0 = qnnt.nowMicros();
+        var body: [64]u8 = undefined;
+        const item = try readItem(raw.conn, &body);
+        const silent_ms = @divTrunc(qnnt.nowMicros() - t0, 1000);
+        try testing.expectEqual(wire.Kind.lease_lost, item.header.kind);
+        try testing.expectEqualStrings(wire.lease_expired, item.body);
+        try testing.expect(silent_ms >= 150 and silent_ms < 1000);
+        try testing.expect(closedByPeer(raw.conn, 2000));
+        try testing.expect(waitEvent(.lease_expired, name, 1000));
+    }
+
+    // With heartbeats, a second of saying nothing else keeps it.
+    EventLog.reset();
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    defer tx.close();
+    try tx.transmit(try encodeIndexed(&out, 0, 100), 3000);
+    for (0..20) |_| {
+        try testing.expectEqual(qnnt.TryTransmit.ok, tx.heartbeat());
+        qnnt.sleepMs(50);
+    }
+    try testing.expect(!EventLog.seen(.lease_expired, name));
+    try tx.transmit(try encodeIndexed(&out, 1, 100), 3000);
+
+    // Without them it goes, and the transmitter is told.
+    qnnt.sleepMs(600);
+    try testing.expect(waitEvent(.lease_expired, name, 1000));
+    try testing.expect(waitEvent(.lease_lost, name, 1000));
+    try testing.expect(check.waitFor(2, 1000));
+    try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+}
+
+test "a holder waiting for credit keeps its lease, and one that closes frees the input at once" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(EventLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+
+    const name = "test/rx/lease-credit";
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{ .mode = .exclusive, .lease_ms = 200, .credit = 1 }, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const tx = qnnt.openTransmitter(name, .{}).?;
+    var closed = false;
+    defer if (!closed) tx.close();
+
+    // The handler holds the only message it has credit for, so the next transmit waits,
+    // for longer than the lease, sending heartbeats as it does.
+    check.open.store(false, .release);
+    defer check.open.store(true, .release);
+    try tx.transmit(try encodeIndexed(&out, 0, 100), 3000);
+    try testing.expectError(error.TimedOut, tx.transmit(try encodeIndexed(&out, 1, 100), 800));
+    check.open.store(true, .release);
+    try tx.transmit(try encodeIndexed(&out, 1, 100), 3000);
+    try testing.expect(check.waitFor(2, 3000));
+    try testing.expect(!EventLog.seen(.lease_expired, name));
+
+    // Closing frees it without waiting out the lease: the next transmitter is welcomed.
+    tx.close();
+    closed = true;
+    try testing.expect(waitEvent(.transmitter_detached, name, 2000));
+    var line_buf: [wire.max_line]u8 = undefined;
+    var answer_buf: [wire.max_line]u8 = undefined;
+    const raw = try rawTransmitter(try receiverEndpoint(name), (wire.Transmit{ .name = name }).format(&line_buf).?, &answer_buf);
+    defer raw.conn.close(lib.io);
+    try testing.expect(raw.answer == .welcome);
+}

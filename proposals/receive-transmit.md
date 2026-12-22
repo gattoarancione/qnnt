@@ -1,8 +1,8 @@
 # Receive/transmit: a receiver-paced counterpart to pub/sub
 
 Design proposal, 2026-11-27, revised 2026-12-22 against what adaptive-local-transport steps
-1 to 3 built. Status: phase 1 built (2026-12-22, Zig only); see "Phase 1 as built". Phases 2
-to 5 are not started.
+1 to 3 built. Status: phases 1 and 2 built (2026-12-22, Zig only); see "Phase 1 as built"
+and "Phase 2 as built". Phases 3 to 5 are not started.
 
 ## Changes in this revision
 
@@ -166,6 +166,11 @@ dropped.
     `lease_ms`. Silence past that raises `lease_expired` on the receiver, which is the
     moment an actuator should go to a safe state, and frees the input for the next
     transmitter.
+  - Heartbeats come from the application, never from the library on its own. A lease
+    stands for the liveness of the loop that controls the input: if the library's own
+    thread kept it, a hung control loop would hold an actuator for as long as the process
+    lived. The one exception is a `transmit` waiting for credit, which is the application
+    still trying to send, so a slow receiver does not cost it the input.
   - Equal priorities: first come, first served; the holder is never preempted by a peer.
 
 ## Wire protocol
@@ -483,10 +488,74 @@ the receiver's checker also checks each connection's numbers start at 1 with no 
 
 **Not yet.**
 - Bindings, `qnnt.h`'s event values, queued receivers, and the tools (phase 4).
-- Exclusive mode and leases (phase 2); `keep_last` (phase 3).
+- Exclusive mode and leases (phase 2, since built); `keep_last` (phase 3).
 - Federation end to end, and the i.MX run (phase 5).
 - A transmitter that coalesces several messages into one item.
 - Any measurement of throughput or latency.
+
+## Phase 2 as built
+
+Done, Dec 22, 2026: exclusive receivers, leases, heartbeats and priority takeover.
+
+**API.**
+- `ReceiverOptions` gains `mode` (`shared`, the default, or `exclusive`) and `lease_ms`
+  (default 500, 10 ms to 10 minutes).
+- `Transmitter` gains:
+  - `heartbeat()`, which never waits and returns a `TryTransmit`;
+  - `lease()`, the connected receiver's lease in ms, or 0 for a shared receiver.
+- Events 14 and 15: `lease_expired` on the receiver, whose `peer` is the holder, and
+  `lease_lost` on the transmitter, whose `peer` is `preempted` or `expired`.
+
+**How it works.**
+- **The welcome** of an exclusive receiver carries `lease_ms`, so the transmitter knows how
+  often to heartbeat. The contract in the directory adds `mode=exclusive lease_ms=…`.
+- **A second transmitter** of the same priority or lower is refused with `busy`. A higher one
+  takes over: the holder is sent a `lease_lost` item with the body `preempted` and dropped,
+  along with its messages not yet delivered, and the newcomer is welcomed. The receiver
+  prints who took over from whom.
+- **The lease runs from the last bytes read from the holder,** message or heartbeat. It is
+  checked after each delivery round, so what the holder sent before falling silent is
+  delivered first. The poll wakes for the lease's end, so expiry is on time to within a
+  poll round. On expiry the holder is sent `lease_lost expired` and dropped, and
+  `lease_expired` is emitted.
+- **A holder whose connection closes** frees the input at once, without waiting out the
+  lease.
+- **`transmit` waiting for credit** sends a heartbeat a third of the way into the lease and
+  then waits on. `heartbeat()` is for when there is nothing to send. Neither uses credit.
+- **A transmitter that lost the lease** reconnects on its usual 2 s cycle. If the input is
+  free it takes it again; otherwise it is refused `busy`, reported once.
+
+**Tests.**
+- **Takeover:** a peer of the same priority is refused and times out. A higher priority takes
+  over; the holder gets `lease_lost` and `receiver_detached`, and is then refused while the
+  new holder has the input. Every message from both arrives in order.
+- **Expiry, on the wire:** a hand-played holder that says nothing gets `lease_lost expired`
+  after 150 ms to 1 s against a 200 ms lease, then the connection closes, and the receiver
+  emits `lease_expired`.
+- **Heartbeats:** a library holder heartbeating every 50 ms for a second keeps the lease;
+  then, silent, it loses it, with `lease_expired` and `lease_lost`.
+- **Waiting for credit:** with credit 1 and the handler held, a `transmit` waits 800 ms, four
+  leases, without losing the lease.
+- **Closing:** a holder that closes is followed at once by a welcome for the next transmitter.
+
+**Results.**
+- macOS: 433 tests pass. Linux, in the container: 268.
+- **Mutations:** five were each caught:
+  - no takeover;
+  - leases never expiring;
+  - what arrives not renewing the lease;
+  - no heartbeats while `transmit` waits;
+  - equal priority taking over.
+
+  The heartbeat one first crashed the test with an integer overflow rather than failing it:
+  with its guard removed, the wait computation underflowed. That subtraction is now
+  saturating, so the mutation fails the test it should.
+
+**Not yet.**
+- Bindings for all of this (phase 4).
+- An event on the receiver when one transmitter takes over from another: it sees
+  `transmitter_detached` and `transmitter_attached`, and the printed line.
+- Lease timing measured on the i.MX (phase 5).
 
 ## Open questions
 

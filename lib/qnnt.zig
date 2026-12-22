@@ -1177,6 +1177,13 @@ pub const Event = enum(c_int) {
     /// The receiver refused this node's transmitter; `peer` is its reason. Once per run of
     /// refusals, as for `subscription_refused`.
     transmit_refused = 13,
+    /// The holder of one of this node's exclusive receivers was silent for longer than its
+    /// lease and lost the input: the moment an actuator should go to a safe state. `peer`
+    /// is the holder.
+    lease_expired = 14,
+    /// This node's transmitter lost an exclusive receiver; `peer` is why, `preempted` or
+    /// `expired`. It keeps trying, and takes the input again when it is free.
+    lease_lost = 15,
 };
 
 /// `peer` is the address the event concerns, as text, or empty when there is none to name.
@@ -1541,6 +1548,7 @@ pub const Qnnt = struct {
     /// Transmit to a named receiver; see `Transmitter`.
     pub const openTransmitter = &openTransmitterRun;
     pub const ReceiverOptions = @import("qnnt.zig").ReceiverOptions;
+    pub const ReceiverMode = @import("qnnt.zig").ReceiverMode;
     pub const ReceiverHandler = @import("qnnt.zig").ReceiverHandler;
     pub const TransmitterInfo = @import("qnnt.zig").TransmitterInfo;
     pub const TransmitterOptions = @import("qnnt.zig").TransmitterOptions;
@@ -6865,7 +6873,15 @@ pub const ReceiverOptions = struct {
     schema: []const u8 = "",
     /// Messages each transmitter may have in flight, 1 to 65535.
     credit: u16 = 32,
+    /// `exclusive`: one transmitter at a time, which a higher priority takes over.
+    mode: ReceiverMode = .shared,
+    /// Exclusive mode: how long the holder may be silent, sending neither messages nor
+    /// heartbeats, before it loses the input and `lease_expired` is emitted. 10 ms to
+    /// 10 minutes.
+    lease_ms: u32 = 500,
 };
+
+pub const ReceiverMode = enum { shared, exclusive };
 
 /// Who sent a message, as a receiver's handler is told. Borrowed for the call.
 pub const TransmitterInfo = struct {
@@ -6927,6 +6943,8 @@ fn validSchema(schema: []const u8) bool {
 // -- receiver ----------------------------------------------------------------------------
 
 const ReceiverConfig = struct {
+    mode: ReceiverMode,
+    lease_ms: u32,
     max_bytes: u32,
     /// Owned by the receiver's thread, which frees it.
     schema: []u8,
@@ -6971,6 +6989,9 @@ const RxConn = struct {
     consumed: u32 = 0,
     /// The `seq` its next `data` item must carry.
     next_seq: u64 = 1,
+    /// When anything last arrived from it: the holder of an exclusive receiver keeps its
+    /// lease by this.
+    heard_us: u64 = 0,
 
     fn fd(c: *const RxConn) std.c.fd_t {
         return c.stream.socket.handle;
@@ -7049,6 +7070,7 @@ fn rxRead(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn) void {
         if (n > 0) {
             c.buf.items.len += @intCast(n);
             taken += @intCast(n);
+            c.heard_us = @intCast(nowMicrosFn());
             if (c.buf.items.len - c.start > limit) {
                 if (c.attached) std.debug.print("receiver {s}: dropped {s}: it sent past its window\n", .{ name, c.peer() });
                 c.dead = true;
@@ -7071,8 +7093,19 @@ fn rxRead(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn) void {
     }
 }
 
+/// End the holder's lease: tell it why, then drop it. Its messages not yet delivered go
+/// with it, since it no longer holds the input they were meant for.
+fn rxLeaseLost(c: *RxConn, reason: []const u8) void {
+    var item: [proto.stream.header_len + 16]u8 = undefined;
+    const header = (proto.stream.Header{ .len = @intCast(reason.len), .kind = .lease_lost, .count = 0, .seq = 0 }).encode();
+    @memcpy(item[0..header.len], &header);
+    @memcpy(item[header.len..][0..reason.len], reason);
+    _ = c.send(item[0 .. header.len + reason.len]);
+    c.dead = true;
+}
+
 /// Answer an accepted connection's first line, once it has arrived.
-fn rxHandshake(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn, attached: *usize) void {
+fn rxHandshake(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn, attached: *usize, holder: *?*RxConn) void {
     const pending = c.buf.items[c.start..];
     const nl = std.mem.indexOfScalar(u8, pending, '\n') orelse {
         // Nothing yet. A subscriber that predates the handshake never sends anything,
@@ -7112,7 +7145,21 @@ fn rxHandshake(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn, attache
         return;
     }
 
-    const welcome = (proto.stream.Answer{ .welcome = .{ .delivery = .strict, .credit = cfg.credit, .max = cfg.max_bytes } }).format(&answer_buf);
+    // Exclusive: a higher priority takes the input over; the same or lower is refused, so
+    // a holder is never preempted by a peer.
+    if (cfg.mode == .exclusive) if (holder.*) |h| if (!h.dead) {
+        if (t.priority <= h.priority) {
+            const reason = std.fmt.bufPrint(&reason_buf, "{s} {s} is held by a transmitter of priority {d}", .{ proto.stream.refuse_busy, name, h.priority }) catch proto.stream.refuse_busy;
+            _ = c.send((proto.stream.Answer{ .refuse = reason }).format(&answer_buf));
+            c.dead = true;
+            return;
+        }
+        std.debug.print("receiver {s}: {s} (priority {d}) takes over from {s} (priority {d})\n", .{ name, c.peer(), t.priority, h.peer(), h.priority });
+        rxLeaseLost(h, proto.stream.lease_preempted);
+    };
+
+    const lease_ms: u32 = if (cfg.mode == .exclusive) cfg.lease_ms else 0;
+    const welcome = (proto.stream.Answer{ .welcome = .{ .delivery = .strict, .credit = cfg.credit, .max = cfg.max_bytes, .lease_ms = lease_ms } }).format(&answer_buf);
     if (!c.send(welcome)) {
         c.dead = true;
         return;
@@ -7120,6 +7167,8 @@ fn rxHandshake(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn, attache
     c.attached = true;
     c.outstanding = cfg.credit;
     c.priority = t.priority;
+    c.heard_us = @intCast(nowMicrosFn());
+    if (cfg.mode == .exclusive) holder.* = c;
     attached.* += 1;
     emitEvent(.transmitter_attached, name, c.peer(), attached.*);
 }
@@ -7283,7 +7332,8 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
     _ = contract.append("framing=told");
     _ = contract.append(std.fmt.bufPrint(&token_buf, "max={d}", .{cfg.max_bytes}) catch "");
     _ = contract.append(std.fmt.bufPrint(&token_buf, "credit={d}", .{cfg.credit}) catch "");
-    _ = contract.append("mode=shared");
+    _ = contract.append(std.fmt.bufPrint(&token_buf, "mode={t}", .{cfg.mode}) catch "");
+    if (cfg.mode == .exclusive) _ = contract.append(std.fmt.bufPrint(&token_buf, "lease_ms={d}", .{cfg.lease_ms}) catch "");
     _ = contract.append("delivery=strict");
     if (cfg.schema.len != 0) _ = contract.append(std.fmt.bufPrint(&token_buf, "schema={s}", .{cfg.schema}) catch "");
 
@@ -7314,6 +7364,9 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
     defer fds.deinit(allocator);
     var rr: usize = 0;
     var backlog = false;
+    // Exclusive mode: the one transmitter holding the input, while it does.
+    var holder: ?*RxConn = null;
+    const lease_us: u64 = @as(u64, cfg.lease_ms) * 1000;
 
     while (!token.stopping()) {
         fds.clearRetainingCapacity();
@@ -7327,8 +7380,14 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
         }
         if (fds.items.len != first_conn + conns.items.len) break;
 
-        // A backlog left by the last round: look, but do not wait.
-        const timeout: c_int = if (backlog) 0 else if (handshaking) 20 else 100;
+        // A backlog left by the last round: look, but do not wait. A holder's lease ending
+        // sooner than the usual wait is a reason to wake for it.
+        var timeout: c_int = if (backlog) 0 else if (handshaking) 20 else 100;
+        if (holder) |h| {
+            const silent = @as(u64, @intCast(nowMicrosFn())) -| h.heard_us;
+            const left_ms: u64 = if (silent >= lease_us) 0 else (lease_us - silent + 999) / 1000;
+            timeout = @min(timeout, @as(c_int, @intCast(@min(left_ms, 100))));
+        }
         const ready = std.c.poll(fds.items.ptr, @intCast(fds.items.len), timeout);
         if (ready < 0 and std.posix.errno(ready) != .INTR) break;
         if (token.stopping()) break;
@@ -7346,15 +7405,23 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
                 if (newRxConn(stream, true)) |c| conns.append(allocator, c) catch c.destroy();
             } else |_| {}
         };
-        for (conns.items) |c| if (!c.attached and !c.dead) rxHandshake(&cfg, name, c, &attached);
+        for (conns.items) |c| if (!c.attached and !c.dead) rxHandshake(&cfg, name, c, &attached, &holder);
 
         backlog = rxDeliver(&cfg, name, conns.items, &rr);
+
+        // After delivery, so what the holder sent before it fell silent is not lost with it.
+        if (holder) |h| if (!h.dead and @as(u64, @intCast(nowMicrosFn())) -| h.heard_us > lease_us) {
+            std.debug.print("receiver {s}: {s} was silent for over {d} ms and lost the input\n", .{ name, h.peer(), cfg.lease_ms });
+            rxLeaseLost(h, proto.stream.lease_expired);
+            emitEvent(.lease_expired, name, h.peer(), attached -| 1);
+        };
 
         var i: usize = conns.items.len;
         while (i > 0) {
             i -= 1;
             const c = conns.items[i];
             if (!c.dead) continue;
+            if (holder == c) holder = null;
             _ = conns.orderedRemove(i);
             if (c.attached) {
                 attached -= 1;
@@ -7379,12 +7446,16 @@ pub fn addReceiverRun(name: []const u8, options: ReceiverOptions, handler: Recei
         std.debug.print("addReceiver {s}: credit must be at least 1\n", .{name});
         return false;
     }
+    if (options.mode == .exclusive and (options.lease_ms < 10 or options.lease_ms > 600_000)) {
+        std.debug.print("addReceiver {s}: lease_ms must be 10 to 600000\n", .{name});
+        return false;
+    }
     if (!validSchema(options.schema)) {
         std.debug.print("addReceiver {s}: a schema is at most {d} printable bytes, without spaces or '='\n", .{ name, schema_max });
         return false;
     }
     const schema = allocator.dupe(u8, options.schema) catch return false;
-    const cfg: ReceiverConfig = .{ .max_bytes = max_bytes, .schema = schema, .credit = options.credit, .handler = handler, .context = context };
+    const cfg: ReceiverConfig = .{ .mode = options.mode, .lease_ms = options.lease_ms, .max_bytes = max_bytes, .schema = schema, .credit = options.credit, .handler = handler, .context = context };
 
     const token = createTopicToken(name, .receiver) orelse {
         allocator.free(schema);
@@ -7414,7 +7485,8 @@ pub const TransmitterOptions = struct {
     /// The schema this transmitter's messages follow; a receiver that names one refuses a
     /// transmitter stating another, or none. Same rules as `ReceiverOptions.schema`.
     schema: []const u8 = "",
-    /// For exclusive receivers (not yet built): a higher priority takes the input over.
+    /// For exclusive receivers: a higher priority takes the input over from the holder; the
+    /// same or lower is refused while it holds it.
     priority: u8 = 0,
 };
 
@@ -7453,6 +7525,10 @@ pub const Transmitter = struct {
     writing: bool = false,
     /// `tryTransmit` found no credit since the last grant: the next one is announced.
     starved: bool = false,
+    /// The receiver's lease, if it is exclusive: silence longer than this loses the input.
+    lease_ms: u32 = 0,
+    /// When this side last wrote anything, message or heartbeat.
+    wrote_us: u64 = 0,
     closed: bool = false,
     /// The reader thread writes a byte here whenever credit or the connection changes; a
     /// caller waiting for credit polls the other end. A byte cannot be lost between the
@@ -7483,16 +7559,30 @@ pub const Transmitter = struct {
         tx.credit -= 1;
         const seq = tx.seq;
         tx.seq += 1;
+        const header = (proto.stream.Header{ .len = @intCast(bytes.len), .seq = seq }).encode();
+        return tx.writeLocked(fd, &header, bytes);
+    }
+
+    /// A heartbeat: keeps an exclusive receiver's lease, and uses no credit. Called with
+    /// `mutex` held; returns with it released.
+    fn heartbeatLocked(tx: *Transmitter, fd: std.c.fd_t) bool {
+        const header = (proto.stream.Header{ .len = 0, .kind = .heartbeat, .count = 0, .seq = 0 }).encode();
+        return tx.writeLocked(fd, &header, &.{});
+    }
+
+    /// Write one item, header and body in one `sendmsg`. Called with `mutex` held; releases
+    /// it for the write, so the reader thread is never held up by a slow socket, and marks
+    /// the write so that thread does not close the descriptor under it.
+    fn writeLocked(tx: *Transmitter, fd: std.c.fd_t, header: []const u8, body: []const u8) bool {
         tx.writing = true;
         tx.mutex.unlock(io);
 
-        const header = (proto.stream.Header{ .len = @intCast(bytes.len), .seq = seq }).encode();
         var iov = [_]std.posix.iovec_const{
-            .{ .base = &header, .len = header.len },
-            .{ .base = bytes.ptr, .len = bytes.len },
+            .{ .base = header.ptr, .len = header.len },
+            .{ .base = body.ptr, .len = body.len },
         };
         var ok = true;
-        var vec: []std.posix.iovec_const = &iov;
+        var vec: []std.posix.iovec_const = if (body.len == 0) iov[0..1] else &iov;
         while (vec.len > 0) {
             const msg: std.c.msghdr_const = .{ .name = null, .namelen = 0, .iov = vec.ptr, .iovlen = @intCast(vec.len), .control = null, .controllen = 0, .flags = 0 };
             const n = std.c.sendmsg(fd, &msg, ring_nosignal);
@@ -7514,6 +7604,7 @@ pub const Transmitter = struct {
 
         tx.mutex.lockUncancelable(io);
         tx.writing = false;
+        if (ok) tx.wrote_us = @intCast(nowMicrosFn());
         // The reader notices a broken connection by its read failing; make sure it does.
         if (!ok) _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
         tx.mutex.unlock(io);
@@ -7541,10 +7632,25 @@ pub const Transmitter = struct {
                 }
                 return if (tx.sendLocked(fd, bytes)) {} else error.Disconnected;
             };
-            tx.mutex.unlock(io);
             const now: u64 = @intCast(nowMicrosFn());
-            if (now >= deadline) return error.TimedOut;
-            tx.waitNotified((deadline - now + 999) / 1000);
+            if (now >= deadline) {
+                tx.mutex.unlock(io);
+                return error.TimedOut;
+            }
+            // Waiting for credit is still trying to send: on an exclusive receiver it keeps
+            // the lease, with a heartbeat a third of the way into it, so a slow receiver
+            // does not cost the transmitter the input.
+            var wait_ms = (deadline - now + 999) / 1000;
+            if (tx.fd != null and tx.lease_ms != 0) {
+                const every_us = @as(u64, tx.lease_ms) * 1000 / 3;
+                if (now -| tx.wrote_us >= every_us) {
+                    _ = tx.heartbeatLocked(tx.fd.?);
+                    continue;
+                }
+                wait_ms = @min(wait_ms, ((tx.wrote_us + every_us) -| now + 999) / 1000);
+            }
+            tx.mutex.unlock(io);
+            tx.waitNotified(wait_ms);
         }
     }
 
@@ -7569,6 +7675,34 @@ pub const Transmitter = struct {
         tx.starved = true;
         tx.mutex.unlock(io);
         return .would_block;
+    }
+
+    /// Keep an exclusive receiver's lease while there is nothing to send. Call it more often
+    /// than the lease (`lease()`), from the loop whose liveness the lease stands for: the
+    /// library never sends heartbeats on its own, so a caller that hangs loses the input,
+    /// which is what a lease is for. `transmit` sends them itself while it waits for
+    /// credit. `would_block` when no receiver is connected or another thread is inside
+    /// `transmit`, which keeps the lease itself.
+    pub fn heartbeat(tx: *Transmitter) TryTransmit {
+        if (!tx.send_mutex.tryLock()) return .would_block;
+        defer tx.send_mutex.unlock(io);
+        tx.mutex.lockUncancelable(io);
+        if (tx.closed) {
+            tx.mutex.unlock(io);
+            return .closed;
+        }
+        const fd = tx.fd orelse {
+            tx.mutex.unlock(io);
+            return .would_block;
+        };
+        return if (tx.heartbeatLocked(fd)) .ok else .disconnected;
+    }
+
+    /// The connected receiver's lease in ms: 0 when it is shared, or none is connected.
+    pub fn lease(tx: *Transmitter) u32 {
+        tx.mutex.lockUncancelable(io);
+        defer tx.mutex.unlock(io);
+        return if (tx.fd != null) tx.lease_ms else 0;
     }
 
     /// Messages that may be sent now without waiting: 0 while no receiver is connected.
@@ -7634,6 +7768,7 @@ const TxConn = struct {
     stream: net.Stream,
     credit: u32,
     max: u32,
+    lease_ms: u32,
     peer_buf: [64]u8 = undefined,
     peer_len: u8 = 0,
 
@@ -7720,7 +7855,7 @@ fn txConnect(tx: *Transmitter, name: []const u8, reason_buf: []u8) TxDial {
                 stream.close(io);
                 return .{ .refused = std.fmt.bufPrint(reason_buf, "{s} welcomed without credit", .{name}) catch "" };
             }
-            var c: TxConn = .{ .stream = stream, .credit = w.credit, .max = w.max };
+            var c: TxConn = .{ .stream = stream, .credit = w.credit, .max = w.max, .lease_ms = w.lease_ms };
             var peer_buf: [64]u8 = undefined;
             const text = dialedPeer(&peer_buf, &resolved, dialed.local);
             @memcpy(c.peer_buf[0..text.len], text);
@@ -7744,6 +7879,15 @@ fn txReadCredit(tx: *Transmitter, name: []const u8, fd: std.c.fd_t) void {
             tx.mutex.unlock(io);
             tx.notify();
             if (was_starved) emitEvent(.credit_available, name, "", 0);
+            continue;
+        }
+        if (h.kind == .lease_lost) {
+            // The receiver closes after it; reconnecting is the ordinary loop's business.
+            var reason_buf: [64]u8 = undefined;
+            if (h.len > reason_buf.len or !readFull(fd, reason_buf[0..h.len])) return;
+            const reason = reason_buf[0..h.len];
+            std.debug.print("transmitter {s}: lost the receiver's lease ({s})\n", .{ name, reason });
+            emitEvent(.lease_lost, name, reason, 0);
             continue;
         }
         // Nothing else is sent to a transmitter yet; a later receiver may, and it is
@@ -7806,6 +7950,8 @@ fn transmitterLoop(token: *TopicToken, tx: *Transmitter) void {
         tx.fd = fd;
         tx.credit = conn.credit;
         tx.max_bytes = conn.max;
+        tx.lease_ms = conn.lease_ms;
+        tx.wrote_us = @intCast(nowMicrosFn());
         tx.seq = 1;
         tx.mutex.unlock(io);
         tx.notify();

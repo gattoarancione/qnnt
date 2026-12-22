@@ -204,19 +204,23 @@ pub const Hello = struct {
 };
 
 pub const Answer = union(enum) {
-    /// `credit` and `max` are a receiver's, and 0 in a publisher's welcome, which omits them.
-    welcome: struct { delivery: Delivery, keep: u16 = 1, credit: u32 = 0, max: u32 = 0 },
+    /// `credit`, `max` and `lease_ms` are a receiver's, and 0 in a publisher's welcome,
+    /// which omits them. `lease_ms` is set by an exclusive receiver only: how long its
+    /// holder may be silent before it loses the input.
+    welcome: struct { delivery: Delivery, keep: u16 = 1, credit: u32 = 0, max: u32 = 0, lease_ms: u32 = 0 },
     /// The reason, borrowed from the line.
     refuse: []const u8,
 
     pub fn format(a: Answer, buf: []u8) []const u8 {
         return switch (a) {
-            .welcome => |w| if (w.credit == 0) switch (w.delivery) {
-                .strict => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=strict\n", .{version}),
-                .keep_last => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=keep_last keep={d}\n", .{ version, w.keep }),
-            } else switch (w.delivery) {
-                .strict => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=strict credit={d} max={d}\n", .{ version, w.credit, w.max }),
-                .keep_last => std.fmt.bufPrint(buf, "\xffQNNT/{d} welcome delivery=keep_last keep={d} credit={d} max={d}\n", .{ version, w.keep, w.credit, w.max }),
+            .welcome => |w| blk: {
+                var out: std.Io.Writer = .fixed(buf);
+                out.print("\xffQNNT/{d} welcome delivery={t}", .{ version, w.delivery }) catch unreachable;
+                if (w.delivery == .keep_last) out.print(" keep={d}", .{w.keep}) catch unreachable;
+                if (w.credit != 0) out.print(" credit={d} max={d}", .{ w.credit, w.max }) catch unreachable;
+                if (w.lease_ms != 0) out.print(" lease_ms={d}", .{w.lease_ms}) catch unreachable;
+                out.writeByte('\n') catch unreachable;
+                break :blk out.buffered();
             },
             .refuse => |reason| std.fmt.bufPrint(buf, "\xffQNNT/{d} refuse {s}\n", .{ version, reason }),
         } catch unreachable;
@@ -235,13 +239,15 @@ pub const Answer = union(enum) {
             var keep: u16 = 1;
             var credit: u32 = 0;
             var max: u32 = 0;
+            var lease_ms: u32 = 0;
             while (it.next()) |kv| {
+                if (std.mem.startsWith(u8, kv, "lease_ms=")) lease_ms = std.fmt.parseInt(u32, kv["lease_ms=".len..], 10) catch return null;
                 if (std.mem.startsWith(u8, kv, "delivery=")) delivery = Delivery.parse(kv["delivery=".len..]) orelse return null;
                 if (std.mem.startsWith(u8, kv, "keep=")) keep = std.fmt.parseInt(u16, kv["keep=".len..], 10) catch return null;
                 if (std.mem.startsWith(u8, kv, "credit=")) credit = std.fmt.parseInt(u32, kv["credit=".len..], 10) catch return null;
                 if (std.mem.startsWith(u8, kv, "max=")) max = std.fmt.parseInt(u32, kv["max=".len..], 10) catch return null;
             }
-            return .{ .welcome = .{ .delivery = delivery, .keep = keep, .credit = credit, .max = max } };
+            return .{ .welcome = .{ .delivery = delivery, .keep = keep, .credit = credit, .max = max, .lease_ms = lease_ms } };
         }
         if (std.mem.eql(u8, verb, "refuse")) return .{ .refuse = std.mem.trim(u8, it.rest(), " ") };
         return null;
@@ -257,6 +263,12 @@ pub const refuse_schema = "schema";
 pub const refuse_delivery = "delivery";
 pub const refuse_not_a_receiver = "not_a_receiver";
 pub const refuse_not_a_topic = "not_a_topic";
+/// An exclusive receiver already held, by a transmitter of the same priority or higher.
+pub const refuse_busy = "busy";
+
+/// The body of a `lease_lost` item: why the holder lost an exclusive receiver.
+pub const lease_preempted = "preempted";
+pub const lease_expired = "expired";
 
 /// A transmitter's first line. Its own verb, not `hello`, so a publisher that is dialled
 /// by one by mistake can tell, and a receiver can tell a misdirected subscriber.
@@ -420,6 +432,11 @@ test "a receiver's welcome carries the window and the size; a publisher's does n
     const pubw = (Answer{ .welcome = .{ .delivery = .strict } }).format(&buf);
     try testing.expectEqualStrings("\xffQNNT/2 welcome delivery=strict\n", pubw);
     try testing.expectEqual(@as(u32, 0), Answer.parse(pubw).?.welcome.credit);
+    const ex = (Answer{ .welcome = .{ .delivery = .strict, .credit = 8, .max = 512, .lease_ms = 200 } }).format(&buf);
+    try testing.expectEqualStrings("\xffQNNT/2 welcome delivery=strict credit=8 max=512 lease_ms=200\n", ex);
+    try testing.expectEqual(@as(u32, 200), Answer.parse(ex).?.welcome.lease_ms);
+    const lossy = (Answer{ .welcome = .{ .delivery = .keep_last, .keep = 4 } }).format(&buf);
+    try testing.expectEqualStrings("\xffQNNT/2 welcome delivery=keep_last keep=4\n", lossy);
 }
 
 test "a credit item is a bare header whose count is the grant" {
