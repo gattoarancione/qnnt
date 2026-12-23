@@ -4,6 +4,13 @@
 //!
 //!     qnnt-junction keygen junction.id          once: the junction's key pair
 //!     qnnt-junction --identity junction.id --keys junction.keys [--port 2224] [--bind 0.0.0.0]
+//!                   [--parent host:port --parent-key <hex>]
+//!
+//! With `--parent`, this junction is a child in a tree of junctions: it dials the parent as
+//! one of its parties, authenticated by this junction's own key, and the parent appears
+//! here as an internal party under the parent's public key, which this key file must
+//! list. Each side's names are passed to the other within both files' rules
+//! (lib/junction/bridge.zig).
 //!
 //! One thread, non-blocking sockets. Every connection is a Noise_XX handshake: the uplink
 //! proves its key, which the key file names and gives rules to, and the junction proves
@@ -26,6 +33,9 @@ const usage =
     \\  --ring-bytes <bytes>   each topic's ring (default 1048576)
     \\  --ring-messages <n>    each topic's ring, in messages (default 4096)
     \\  --status <s>           a status line every <s> seconds, 0 for none (default 60)
+    \\  --parent <host:port>   join a parent junction: junctions in a tree
+    \\  --parent-key <hex>     the parent's public key, which it must prove; this key file
+    \\                         lists it too, with what the parent may bring in and take out
     \\
     \\SIGHUP rereads the key file.
     \\
@@ -111,6 +121,172 @@ fn listen(bind_text: []const u8, port: u16) !std.c.fd_t {
 
 const Peer = struct { fd: std.c.fd_t, id: junction.core.ConnId };
 
+/// The link to a parent junction: a TCP connection out, its Noise session, the bridge, and
+/// the internal party standing for the parent in this junction's core.
+const Parent = struct {
+    host: []const u8,
+    port: u16,
+    key: [32]u8,
+    fd: std.c.fd_t = -1,
+    connecting: bool = false,
+    session: ?junction.bridge.Session = null,
+    bridge: ?junction.bridge.Bridge = null,
+    down: ?junction.core.ConnId = null,
+    retry_at_us: u64 = 0,
+    backoff_us: u64 = std.time.us_per_s,
+    opened_us: u64 = 0,
+    last_rx_us: u64 = 0,
+    node_buf: [32]u8 = undefined,
+
+    const Sink = struct {
+        p: *Parent,
+        pub fn feed(s: *const Sink, bytes: []const u8) void {
+            const b = &s.p.bridge.?;
+            b.sides[junction.bridge.up].max_frame = s.p.session.?.peer_max_frame;
+            b.feed(junction.bridge.up, bytes);
+        }
+    };
+
+    fn up(p: *const Parent) bool {
+        return p.down != null;
+    }
+
+    /// Start a connection, if it is time to.
+    fn dial(p: *Parent, now: u64) void {
+        if (p.fd >= 0 or now < p.retry_at_us) return;
+        const addr = qnnt.resolve.resolve(p.host, p.port) catch |err| {
+            std.debug.print("junction: parent {s}: {t}\n", .{ p.host, err });
+            return p.later(now);
+        };
+        var ss: std.c.sockaddr.storage = undefined;
+        var len: std.c.socklen_t = 0;
+        var family: c_uint = 0;
+        switch (addr) {
+            .ip4 => |a| {
+                const sa: *std.c.sockaddr.in = @ptrCast(&ss);
+                sa.* = .{ .port = std.mem.nativeToBig(u16, a.port), .addr = @bitCast(a.bytes) };
+                len = @sizeOf(std.c.sockaddr.in);
+                family = std.c.AF.INET;
+            },
+            .ip6 => |a| {
+                const sa: *std.c.sockaddr.in6 = @ptrCast(&ss);
+                sa.* = .{ .port = std.mem.nativeToBig(u16, a.port), .addr = a.bytes, .flowinfo = 0, .scope_id = 0 };
+                len = @sizeOf(std.c.sockaddr.in6);
+                family = std.c.AF.INET6;
+            },
+        }
+        const fd = std.c.socket(family, std.c.SOCK.STREAM, 0);
+        if (fd < 0) return p.later(now);
+        setNonBlocking(fd);
+        _ = std.c.connect(fd, @ptrCast(&ss), len);
+        const one: c_int = 1;
+        _ = std.c.setsockopt(fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, &one, @sizeOf(c_int));
+        p.fd = fd;
+        p.connecting = true;
+        p.opened_us = now;
+        p.last_rx_us = now;
+    }
+
+    fn later(p: *Parent, now: u64) void {
+        p.retry_at_us = now + p.backoff_us;
+        p.backoff_us = @min(p.backoff_us * 2, 30 * std.time.us_per_s);
+    }
+
+    /// The TCP connection is made: the handshake begins.
+    fn connected(p: *Parent, gpa: std.mem.Allocator, io: std.Io, core: *junction.Core) void {
+        p.connecting = false;
+        var soerr: c_int = 0;
+        var soerr_len: std.c.socklen_t = @sizeOf(c_int);
+        _ = std.c.getsockopt(p.fd, std.c.SOL.SOCKET, std.c.SO.ERROR, @ptrCast(&soerr), &soerr_len);
+        if (soerr != 0) return p.drop(core, "cannot reach it");
+        var eph: [32]u8 = undefined;
+        io.random(&eph);
+        defer std.crypto.secureZero(u8, &eph);
+        const node = std.fmt.bufPrint(&p.node_buf, "{x}", .{core.identity.public[0..16]}) catch unreachable;
+        p.session = junction.bridge.Session.begin(gpa, core.identity, eph, p.key, node, core.opts.max_frame) catch return p.drop(core, "out of memory");
+        p.bridge = junction.bridge.Bridge.init(gpa, core.opts.max_frame, junction.proto.min_max_frame);
+    }
+
+    fn drop(p: *Parent, core: *junction.Core, why: []const u8) void {
+        const now = core.now_us;
+        if (p.up()) std.debug.print("junction: the link to the parent at {s}:{d} is down: {s}\n", .{ p.host, p.port, why }) else std.debug.print("junction: parent {s}:{d}: {s}\n", .{ p.host, p.port, why });
+        if (p.down) |id| core.disconnected(id);
+        p.down = null;
+        if (p.bridge) |*b| b.deinit();
+        p.bridge = null;
+        if (p.session) |*s| s.deinit();
+        p.session = null;
+        if (p.fd >= 0) _ = std.c.close(p.fd);
+        p.fd = -1;
+        p.connecting = false;
+        // A link that lasted starts the backoff again; one refused at once does not.
+        if (now -| p.opened_us > 10 * std.time.us_per_s) p.backoff_us = std.time.us_per_s;
+        p.later(now);
+    }
+
+    /// Read what the parent sent, then move bytes between the bridge, the core and the
+    /// socket until nothing moves.
+    fn service(p: *Parent, core: *junction.Core, readable: bool, buf: []u8) void {
+        if (p.session == null) return;
+        if (readable) while (true) {
+            const n = std.c.read(p.fd, buf.ptr, buf.len);
+            if (n > 0) {
+                p.last_rx_us = core.now_us;
+                const sink: Sink = .{ .p = p };
+                p.session.?.receive(buf[0..@intCast(n)], &sink) catch |err| return p.drop(core, switch (err) {
+                    error.WrongJunction => "it proved another key than --parent-key; not trusting it",
+                    else => "a malformed or unauthenticated record",
+                });
+                continue;
+            }
+            if (n == 0) return p.drop(core, if (p.session.?.state == .up) "it closed the connection" else "it refused this junction's key; is it in the parent's key file?");
+            if (std.posix.errno(n) != .AGAIN) return p.drop(core, "read failed");
+            break;
+        };
+        const s = &p.session.?;
+        const b = &p.bridge.?;
+        if (s.state == .up and p.down == null) {
+            p.down = core.acceptInternal(p.key, "parent") catch return p.drop(core, "its key is not in this junction's key file, so nothing it offers may come in");
+            std.debug.print("junction: joined the parent junction at {s}:{d}\n", .{ p.host, p.port });
+            b.start();
+        }
+        if (p.down) |id| {
+            if (core.shouldDrop(id)) return p.drop(core, "its key left this junction's key file");
+            var moved = true;
+            while (moved) {
+                moved = false;
+                const from_core = core.pending(id);
+                if (from_core.len != 0) {
+                    moved = true;
+                    const n = from_core.len;
+                    b.feed(junction.bridge.down, from_core);
+                    core.sent(id, n);
+                }
+                const to_core = b.output(junction.bridge.down);
+                if (to_core.len != 0) {
+                    moved = true;
+                    core.receive(id, to_core);
+                    b.consumed(junction.bridge.down, to_core.len);
+                }
+            }
+            const to_parent = b.output(junction.bridge.up);
+            if (to_parent.len != 0) {
+                s.send(to_parent) catch return p.drop(core, "out of memory");
+                b.consumed(junction.bridge.up, to_parent.len);
+            }
+        }
+        if (b.broken) return p.drop(core, "a frame the link could not read");
+        while (true) {
+            const out = s.pending();
+            if (out.len == 0) break;
+            const n = std.c.write(p.fd, out.ptr, out.len);
+            if (n <= 0) break;
+            s.sent(@intCast(n));
+        }
+        if (core.now_us -| p.last_rx_us > 30 * std.time.us_per_s) return p.drop(core, "silent for 30 s");
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -121,6 +297,8 @@ pub fn main(init: std.process.Init) !void {
     var bind_text: []const u8 = "0.0.0.0";
     var opts: junction.core.Options = .{};
     var status_s: u64 = 60;
+    var parent_spec: ?[]const u8 = null;
+    var parent_key_hex: ?[]const u8 = null;
 
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
@@ -135,7 +313,7 @@ pub fn main(init: std.process.Init) !void {
             keygen(io, out, "junction");
             return;
         }
-        const Opt = enum { @"--identity", @"--keys", @"--port", @"--bind", @"--max-frame", @"--ring-bytes", @"--ring-messages", @"--status", @"--help", @"-h" };
+        const Opt = enum { @"--identity", @"--keys", @"--port", @"--bind", @"--max-frame", @"--ring-bytes", @"--ring-messages", @"--status", @"--parent", @"--parent-key", @"--help", @"-h" };
         const opt = std.meta.stringToEnum(Opt, arg) orelse {
             std.debug.print("junction: unknown argument '{s}'\n\n{s}", .{ arg, usage });
             std.process.exit(2);
@@ -157,6 +335,8 @@ pub fn main(init: std.process.Init) !void {
             .@"--ring-bytes" => opts.ring_bytes = try std.fmt.parseInt(usize, v, 10),
             .@"--ring-messages" => opts.ring_messages = try std.fmt.parseInt(usize, v, 10),
             .@"--status" => status_s = try std.fmt.parseInt(u64, v, 10),
+            .@"--parent" => parent_spec = v,
+            .@"--parent-key" => parent_key_hex = v,
             else => unreachable,
         }
     }
@@ -172,6 +352,24 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("junction: {s}: {s}\n", .{ id_path, if (err == error.Malformed) "not an identity file (qnnt-junction keygen makes one)" else "cannot read it" });
         std.process.exit(1);
     };
+    var parent: ?Parent = null;
+    if (parent_spec) |spec| {
+        const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse {
+            std.debug.print("junction: --parent takes host:port\n", .{});
+            std.process.exit(2);
+        };
+        const key = junction.noise.parseKey(parent_key_hex orelse {
+            std.debug.print("junction: --parent needs --parent-key: the parent must prove who it is\n", .{});
+            std.process.exit(2);
+        }) orelse {
+            std.debug.print("junction: --parent-key takes 64 hex digits\n", .{});
+            std.process.exit(2);
+        };
+        parent = .{ .host = spec[0..colon], .port = std.fmt.parseInt(u16, spec[colon + 1 ..], 10) catch {
+            std.debug.print("junction: --parent takes host:port\n", .{});
+            std.process.exit(2);
+        }, .key = key };
+    }
     const table = readKeys(gpa, io, path) catch std.process.exit(1);
     const key_count = table.keys.len;
 
@@ -200,6 +398,7 @@ pub fn main(init: std.process.Init) !void {
         for (peers.items) |p| _ = std.c.close(p.fd);
         peers.deinit(gpa);
     }
+    defer if (parent) |*p| if (p.session != null or p.fd >= 0) p.drop(&core, "stopping");
     var fds: std.ArrayList(std.c.pollfd) = .empty;
     defer fds.deinit(gpa);
     var buf: [64 * 1024]u8 = undefined;
@@ -233,8 +432,23 @@ pub fn main(init: std.process.Init) !void {
             if (core.pending(p.id).len != 0) events |= std.c.POLL.OUT;
             try fds.append(gpa, .{ .fd = p.fd, .events = events, .revents = 0 });
         }
+        // The parent's link last, and only polled while it has a socket.
+        if (parent) |*p| {
+            p.dial(core.now_us);
+            if (p.fd >= 0) {
+                var events: i16 = std.c.POLL.IN;
+                if (p.connecting or (p.session != null and p.session.?.pending().len != 0)) events |= std.c.POLL.OUT;
+                try fds.append(gpa, .{ .fd = p.fd, .events = events, .revents = 0 });
+            }
+        }
+        const parent_slot = 1 + peers.items.len;
         _ = std.c.poll(fds.items.ptr, @intCast(fds.items.len), 200);
         core.now_us = monoUs();
+        if (parent) |*p| if (p.fd >= 0 and fds.items.len > parent_slot) {
+            const r = fds.items[parent_slot].revents;
+            if (p.connecting and r & (std.c.POLL.OUT | std.c.POLL.ERR | std.c.POLL.HUP) != 0) p.connected(gpa, io, &core);
+            if (p.fd >= 0 and !p.connecting) p.service(&core, r & (std.c.POLL.IN | std.c.POLL.HUP | std.c.POLL.ERR) != 0, &buf);
+        };
 
         if (fds.items[0].revents & std.c.POLL.IN != 0) while (true) {
             const fd = std.c.accept(listener, null, null);
@@ -253,7 +467,7 @@ pub fn main(init: std.process.Init) !void {
         };
 
         // `fds[k + 1]` belongs to `peers[k]` for the peers that existed before the accepts.
-        for (fds.items[1..], 0..) |f, k| {
+        for (fds.items[1..parent_slot], 0..) |f, k| {
             const p = peers.items[k];
             if (f.revents & (std.c.POLL.IN | std.c.POLL.HUP | std.c.POLL.ERR) != 0) {
                 while (true) {
@@ -276,10 +490,14 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        // What the peers just sent toward the parent goes now, not on the next turn.
+        if (parent) |*p| if (p.fd >= 0 and !p.connecting) p.service(&core, false, &buf);
+
         if (status_s != 0 and core.now_us - last_status >= status_s * std.time.us_per_s) {
             last_status = core.now_us;
             const s = core.stats;
-            std.debug.print("junction: {d} uplink(s), {d} topic(s), {d} in, {d} out, {d} skipped, {d} slow closes, {d} denied, {d} failed handshakes\n", .{ peers.items.len, core.topics.count(), s.messages_in, s.messages_out, s.skipped, s.slow_closes, s.denied, s.auth_failures });
+            if (parent) |*p| std.debug.print("junction: parent {s}:{d} {s}\n", .{ p.host, p.port, if (p.up()) "joined" else "not joined" });
+            std.debug.print("junction: {d} uplink(s), {d} topic(s), {d} in, {d} out, {d} skipped, {d} slow closes, {d} denied, {d} failed handshakes; {d} input(s), {d} transmitted, {d} delivered, {d} superseded\n", .{ peers.items.len, core.topics.count(), s.messages_in, s.messages_out, s.skipped, s.slow_closes, s.denied, s.auth_failures, core.inputs.count(), s.transmitted, s.delivered, s.superseded });
         }
     }
     std.debug.print("junction: stopping\n", .{});

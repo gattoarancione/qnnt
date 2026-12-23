@@ -401,22 +401,24 @@ fn createTopicToken(topic: []const u8, kind: TopicKind) ?*TopicToken {
     return token;
 }
 
-/// One of this node's own publishers or responders, for the junction uplink's exports.
-pub const OwnedName = struct { name: []const u8, procedure: bool };
+/// One of this node's own publishers, responders or receivers, for the junction uplink's
+/// exports.
+pub const OwnedName = struct { name: []const u8, procedure: bool, receiver: bool = false };
 
-/// This node's publishers and responders -- not the directory's, which on a shared host
-/// holds every node's -- with the names copied into `buf`. Stops at whichever fills first.
+/// This node's publishers, responders and receivers -- not the directory's, which on a
+/// shared host holds every node's -- with the names copied into `buf`. Stops at whichever
+/// fills first.
 pub fn ownedNamesFn(out: []OwnedName, buf: []u8) usize {
     topic_tokens_mutex.lockUncancelable(io);
     defer topic_tokens_mutex.unlock(io);
     var n: usize = 0;
     var used: usize = 0;
     for (topic_tokens.items) |token| {
-        if (token.kind != .publisher and token.kind != .responder) continue;
+        if (token.kind != .publisher and token.kind != .responder and token.kind != .receiver) continue;
         if (token.cancelled.load(.monotonic)) continue;
         if (n == out.len or used + token.topic.len > buf.len) break;
         @memcpy(buf[used..][0..token.topic.len], token.topic);
-        out[n] = .{ .name = buf[used..][0..token.topic.len], .procedure = token.kind == .responder };
+        out[n] = .{ .name = buf[used..][0..token.topic.len], .procedure = token.kind == .responder, .receiver = token.kind == .receiver };
         used += token.topic.len;
         n += 1;
     }
@@ -6201,7 +6203,7 @@ fn queuePushIfRoom(topic: []const u8, msg: []const u8) bool {
 pub fn addReceiverQueueRun(name: []const u8, options: ReceiverOptions) bool {
     if (!queueReserveDefault()) return false;
     const interned = internQueueName(name) orelse return false;
-    return addReceiverInner(name, options, rxQueuePush, null, interned);
+    return addReceiverInner(name, options, rxQueuePush, null, interned, null);
 }
 
 fn queuePushFrame(topic: []const u8, frame: Told.Frame, context: ?*anyopaque) void {
@@ -7212,6 +7214,8 @@ const ReceiverConfig = struct {
     context: ?*anyopaque,
     /// A queued receiver's `QueuedRx`, which the receiver's thread frees as it ends.
     owns_context: bool = false,
+    /// A junction uplink's relay of a remote receiver: told of its transmitters. Internal.
+    relay: ?*const ReceiverRelay = null,
 
     /// Credit goes back once half the window has been consumed, so grants stay a small
     /// fraction of the traffic.
@@ -7224,6 +7228,23 @@ const ReceiverConfig = struct {
     fn bufferLimit(cfg: *const ReceiverConfig) usize {
         return @as(usize, cfg.credit) * (cfg.max_bytes + proto.stream.header_len) + 64 * 1024;
     }
+};
+
+/// How a junction uplink relays a receiver that lives behind the junction
+/// (lib/junction/uplink.zig): the local receiver standing in for it reports each local
+/// transmitter, so the uplink can give it a transmitter of its own at the junction, and
+/// lets the junction's decisions -- busy, preempted, expired -- reach it as the remote
+/// receiver's own would. Every call runs on the receiver's thread. Internal.
+pub const ReceiverRelay = struct {
+    ctx: ?*anyopaque,
+    /// At a transmitter's handshake: a refusal (`busy ...`), or null to admit it.
+    admit: *const fn (ctx: ?*anyopaque, priority: u8) ?[]const u8,
+    attached: *const fn (ctx: ?*anyopaque, id: u64, priority: u8) void,
+    heartbeat: *const fn (ctx: ?*anyopaque, id: u64) void,
+    detached: *const fn (ctx: ?*anyopaque, id: u64) void,
+    /// Asked each round of every attached transmitter: a lease-lost reason (`preempted`,
+    /// `expired`) to end it with, or null.
+    kick: *const fn (ctx: ?*anyopaque, id: u64) ?[]const u8,
 };
 
 const RxConn = struct {
@@ -7415,6 +7436,11 @@ fn rxHandshake(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn, attache
         c.dead = true;
         return;
     }
+    if (cfg.relay) |r| if (r.admit(r.ctx, t.priority)) |reason| {
+        _ = c.send((proto.stream.Answer{ .refuse = reason }).format(&answer_buf));
+        c.dead = true;
+        return;
+    };
 
     // Exclusive: a higher priority takes the input over; the same or lower is refused, so
     // a holder is never preempted by a peer.
@@ -7444,6 +7470,7 @@ fn rxHandshake(cfg: *const ReceiverConfig, name: []const u8, c: *RxConn, attache
     c.heard_us = @intCast(nowMicrosFn());
     if (cfg.mode == .exclusive) holder.* = c;
     attached.* += 1;
+    if (cfg.relay) |r| r.attached(r.ctx, c.id, c.priority);
     emitEvent(.transmitter_attached, name, c.peer(), attached.*);
 }
 
@@ -7497,6 +7524,7 @@ fn rxNext(cfg: *const ReceiverConfig, c: *RxConn) RxStep {
             .heartbeat => {
                 if (h.len != 0) return .{ .violation = "a heartbeat with a body" };
                 c.start += header_len;
+                if (cfg.relay) |r| r.heartbeat(r.ctx, c.id);
             },
             // Kinds a transmitter has no business sending, and kinds this build does not
             // know: skipped whole, as every stream reader skips them.
@@ -7557,6 +7585,11 @@ fn rxDeliver(cfg: *const ReceiverConfig, name: []const u8, conns: []*RxConn, rr:
                     delivered = true;
                     const info: TransmitterInfo = .{ .id = c.id, .peer = c.peer(), .priority = c.priority, .seq = m.seq };
                     cfg.handler(name, frame, &info, cfg.context);
+                    // A slow handler is this side's slowness, not the transmitter's silence:
+                    // its lease runs from when its message was taken, not from when the
+                    // bytes arrived. (A junction relay's handler waits for the junction's
+                    // credit, and reads nothing meanwhile, heartbeats included.)
+                    c.heard_us = @max(c.heard_us, @as(u64, @intCast(nowMicrosFn())));
                     c.consumed += 1;
                     // No credit to a transmitter that has gone: the write would fail, and
                     // failing drops what it sent that is still to be delivered.
@@ -7643,6 +7676,7 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
         for (conns.items) |c| {
             if (c.attached) {
                 attached -= 1;
+                if (cfg.relay) |r| r.detached(r.ctx, c.id);
                 emitEvent(.transmitter_detached, name, c.peer(), attached);
             }
             c.destroy();
@@ -7708,6 +7742,8 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
             rxLeaseLost(h, proto.stream.lease_expired);
             emitEvent(.lease_expired, name, h.peer(), attached -| 1);
         };
+        // A relay: what the junction decided for this transmitter's stand-in there.
+        if (cfg.relay) |r| for (conns.items) |c| if (c.attached and !c.dead) if (r.kick(r.ctx, c.id)) |why| rxLeaseLost(c, why);
 
         var i: usize = conns.items.len;
         while (i > 0) {
@@ -7731,6 +7767,7 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
             _ = conns.orderedRemove(i);
             if (c.attached) {
                 attached -= 1;
+                if (cfg.relay) |r| r.detached(r.ctx, c.id);
                 emitEvent(.transmitter_detached, name, c.peer(), attached);
             }
             c.destroy();
@@ -7742,11 +7779,16 @@ fn receiverLoop(token: *TopicToken, cfg_in: ReceiverConfig) void {
 /// than `options.credit` messages ahead of what `handler` has consumed. False if the
 /// options are out of range or the receiver could not be started; why is printed.
 pub fn addReceiverRun(name: []const u8, options: ReceiverOptions, handler: ReceiverHandler, context: ?*anyopaque) bool {
-    return addReceiverInner(name, options, handler, context, null);
+    return addReceiverInner(name, options, handler, context, null, null);
+}
+
+/// A junction uplink's stand-in for a remote receiver. Internal.
+pub fn addReceiverRelay(name: []const u8, options: ReceiverOptions, handler: ReceiverHandler, context: ?*anyopaque, relay: *const ReceiverRelay) bool {
+    return addReceiverInner(name, options, handler, context, null, relay);
 }
 
 /// `queue_name` set: a queued receiver, whose context is made here once the token exists.
-fn addReceiverInner(name: []const u8, options: ReceiverOptions, handler: ReceiverHandler, context: ?*anyopaque, queue_name: ?[]const u8) bool {
+fn addReceiverInner(name: []const u8, options: ReceiverOptions, handler: ReceiverHandler, context: ?*anyopaque, queue_name: ?[]const u8, relay: ?*const ReceiverRelay) bool {
     const limit: u32 = @intCast(@min(maxFrameBytes(), std.math.maxInt(u32)));
     const max_bytes = if (options.max_bytes == 0) limit else options.max_bytes;
     if (max_bytes > limit) {
@@ -7770,7 +7812,7 @@ fn addReceiverInner(name: []const u8, options: ReceiverOptions, handler: Receive
         return false;
     }
     const schema = allocator.dupe(u8, options.schema) catch return false;
-    var cfg: ReceiverConfig = .{ .mode = options.mode, .lease_ms = options.lease_ms, .delivery = options.delivery, .keep = if (options.delivery == .keep_last) options.keep else 1, .max_bytes = max_bytes, .schema = schema, .credit = options.credit, .handler = handler, .context = context };
+    var cfg: ReceiverConfig = .{ .mode = options.mode, .lease_ms = options.lease_ms, .delivery = options.delivery, .keep = if (options.delivery == .keep_last) options.keep else 1, .max_bytes = max_bytes, .schema = schema, .credit = options.credit, .handler = handler, .context = context, .relay = relay };
 
     const token = createTopicToken(name, .receiver) orelse {
         allocator.free(schema);

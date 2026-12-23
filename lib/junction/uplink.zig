@@ -18,6 +18,14 @@
 //!     else is not relayed; it is kept in mind, and relayed if the local one goes away.
 //!   * **No loops.** Relays are never exported, the junction never sends a party its own
 //!     names, and a site uplink skips names a node on its host already relays.
+//!   * **Receive/transmit crosses too.** A local receiver is offered with its contract;
+//!     each transmitter the junction attaches to it becomes a local transmitter here,
+//!     returning credit as the receiver takes its messages. A remote receiver becomes a
+//!     local relay receiver with the same contract; each local transmitter that attaches
+//!     to it becomes a transmitter at the junction, and the relay's handler forwards a
+//!     message only once the junction has granted credit for it, so the receiver's pace
+//!     reaches the transmitter across both hops. Busy, preempted and expired come back
+//!     to the local transmitter as the remote receiver's own answers would.
 //!   * **Routes are on record.** Each relayed or exported name gets a route note in the
 //!     registry, refreshed every second, so `qnnt-ls --routes` can show it.
 //!
@@ -212,7 +220,10 @@ var state_mutex: Io.Mutex = .init;
 const Export = struct {
     name: []u8,
     ch: u32,
-    kind: enum { topic, procedure },
+    kind: enum { topic, procedure, receiver },
+    /// A receiver's, from the directory; its schema is `schema_buf`.
+    contract: proto.Contract = .{},
+    schema_buf: []u8 = &.{},
     framing: proto.Framing = .told,
     policy: proto.Policy = .latest,
     subscribed: bool = false,
@@ -247,8 +258,18 @@ var forwarded: std.AutoHashMap(u32, *Forward) = .init(gpa);
 var kinds: std.StringHashMap(Kind) = .init(gpa);
 /// Names a node-scope uplink on this host relays, which a site uplink must not export.
 var relayed_elsewhere: std.StringHashMap(void) = .init(gpa);
+/// Remote receivers relayed here, and those offered while the directory has the name from
+/// someone else, waiting: both by name.
+var relays: std.StringHashMap(*Relay) = .init(gpa);
+var deferred_rx: std.StringHashMap(*Relay) = .init(gpa);
+/// Transmitters at the junction for local transmitters to a relay, by their channel.
+var tx_links: std.AutoHashMap(u32, *TxLink) = .init(gpa);
+/// Remote transmitters attached to a local receiver, by the channel they arrive on; and
+/// those stopped, for the session loop to join.
+var feeds: std.AutoHashMap(u32, *Feed) = .init(gpa);
+var feeds_ended: std.ArrayList(*Feed) = .empty;
 
-const Kind = enum { topic, procedure, other };
+const Kind = enum { topic, procedure, receiver, other };
 
 fn lock() void {
     state_mutex.lockUncancelable(io());
@@ -299,17 +320,39 @@ fn readStale() void {
 
 /// Whether the directory has `name` as that kind, live, from anyone.
 fn inDirectory(name: []const u8, procedure: bool) bool {
+    return inDirectoryAs(name, if (procedure) "rpc-find" else "sub");
+}
+
+/// The same, by the registry verb that resolves the kind: `sub`, `rpc-find`, `rx-find`.
+fn inDirectoryAs(name: []const u8, verb: []const u8) bool {
     if (stale_names.contains(name)) return false;
     var buf: [1024]u8 = undefined;
     var cmd: [320]u8 = undefined;
-    const text = std.fmt.bufPrint(&cmd, "{s} {s}", .{ if (procedure) "rpc-find" else "sub", name }) catch return false;
+    const text = std.fmt.bufPrint(&cmd, "{s} {s}", .{ verb, name }) catch return false;
     return firstLineIsUri(registry(text, &buf) orelse return false);
+}
+
+/// A local receiver's contract, from its `rx-find` answer; the schema is copied into
+/// `schema_out`. Null if the directory does not have it as a receiver.
+fn receiverContract(name: []const u8, schema_out: []u8) ?proto.Contract {
+    var buf: [1024]u8 = undefined;
+    var cmd: [320]u8 = undefined;
+    const text = std.fmt.bufPrint(&cmd, "rx-find {s}", .{name}) catch return null;
+    const reply = registry(text, &buf) orelse return null;
+    if (!firstLineIsUri(reply)) return null;
+    // One token a line; the address lines carry no `key=` the contract knows.
+    var lines = std.mem.tokenizeAny(u8, reply, "\r\n");
+    var c = proto.Contract.parseTokens(&lines) orelse return null;
+    if (c.schema.len > schema_out.len) return null;
+    @memcpy(schema_out[0..c.schema.len], c.schema);
+    c.schema = schema_out[0..c.schema.len];
+    return c;
 }
 
 fn classify(name: []const u8) Kind {
     if (kinds.get(name)) |k| return k;
     var k: Kind = .other;
-    if (inDirectory(name, true)) k = .procedure else if (inDirectory(name, false)) k = .topic;
+    if (inDirectory(name, true)) k = .procedure else if (inDirectoryAs(name, "rx-find")) k = .receiver else if (inDirectory(name, false)) k = .topic;
     if (gpa.dupe(u8, name)) |key| kinds.put(key, k) catch gpa.free(key) else |_| {}
     return k;
 }
@@ -381,6 +424,7 @@ const max_names = 1024;
 fn syncExports(cfg: *const Config) void {
     var names: [max_names][]const u8 = undefined;
     var procedure: [max_names]bool = @splat(false);
+    var receiver: [max_names]bool = @splat(false);
     var name_buf: [64 * 1024]u8 = undefined;
     var n: usize = 0;
     switch (cfg.scope) {
@@ -393,6 +437,7 @@ fn syncExports(cfg: *const Config) void {
             for (owned[0..n], 0..) |o, i| {
                 names[i] = o.name;
                 procedure[i] = o.procedure;
+                receiver[i] = o.receiver;
             }
         },
     }
@@ -403,7 +448,7 @@ fn syncExports(cfg: *const Config) void {
     var it = exports.valueIterator();
     while (it.next()) |e| e.*.seen = false;
     for (names[0..n], 0..) |name, i| {
-        if (republished.contains(name) or imported_procs.contains(name) or relayed_elsewhere.contains(name)) continue;
+        if (republished.contains(name) or imported_procs.contains(name) or relays.contains(name) or relayed_elsewhere.contains(name)) continue;
         if (cfg.exports.len != 0 and !matchAny(cfg.exports, name)) continue;
         if (exports.get(name)) |e| {
             e.seen = true;
@@ -411,15 +456,30 @@ fn syncExports(cfg: *const Config) void {
         }
         const kind: Kind = switch (cfg.scope) {
             .site => classify(name),
-            .node => if (procedure[i]) .procedure else .topic,
+            .node => if (procedure[i]) .procedure else if (receiver[i]) .receiver else .topic,
         };
         if (kind == .other) continue;
+        var schema: [64]u8 = undefined;
+        const terms: proto.Contract = if (kind == .receiver) receiverContract(name, &schema) orelse continue else .{};
         const e = gpa.create(Export) catch continue;
         e.* = .{ .name = gpa.dupe(u8, name) catch {
             gpa.destroy(e);
             continue;
-        }, .ch = newChannel(), .kind = if (kind == .topic) .topic else .procedure };
-        if (kind == .topic) {
+        }, .ch = newChannel(), .kind = switch (kind) {
+            .topic => .topic,
+            .procedure => .procedure,
+            else => .receiver,
+        } };
+        if (kind == .receiver) {
+            e.schema_buf = gpa.dupe(u8, terms.schema) catch {
+                gpa.free(e.name);
+                gpa.destroy(e);
+                continue;
+            };
+            e.contract = terms;
+            e.contract.schema = e.schema_buf;
+            _ = sendLine(.{ .rx = .{ .ch = e.ch, .name = e.name, .contract = e.contract } });
+        } else if (kind == .topic) {
             e.framing = if (matchAny(cfg.lines, name)) .lines else .told;
             e.policy = if (matchAny(cfg.strict, name)) .strict else .latest;
             _ = sendLine(.{ .@"pub" = .{ .ch = e.ch, .topic = e.name, .framing = e.framing, .policy = e.policy } });
@@ -444,8 +504,10 @@ fn syncExports(cfg: *const Config) void {
 fn dropExport(e: *Export) void {
     if (e.subscribed) _ = Q.removeSubscriber(e.name);
     if (e.tapped) qnnt.setPublishTap(e.name, null);
+    if (e.kind == .receiver) endFeedsOf(e.ch);
     _ = exports.remove(e.name);
     _ = export_by_ch.remove(e.ch);
+    gpa.free(e.schema_buf);
     gpa.free(e.name);
     gpa.destroy(e);
 }
@@ -603,6 +665,14 @@ fn retryDeferred() void {
         relayProc(name);
         gpa.free(name);
     }
+    var waiting: std.ArrayList(*Relay) = .empty;
+    defer waiting.deinit(gpa);
+    var ri = deferred_rx.valueIterator();
+    while (ri.next()) |r| if (!inDirectoryAs(r.*.name, "rx-find")) waiting.append(gpa, r.*) catch {};
+    for (waiting.items) |r| {
+        _ = deferred_rx.remove(r.name);
+        startRelay(r);
+    }
 }
 
 /// Want while the republished topic has local subscribers; quiet when it has none.
@@ -729,6 +799,358 @@ pub fn awaitSync(timeout_ms: u64) bool {
     return true;
 }
 
+// ---------------------------------------------------------------- receive/transmit: a local receiver
+//
+// Each transmitter the junction attaches to a local receiver is a `Feed`: a local
+// transmitter, and a thread that hands it the messages as they arrive and returns credit
+// to the junction as it takes them. The junction never sends more than it was granted,
+// so the queue is bounded by the receiver's window.
+
+const Feed = struct {
+    ch: u32,
+    /// The export's channel: its feeds end with it.
+    rx_ch: u32,
+    name: []u8,
+    schema: []u8,
+    priority: u8,
+    window: u16,
+    mutex: Io.Mutex = .init,
+    queue: std.ArrayList([]u8) = .empty,
+    beats: u32 = 0,
+    stop: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+};
+
+fn startFeed(e: *Export, a: proto.Attach) void {
+    if (feeds.contains(a.ch)) return;
+    const f = gpa.create(Feed) catch return refuse(a.ch, "failed");
+    f.* = .{
+        .ch = a.ch,
+        .rx_ch = e.ch,
+        .name = gpa.dupe(u8, e.name) catch {
+            gpa.destroy(f);
+            return refuse(a.ch, "failed");
+        },
+        .schema = gpa.dupe(u8, e.contract.schema) catch {
+            gpa.free(f.name);
+            gpa.destroy(f);
+            return refuse(a.ch, "failed");
+        },
+        .priority = a.priority,
+        .window = e.contract.credit,
+    };
+    feeds.put(a.ch, f) catch return freeFeed(f);
+    f.thread = std.Thread.spawn(.{}, feedLoop, .{f}) catch {
+        _ = feeds.remove(a.ch);
+        refuse(a.ch, "failed");
+        return freeFeed(f);
+    };
+}
+
+fn feedLoop(f: *Feed) void {
+    defer f.done.store(true, .monotonic);
+    const tx = Q.openTransmitter(f.name, .{ .priority = f.priority, .schema = f.schema }) orelse {
+        log("{s}: cannot open a transmitter for the junction's", .{f.name});
+        return refuse(f.ch, "failed");
+    };
+    defer tx.close();
+    const grant_at: u32 = @max(1, f.window / 2);
+    var consumed: u32 = 0;
+    while (!f.stop.load(.monotonic) and !Q.stopRequested()) {
+        f.mutex.lockUncancelable(io());
+        const beats = f.beats;
+        f.beats = 0;
+        const msg: ?[]u8 = if (f.queue.items.len != 0) f.queue.orderedRemove(0) else null;
+        const left = f.queue.items.len;
+        f.mutex.unlock(io());
+        if (beats != 0) _ = tx.heartbeat();
+        const m = msg orelse {
+            if (consumed != 0) {
+                _ = sendLine(.{ .grant = .{ .ch = f.ch, .n = consumed } });
+                consumed = 0;
+            }
+            Q.sleepMs(1);
+            continue;
+        };
+        defer gpa.free(m);
+        // Strict waits for the receiver's credit as long as it takes, a second at a time
+        // so a stop is seen; keep_last never waits. Any other failure loses this message,
+        // as it would a direct transmitter's.
+        while (true) {
+            tx.transmit(m, 1000) catch |err| {
+                if (err == error.TimedOut and !f.stop.load(.monotonic) and !Q.stopRequested()) continue;
+            };
+            break;
+        }
+        consumed += 1;
+        if (consumed >= grant_at or left == 0) {
+            _ = sendLine(.{ .grant = .{ .ch = f.ch, .n = consumed } });
+            consumed = 0;
+        }
+    }
+}
+
+fn feedData(f: *Feed, payload: []const u8) void {
+    const copy = gpa.dupe(u8, payload) catch return;
+    f.mutex.lockUncancelable(io());
+    defer f.mutex.unlock(io());
+    f.queue.append(gpa, copy) catch gpa.free(copy);
+}
+
+/// Stop a feed; the session loop joins it. Under the state lock.
+fn endFeed(ch: u32) void {
+    const kv = feeds.fetchRemove(ch) orelse return;
+    kv.value.stop.store(true, .monotonic);
+    feeds_ended.append(gpa, kv.value) catch {};
+}
+
+fn endFeedsOf(rx_ch: u32) void {
+    var chans: std.ArrayList(u32) = .empty;
+    defer chans.deinit(gpa);
+    var it = feeds.valueIterator();
+    while (it.next()) |f| if (f.*.rx_ch == rx_ch) chans.append(gpa, f.*.ch) catch {};
+    for (chans.items) |ch| endFeed(ch);
+}
+
+fn freeFeed(f: *Feed) void {
+    for (f.queue.items) |m| gpa.free(m);
+    f.queue.deinit(gpa);
+    gpa.free(f.name);
+    gpa.free(f.schema);
+    gpa.destroy(f);
+}
+
+/// Join the feeds that have stopped, or with `all`, every one, stopping them first.
+fn reapFeeds(all: bool) void {
+    var done: std.ArrayList(*Feed) = .empty;
+    defer done.deinit(gpa);
+    lock();
+    if (all) {
+        var chans: std.ArrayList(u32) = .empty;
+        defer chans.deinit(gpa);
+        var it = feeds.keyIterator();
+        while (it.next()) |ch| chans.append(gpa, ch.*) catch {};
+        for (chans.items) |ch| endFeed(ch);
+    }
+    var i: usize = 0;
+    while (i < feeds_ended.items.len) {
+        const f = feeds_ended.items[i];
+        if (all or f.done.load(.monotonic)) {
+            done.append(gpa, f) catch {};
+            _ = feeds_ended.swapRemove(i);
+        } else i += 1;
+    }
+    unlock();
+    for (done.items) |f| {
+        if (f.thread) |t| t.join();
+        freeFeed(f);
+    }
+}
+
+// ---------------------------------------------------------------- receive/transmit: a remote receiver
+//
+// A `Relay` is a local receiver standing in for one behind the junction, with its
+// contract. Each local transmitter attached to it gets a transmitter of its own at the
+// junction (`TxLink`), at its priority. The relay's handler forwards a message only
+// against the junction's credit, waiting for it, so the local transmitter is held back
+// by the remote receiver's pace through the relay's own window.
+
+const Relay = struct {
+    name: []u8,
+    contract: proto.Contract,
+    schema_buf: []u8,
+    hooks: qnnt.ReceiverRelay = undefined,
+    /// By the local transmitter's connection id. Only the relay's thread adds and removes.
+    links: std.AutoHashMap(u64, *TxLink),
+    /// The junction said busy: transmitters at or below the holder's priority are refused
+    /// here, as the remote receiver would refuse them, until then.
+    busy_prio: u8 = 0,
+    busy_until_us: i64 = 0,
+    busy_text: [80]u8 = undefined,
+    busy_len: usize = 0,
+    started: bool = false,
+};
+
+const TxLink = struct {
+    id: u64,
+    ch: u32,
+    credit: u64 = 0,
+    /// False once the junction closed it: the local transmitter is let go.
+    live: bool = true,
+    kick: ?[]const u8 = null,
+};
+
+var relay_dropped = std.atomic.Value(u64).init(0);
+
+fn relayOptions(c: proto.Contract) qnnt.ReceiverOptions {
+    const limit: u32 = @intCast(@min(Q.maxFrameBytes(), std.math.maxInt(u32)));
+    return .{
+        .max_bytes = if (c.max == 0) 0 else @min(c.max, limit),
+        .schema = c.schema,
+        .credit = c.credit,
+        .mode = if (c.mode == .exclusive) .exclusive else .shared,
+        .lease_ms = c.lease_ms,
+        .delivery = if (c.delivery == .keep_last) .keep_last else .strict,
+        .keep = c.keep,
+    };
+}
+
+fn relayAdmit(ctx: ?*anyopaque, priority: u8) ?[]const u8 {
+    const r: *Relay = @ptrCast(@alignCast(ctx.?));
+    lock();
+    defer unlock();
+    if (Q.nowMicros() < r.busy_until_us and priority <= r.busy_prio) return r.busy_text[0..r.busy_len];
+    return null;
+}
+
+fn relayAttached(ctx: ?*anyopaque, id: u64, priority: u8) void {
+    const r: *Relay = @ptrCast(@alignCast(ctx.?));
+    lock();
+    defer unlock();
+    const l = gpa.create(TxLink) catch return;
+    l.* = .{ .id = id, .ch = newChannel() };
+    r.links.put(id, l) catch return gpa.destroy(l);
+    tx_links.put(l.ch, l) catch {};
+    _ = sendLine(.{ .tx = .{ .ch = l.ch, .name = r.name, .priority = priority, .schema = r.contract.schema } });
+}
+
+fn relayHeartbeat(ctx: ?*anyopaque, id: u64) void {
+    const r: *Relay = @ptrCast(@alignCast(ctx.?));
+    lock();
+    defer unlock();
+    const l = r.links.get(id) orelse return;
+    if (l.live) _ = sendLine(.{ .beat = l.ch });
+}
+
+fn relayDetached(ctx: ?*anyopaque, id: u64) void {
+    const r: *Relay = @ptrCast(@alignCast(ctx.?));
+    lock();
+    defer unlock();
+    const kv = r.links.fetchRemove(id) orelse return;
+    const l = kv.value;
+    if (l.live) _ = sendLine(.{ .close = .{ .ch = l.ch } });
+    _ = tx_links.remove(l.ch);
+    gpa.destroy(l);
+}
+
+fn relayKick(ctx: ?*anyopaque, id: u64) ?[]const u8 {
+    const r: *Relay = @ptrCast(@alignCast(ctx.?));
+    lock();
+    defer unlock();
+    const l = r.links.get(id) orelse return null;
+    const why = l.kick orelse return null;
+    l.kick = null;
+    return why;
+}
+
+fn onRelayMessage(_: []const u8, frame: qnnt.Told.Frame, from: *const qnnt.TransmitterInfo, ctx: ?*anyopaque) void {
+    const r: *Relay = @ptrCast(@alignCast(ctx.?));
+    while (true) {
+        lock();
+        const l = r.links.get(from.id) orelse return unlock();
+        if (!l.live or !link.alive.load(.monotonic)) {
+            unlock();
+            _ = relay_dropped.fetchAdd(1, .monotonic);
+            return;
+        }
+        if (l.credit != 0) {
+            l.credit -= 1;
+            const ch = l.ch;
+            unlock();
+            _ = enqueue(.data, ch, frame.raw, .wait);
+            return;
+        }
+        unlock();
+        if (Q.stopRequested()) return;
+        Q.sleepMs(1);
+    }
+}
+
+/// The junction ended this local transmitter's stand-in there; it hears why the way it
+/// would from the receiver itself.
+fn txLinkClosed(l: *TxLink, reason: []const u8) void {
+    l.live = false;
+    _ = tx_links.remove(l.ch);
+    if (std.mem.startsWith(u8, reason, "busy")) {
+        // Refused at the junction: let it go and refuse it here until the holder may have
+        // gone, so it retries on its usual cycle and is told busy, as directly.
+        var it = relays.valueIterator();
+        while (it.next()) |rp| if (rp.*.links.get(l.id) == l) {
+            const r = rp.*;
+            const prio_text = std.mem.trim(u8, reason[4..], " ");
+            r.busy_prio = std.fmt.parseInt(u8, prio_text, 10) catch 255;
+            r.busy_until_us = Q.nowMicros() + std.time.us_per_s;
+            const text = std.fmt.bufPrint(&r.busy_text, "busy {s} is held through the junction by priority {d}", .{ r.name[0..@min(r.name.len, 32)], r.busy_prio }) catch "busy";
+            r.busy_len = text.len;
+        };
+        l.kick = "preempted";
+    } else if (std.mem.eql(u8, reason, "expired")) {
+        l.kick = "expired";
+    } else {
+        l.kick = "preempted";
+    }
+}
+
+fn importRx(name: []const u8, terms: proto.Contract) void {
+    if (relays.contains(name) or deferred_rx.contains(name)) return;
+    if (exports.contains(name)) return; // ours, offered there: never offered back
+    const r = gpa.create(Relay) catch return;
+    r.* = .{
+        .name = gpa.dupe(u8, name) catch {
+            gpa.destroy(r);
+            return;
+        },
+        .contract = terms,
+        .schema_buf = gpa.dupe(u8, terms.schema) catch {
+            gpa.free(r.name);
+            gpa.destroy(r);
+            return;
+        },
+        .links = .init(gpa),
+    };
+    r.contract.schema = r.schema_buf;
+    r.hooks = .{ .ctx = r, .admit = relayAdmit, .attached = relayAttached, .heartbeat = relayHeartbeat, .detached = relayDetached, .kick = relayKick };
+    if (inDirectoryAs(name, "rx-find")) {
+        deferred_rx.put(r.name, r) catch freeRelay(r);
+        return;
+    }
+    startRelay(r);
+}
+
+fn startRelay(r: *Relay) void {
+    if (!qnnt.addReceiverRelay(r.name, relayOptions(r.contract), onRelayMessage, r, &r.hooks)) return freeRelay(r);
+    r.started = true;
+    relays.put(r.name, r) catch {};
+    log("{s} now receives here, through the junction", .{r.name});
+}
+
+fn freeRelay(r: *Relay) void {
+    var it = r.links.valueIterator();
+    while (it.next()) |l| {
+        _ = tx_links.remove(l.*.ch);
+        gpa.destroy(l.*);
+    }
+    r.links.deinit();
+    gpa.free(r.schema_buf);
+    gpa.free(r.name);
+    gpa.destroy(r);
+}
+
+/// Under the lock, which it lets go while the relay's thread is joined: its hooks take it.
+fn dropRelay(name: []const u8) void {
+    if (deferred_rx.fetchRemove(name)) |kv| return freeRelay(kv.value);
+    const kv = relays.fetchRemove(name) orelse return;
+    const r = kv.value;
+    // Not live any more: a handler waiting for credit gives up.
+    var it = r.links.valueIterator();
+    while (it.next()) |l| l.*.live = false;
+    unlock();
+    _ = Q.removeReceiver(r.name);
+    lock();
+    freeRelay(r);
+}
+
 // ---------------------------------------------------------------- the reader
 
 fn readerLoop(cfg: *const Config) void {
@@ -791,7 +1213,20 @@ fn handleLine(cfg: *const Config, line: proto.Line) void {
     switch (line) {
         .want, .quiet => |ch| if (export_by_ch.get(ch)) |e| setWanted(e, line == .want),
         .match => |m| importTopic(cfg, m.ch, m.topic),
-        .skipped => |s| if (imports.get(s.ch)) |imp| log("{s}: the junction skipped {d} message(s) for a slow link", .{ imp.name, s.n }),
+        .skipped => |s| if (imports.get(s.ch)) |imp| {
+            log("{s}: the junction skipped {d} message(s) for a slow link", .{ imp.name, s.n });
+        } else if (feeds.get(s.ch)) |f| {
+            log("{s}: the junction kept only the newest; {d} older message(s) superseded", .{ f.name, s.n });
+        },
+        .attach => |a| if (export_by_ch.get(a.rx_ch)) |e| if (e.kind == .receiver) startFeed(e, a),
+        .grant => |g| if (tx_links.get(g.ch)) |l| {
+            l.credit += g.n;
+        },
+        .beat => |ch| if (feeds.get(ch)) |f| {
+            f.mutex.lockUncancelable(io());
+            f.beats += 1;
+            f.mutex.unlock(io());
+        },
         .close => |c| {
             if (export_by_ch.get(c.ch)) |e| {
                 log("the junction closed {s}: {s}", .{ e.name, if (c.reason.len == 0) "closed" else c.reason });
@@ -803,10 +1238,14 @@ fn handleLine(cfg: *const Config, line: proto.Line) void {
                 dropImport(c.ch, !std.mem.eql(u8, c.reason, "slow"));
             } else if (call_awaiting.fetchRemove(c.ch)) |_| {} else if (forwarded.get(c.ch)) |f| {
                 f.ended = true;
+            } else if (feeds.contains(c.ch)) {
+                endFeed(c.ch);
+            } else if (tx_links.get(c.ch)) |l| {
+                txLinkClosed(l, c.reason);
             }
         },
-        .offer => |o| importProc(o.procedure),
-        .withdraw => |o| dropImportedProc(o.procedure),
+        .offer => |o| if (o.contract) |terms| importRx(o.procedure, terms) else importProc(o.procedure),
+        .withdraw => |o| if (relays.contains(o.procedure) or deferred_rx.contains(o.procedure)) dropRelay(o.procedure) else dropImportedProc(o.procedure),
         .call => |c| if (export_by_ch.get(c.serve_ch)) |e| call_awaiting.put(c.call_ch, e) catch {},
         .from => |fr| if (forwarded.get(fr.ch)) |f| {
             f.expect_data = true;
@@ -830,6 +1269,7 @@ fn handleData(ch: u32, payload: []const u8) void {
         return;
     }
     defer unlock();
+    if (feeds.get(ch)) |f| return feedData(f, payload);
     if (call_awaiting.fetchRemove(ch)) |kv| {
         queueCall(ch, kv.value.name, payload);
         return;
@@ -1007,6 +1447,7 @@ fn session(cfg: *const Config, fd: std.c.fd_t) void {
     for (cfg.imports) |g| {
         _ = sendLine(.{ .sub = .{ .ch = newChannel(), .glob = g, .lazy = true } });
         _ = sendLine(.{ .procs = .{ .ch = newChannel(), .glob = g } });
+        _ = sendLine(.{ .receivers = .{ .ch = newChannel(), .glob = g } });
     }
     syncExports(cfg);
     // Answered after every match and offer for the lines above: when its pong comes back,
@@ -1034,6 +1475,7 @@ fn session(cfg: *const Config, fd: std.c.fd_t) void {
             }
         }
         syncWants();
+        reapFeeds(false);
         if (now - last_ping >= 10 * std.time.us_per_s) {
             last_ping = now;
             _ = sendLine(.ping);
@@ -1045,6 +1487,8 @@ fn session(cfg: *const Config, fd: std.c.fd_t) void {
     writer.join();
     reader.join();
     _ = std.c.close(fd);
+    // Their local transmitters close before the node goes, whichever way this ends.
+    reapFeeds(true);
     // On a stop the node takes everything down itself; removing relays from here while it
     // does would race its teardown.
     if (!Q.stopRequested()) teardown();
@@ -1061,6 +1505,8 @@ fn refreshRoutes() void {
     while (ri.next()) |k| in.append(gpa, gpa.dupe(u8, k.*) catch continue) catch {};
     var pi = imported_procs.keyIterator();
     while (pi.next()) |k| in.append(gpa, gpa.dupe(u8, k.*) catch continue) catch {};
+    var rli = relays.keyIterator();
+    while (rli.next()) |k| in.append(gpa, gpa.dupe(u8, k.*) catch continue) catch {};
     var ei = exports.valueIterator();
     while (ei.next()) |e| if (!e.*.refused) out.append(gpa, gpa.dupe(u8, e.*.name) catch continue) catch {};
     unlock();
@@ -1092,6 +1538,18 @@ fn teardown() void {
     var di = deferred_procs.keyIterator();
     while (di.next()) |k| gpa.free(k.*);
     deferred_procs.clearRetainingCapacity();
+    var rnames: std.ArrayList([]const u8) = .empty;
+    defer rnames.deinit(gpa);
+    var rli = relays.keyIterator();
+    while (rli.next()) |k| rnames.append(gpa, k.*) catch {};
+    var dri = deferred_rx.keyIterator();
+    while (dri.next()) |k| rnames.append(gpa, k.*) catch {};
+    // Each name is freed by dropRelay: copies, so the loop does not read a freed one.
+    for (rnames.items) |n| {
+        const copy = gpa.dupe(u8, n) catch continue;
+        defer gpa.free(copy);
+        dropRelay(copy);
+    }
     call_awaiting.clearRetainingCapacity();
     var ki = kinds.keyIterator();
     while (ki.next()) |k| gpa.free(k.*);
@@ -1103,6 +1561,7 @@ fn release() void {
     var it = exports.valueIterator();
     while (it.next()) |e| {
         if (e.*.tapped) qnnt.setPublishTap(e.*.name, null);
+        gpa.free(e.*.schema_buf);
         gpa.free(e.*.name);
         gpa.destroy(e.*);
     }
@@ -1138,6 +1597,16 @@ fn release() void {
     relayed_elsewhere.clearAndFree();
     call_awaiting.clearAndFree();
     forwarded.clearAndFree();
+    // A stopped node took its relays down with it; what is left is this side's memory.
+    var rli = relays.valueIterator();
+    while (rli.next()) |r| freeRelay(r.*);
+    relays.clearAndFree();
+    var dri = deferred_rx.valueIterator();
+    while (dri.next()) |r| freeRelay(r.*);
+    deferred_rx.clearAndFree();
+    tx_links.clearAndFree();
+    feeds.clearAndFree();
+    feeds_ended.clearAndFree(gpa);
     for (calls_queue.items) |job| {
         gpa.free(job.name);
         gpa.free(job.payload);

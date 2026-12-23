@@ -2712,7 +2712,8 @@ The junction's key file names each public key and says what it may do:
     dash     b307ae86…              -         site-a/counter  -         */status
 
 Fields are comma-separated globs, `-` for nothing; two more columns, transmit and receive,
-are read and kept for phase 5. There is nothing secret in it. SIGHUP rereads it, and what a
+say which receivers it may transmit to and which names it may receive on. There is nothing
+secret in it. SIGHUP rereads it, and what a
 change no longer allows is closed.
 
 On the public host:
@@ -2793,9 +2794,10 @@ whatever its own directory lacks:
 
 Python reads the environment when a Node starts. C, C++ and Qt programs read it when they
 call qnnt_configure_from_environment() (configureFromEnvironment() in Qt), before run.
-The process offers only its own publishers and responders, and brings in everything its key
-may have that the directory does not have already (QNNT_JUNCTION_IMPORT narrows that).
-A local publisher or responder always wins over a remote one of the same name. If it goes,
+The process offers only its own publishers, responders and receivers, and brings in
+everything its key may have that the directory does not have already (QNNT_JUNCTION_IMPORT
+narrows that). A local publisher, responder or receiver always wins over a remote one of
+the same name. If it goes,
 the remote one takes over within a second of the registry calling it stale. A request made
 as the process starts waits for the junction's first answer rather than failing.
 
@@ -2805,7 +2807,39 @@ The junction reads what it carries: it is trusted with the payloads, as a broker
 An observer of the wire learns that a site talks to it, when and how much, but not which
 site, which topics or what they carry. Nothing is retransmitted across a reconnect: what is
 published while a link is down is gone, as it would be for a subscriber that restarted. An
-Transmit/receive through the junction is its later phase.
+Junctions join each other only as a tree (below): one parent each, never a mesh.
+
+RECEIVE/TRANSMIT THROUGH IT
+
+Receivers and transmitters cross like topics and procedures, with the same uplinks and no
+change to the applications. A receiver at site B is a relay receiver at site A, with the
+same contract. A transmitter at A sends to it as to a local one, and is held to the
+receiver's pace through every hop. The junction does one thing the direct path does not:
+a transmitter's messages go to every receiver of the name, each at its own pace. Under
+`strict`, the transmitter is held to the slowest; a `keep_last` receiver holds no one
+back. For an exclusive input, priority, takeover and the lease are decided at the
+junction, once for all its receivers.
+
+    python3 examples/junction/rx_check.py     # two sites and a lone node, after `zig build`
+
+JUNCTIONS IN A TREE
+
+A junction can be the child of another:
+
+    qnnt-junction --identity child.id --keys child.keys --parent root.example.org:2224 \
+        --parent-key <the root's public key>
+
+The child joins the root as a party, under its own key, which the root's key file lists
+with what the child may do there. The root appears in the child as a party under the
+root's public key, which the child's key file must list: that line says what the parent
+may bring in (publish, serve, receive) and take out (subscribe, request, transmit).
+
+    parent   <root's key>   site-b/*  site-a/*  site-b/*  site-a/*  -  arm/*
+
+Everything crosses the link as it crosses an uplink, under both files. A junction has one
+parent. Arranged in a cycle by hand, names would go round it, and nothing detects that.
+
+    python3 examples/junction/tree_check.py   # a root, a child, a site under each
 
 A MICROCONTROLLER ON ITS OWN
 

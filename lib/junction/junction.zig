@@ -1,5 +1,6 @@
 //! The junction (proposals/junction.md): a public meeting point that parties behind NAT
-//! dial out to, carrying pub/sub and request/reply between them over one connection each.
+//! dial out to, carrying pub/sub, request/reply and receive/transmit between them over one
+//! connection each. Junctions can form a tree, each child linked to its parent (`bridge`).
 //!
 //! `proto` is the wire and `noise` its handshake, shared with every party; `core` is the
 //! junction itself, without sockets; `rules` its key file; `identity` a party's key pair
@@ -13,6 +14,8 @@ pub const identity = @import("identity.zig");
 /// it is the library's (it imports qnnt.zig), and qnnt.zig's tests reach it.
 pub const uplink = @import("uplink.zig");
 pub const core = @import("core.zig");
+/// A junction's link to its parent: junctions in a tree.
+pub const bridge = @import("bridge.zig");
 pub const rules = @import("rules.zig");
 
 pub const Core = core.Core;

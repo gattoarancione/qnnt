@@ -9,8 +9,8 @@
 //! proves it holds, so the key is the identity and nothing secret is in this file -- then
 //! one field per verb, each
 //! a comma-separated list of globs or `-` for none. Globs are the library's (`lib/topics.zig`):
-//! `*` crosses `/`. Missing trailing fields mean none. `transmit` and `receive` are read and
-//! kept for when the junction carries receive/transmit (phase 5).
+//! `*` crosses `/`. Missing trailing fields mean none. `transmit` covers `tx` and
+//! `receivers`, `receive` covers `rx`.
 
 const std = @import("std");
 const topics = @import("../topics.zig");

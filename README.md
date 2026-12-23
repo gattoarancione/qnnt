@@ -138,7 +138,7 @@ zig build cat -- test/topic-a   # read it
 - **Receive/transmit** — `addReceiver` + `openTransmitter` (C, Qt and Python too; `qnnt-ls --rx`, `qnnt-cat --transmit`/`--receive`, `qnnt-perf --transmit`): many transmitters push TOLD frames to one receiver, paced by the credit it grants, served in turn; or `exclusive`: one holder at a time, higher priority takes over, and silence past a lease raises `lease_expired`; `keep_last` receivers never make a transmitter wait and get the newest values, with skips counted on both sides
 - **Events**: subscriber connected/disconnected, publisher connected/disconnected/stale/resumed, transmitter and receiver attached/detached
 - **Federation** across hosts, any topology, with observed-address substitution
-- **Junction** (`qnnt-junction`, `qnnt-uplink`): sites that cannot reach each other — behind NAT, on cellular, behind a firewall — each dial one public node, which replicates topics and requests between them; every link is a Noise_XX handshake and encrypted records, each site is its key pair, and the junction's key file gives each key its access rules; a node alone on its network needs only `QNNT_JUNCTION` and a key, and `qnnt-ls --routes` shows what goes through one; a microcontroller node can join one instead of a gateway, and be updated through it; `gather` over a glob of procedures, identical requests answered by one call, slow readers dropped by policy rather than holding anyone up (proposals/junction.md)
+- **Junction** (`qnnt-junction`, `qnnt-uplink`): sites that cannot reach each other — behind NAT, on cellular, behind a firewall — each dial one public node, which replicates topics and requests between them; every link is a Noise_XX handshake and encrypted records, each site is its key pair, and the junction's key file gives each key its access rules; a node alone on its network needs only `QNNT_JUNCTION` and a key, and `qnnt-ls --routes` shows what goes through one; a microcontroller node can join one instead of a gateway, and be updated through it; receivers and transmitters cross too, a transmitter reaching every receiver of the name; junctions form a tree with `--parent`; `gather` over a glob of procedures, identical requests answered by one call, slow readers dropped by policy rather than holding anyone up (proposals/junction.md)
 - **Registry failover** with a warm directory mirror
 - **Forwardable publisher ports** (`QNNT_PUBLISHER_PORTS`) for firewall and WireGuard setups
 - Realtime options on Linux: `SCHED_FIFO` priority, `mlockall`
@@ -329,7 +329,7 @@ inside of a tunnel, or a segment you already trust — `SECURITY.txt`.
 | `examples/zed/` | A depth camera: shared memory, a bridge, a QML viewer |
 | `examples/lidar/` | Two LiDAR protocols behind one topic shape |
 | `examples/federation/` | Every topology, on loopback, with receivers and a cross-site takeover |
-| `examples/junction/` | Two sites joined only through a junction, and a lone node using it through `QNNT_JUNCTION`: pub/sub, requests both ways, gather, sharing, rules, routes, restarts; `mcu_check.py`, a microcontroller node updated through one |
+| `examples/junction/` | Two sites joined only through a junction, and a lone node using it through `QNNT_JUNCTION`: pub/sub, requests both ways, gather, sharing, rules, routes, restarts; `mcu_check.py`, a microcontroller node updated through one; `rx_check.py`, receive/transmit through one; `tree_check.py`, two junctions in a tree |
 | `examples/registry/` | Registry failover, measured |
 | `examples/cpp_logic_test.cpp` | The Qt-free C++ logic, 165 checks |
 
@@ -352,6 +352,8 @@ zig build cpp-logic                 # C++ logic and cross-language golden frames
 zig build python-demo               # the Python package against the built library
 python3 examples/junction/check.py  # two sites through a junction, after `zig build`
 python3 examples/junction/mcu_check.py  # a microcontroller node updated through one (also `zig build mcu-tools`)
+python3 examples/junction/rx_check.py   # receive/transmit through a junction
+python3 examples/junction/tree_check.py # two junctions in a tree
 
 docker/colima.sh                    # a Linux VM (Docker Desktop's kernel lacks CAN)
 docker/federation.sh                # topologies, partition, across six real hosts

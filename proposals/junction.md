@@ -1,6 +1,6 @@
 # The junction: a public concentrator for a qnnt federation
 
-Design proposal, 2026-12-19. Status: phases 1 to 4 built (2026-12-23). Two runs wait for
+Design proposal, 2026-12-19. Status: phases 1 to 5 built (2026-12-23). Two runs wait for
 hardware: the one through NAT with the junction on the i.MX8M Plus, and phase 4 on the
 Teensy itself, which was not connected. Phase 4 ran on the emulated Cortex-M and on the
 Teensy's firmware simulated on the Mac. See the "as built" sections.
@@ -155,8 +155,12 @@ refuse an impostor before it believes any routes.
 | `pub <ch> <topic> framing=lines\|told policy=latest\|strict` | U | I publish this topic; its messages will come on `<ch>` |
 | `sub <ch> <topic-or-glob> framing=…` | U | Deliver what matches on `<ch>` |
 | `serve <ch> <procedure>` | U | I answer this procedure; requests come on `<ch>` |
-| `rx <ch> <name> credit=<n> mode=shared\|exclusive` | U | I'm a receiver; transmissions come on `<ch>` |
-| `tx <ch> <name>` | U | I transmit to this name on `<ch>` |
+| `rx <ch> <name> credit=<n> mode=shared\|exclusive delivery=… keep=… lease_ms=… max=… [schema=…]` | U | I'm a receiver, on these terms; transmitters reach me as `attach` |
+| `tx <ch> <name> priority=<n> [schema=…] [delivery=…]` | U | I transmit to this name on `<ch>`, as `grant`ed |
+| `receivers <ch> <glob>` | U | Tell me the receivers I may transmit to: `offer <ch> <name> <terms>`, `withdraw` |
+| `attach <rx_ch> <ch> priority=<n>` | J | A transmitter now sends to your receiver, on `<ch>` |
+| `grant <ch> <n>` | either | Credit for `<n>` more messages: a receiver's party on an attachment, the junction to a transmitter |
+| `beat <ch>` | either | An exclusive holder's heartbeat, passed on to each receiver |
 | `want <ch>` / `quiet <ch>` | J | Start or stop sending on a `pub` or `tx` channel: someone is (or no longer is) interested |
 | `skipped <ch> <n>` | J | `<n>` whole messages on this subscription were dropped by the `latest` policy |
 | `close <ch> [reason]` | either | The channel is gone |
@@ -192,7 +196,7 @@ which one is being watched, sends one.
 
 ### Transmit/receive
 
-This depends on `proposals/receive-transmit.md`, which isn't implemented yet. The
+Built in phase 5, on `proposals/receive-transmit.md` (see "Phase 5 as built"). The
 junction's part:
 
 - A transmitter's message is replicated to **every receiver** of that name. Several receivers
@@ -283,8 +287,8 @@ keys would have to be distributed to every subscriber, which is a different syst
 **More than one junction** for availability is an uplink listing several addresses and
 using the first that answers. Two junctions each serving part of the uplinks need to
 exchange routes and traffic between themselves, so a junction has to uplink into another
-one with loop prevention (an origin id and hop count on each declaration). That's phase 5,
-and it's the main open design question.
+one. *Built in phase 5 as a tree:* a junction may have one parent, and the link is an
+ordinary party at both ends, so it needs no origin ids or hop counts (open question 6).
 
 ## Implementation
 
@@ -369,7 +373,12 @@ and it's the main open design question.
 5. **Direct when possible.** When two parties of a junction could reach each other directly,
    should the junction tell them so and step out of the data path, saving its bandwidth?
    That's the NAT traversal declared a non-goal above, and the first thing users will ask for.
-6. **Junction to junction:** a full mesh, a tree, or gossip like federation?
+6. **Junction to junction:** a full mesh, a tree, or gossip like federation? *Decided: a
+   tree* (2026-12-23). A junction has at most one parent, and its link to it is a party at
+   both ends, under each junction's key file. Loops are impossible on a link, because a
+   junction never sends a party its own names; a tree has only such links. A mesh would
+   need names carrying their origin and hop count, and first-wins would then pick paths
+   by timing. Several roots, for availability, stay the uplink's list of addresses.
 
 ## Phase 1 as built
 
@@ -733,4 +742,143 @@ Mac with a file for its flash, takes `--junction`, `--junction-key` and `--ident
 **Not done.** The run on the Teensy, the C ABI (`qnnt_mcu.h` has no junction options
 yet), request/reply on the MCU (the core has none either way), and on-device key
 generation.
+
+## Phase 5 as built
+
+Built 2026-12-23: receive/transmit through a junction, and junctions in a tree.
+
+### Receive/transmit
+
+**In the core** (`core.zig`): each name is an input, with its receivers, its transmitters
+and, if exclusive, its holder.
+
+- A receiver declares `rx` with its contract. Several receivers of one name must agree on
+  every term but credit, or the newcomer is refused (`close <ch> contract`): a transmitter
+  is told the terms once, in its offer.
+- A transmitter declares `tx`. Before it may send, it is attached to every receiver of the
+  name on another connection: each attachment is a channel on the receiver's connection
+  (`attach`), with its own credit, as a direct connection would have.
+- **Fan-out.** Each message goes to every attachment: the feature the direct path does not
+  have, where a name has one receiver.
+- **Credit.** The transmitter is granted what the most constrained `strict` receiver has
+  room for, topped up once at least half a window is due. A `keep_last` receiver holds no
+  one back; with no credit it is kept its newest `keep` messages, and told how many it
+  missed (`skipped` on the attachment). A message beyond the transmitter's credit is
+  dropped and counted. Credit already given is never taken back: a receiver attaching
+  after a grant gets its share of the surplus held for it.
+- **Exclusive.** One holder for all the receivers. A higher priority takes over
+  (`close <ch> preempted`); the same or lower is refused with `busy <holder's priority>`.
+  Transmitters that came before any receiver meet the terms when the first one comes, and
+  the highest of them is elected. The holder keeps the lease by sending or beating; one
+  with no credit is waiting for its receivers, which costs it nothing, and its lease
+  starts over at the next grant.
+- `receivers <ch> <glob>` offers each reachable receiver with its terms, never one on the
+  watcher's own connection.
+- Rules: `transmit` for `tx` and `receivers`, `receive` for `rx`; a reload closes what
+  they no longer allow.
+
+**In the uplink** (`uplink.zig`), node and site scope alike:
+
+- *A local receiver* is offered with its contract, read from `rx-find`. Each attachment
+  becomes a local transmitter at the attachment's priority, fed by a thread from a queue
+  the junction's credit bounds. Credit goes back as the local transmitter takes each
+  message, so the receiver's pace reaches the junction.
+- *A remote receiver* becomes a local relay receiver with the same contract, as a remote
+  procedure becomes a relay responder. Each local transmitter attached to the relay gets
+  its own `tx` at the junction, at its priority. The relay's handler forwards a message
+  only against the junction's credit, waiting for it, so the local transmitter is held
+  back through the relay's own window. Busy, preempted and expired come back as the
+  remote receiver's own answers would: a busy holder is refused at the relay's handshake
+  for a second, so the local transmitter is told `busy` and retries on its usual cycle.
+- The relay learns of its transmitters through an internal hook on the receiver loop,
+  `ReceiverRelay`: attached, heartbeat, detached, admit, and a kick it is asked each round.
+
+**Two library changes** came with it:
+
+- A queued or relaying receiver's handler can take longer than a lease. A holder's lease
+  now runs from when its message was taken, not from when the bytes arrived: a slow
+  handler is the receiver's slowness, not the transmitter's silence.
+- `ownedNames` lists the node's receivers, for the node-scope export.
+
+### Junctions in a tree
+
+`qnnt-junction --parent host:port --parent-key <hex>` makes a junction a child. The link
+(`bridge.zig`) is a party at both ends:
+
+- **At the parent** it is the child, by the child's own key: the parent's key file says
+  what the child may do there.
+- **In the child** it is an internal connection, with no Noise, under the parent's public
+  key: the child's key file must list it, and says what the parent may bring in and take
+  out. A parent missing from the file is refused, and logged so.
+
+Between the two, the bridge passes each side's names to the other:
+
+- a topic matched on one side is published on the other; `want` and `quiet` go back;
+- a procedure offered on one side is served on the other, each call a `first` request
+  there;
+- a receiver offered on one side is a receiver on the other, each attached transmitter a
+  transmitter on the first side, with credit and lease answers coming back the way the
+  messages went. A lease answer passed back along an attachment ends the transmitter at
+  its own junction, as one from a receiver of its own would.
+
+What follows from it:
+
+- **Credit is per hop,** as through an uplink: a transmitter may be a window per hop
+  ahead of its receiver, never more.
+- **Gather** across the link counts the far junction as one responder: a `first` request
+  there answers for all of its side.
+- **No cycles.** A junction has one parent. Junctions arranged in a cycle by hand would
+  pass names around it; nothing detects that.
+
+### Tests
+
+- **Core** (`core.test.zig`), eight new tests:
+  - fan-out with per-receiver pace;
+  - shared terms, and the schema, delivery and rules refusals;
+  - keep_last holding the newest and reporting skips;
+  - exclusive election, takeover, busy, beats, expiry, and a holder waiting on credit
+    keeping its lease;
+  - offers, never a party's own;
+  - a receiver's connection dropping;
+  - two cores joined by a real bridge and Noise session: a topic, a call and a
+    transmission crossing, credit per hop, the child's file bounding what comes in, and
+    busy and preempted crossing back.
+- **`examples/junction/rx_check.py`**, 12 checks across processes. Site A and site B
+  each sit behind `qnnt-uplink`; C is a lone node.
+  - Strict: 300 messages from A reach a receiver at B and one at C, each in order. The
+    transmitter is held to B's pace: 6.6 s, against the 6 s B needs.
+  - keep_last: 300 messages leave in 0.04 s, and the receiver gets the newest.
+  - Exclusive: a peer at C is refused; a higher priority at C takes over in 0.1 s; when it
+    is killed, A's transmitter has the input again in 0.3 s.
+  - Routes show the receiver going out at B and coming in at A.
+  - A Python receiver is a queued one, and holds transmitters back only once its poll
+    queue is full. The harness therefore gives the slow receivers a 16-message queue
+    (`site.py --queue`); with the default 4096, pacing shows only past 4096.
+- **`examples/junction/tree_check.py`**, 9 checks with a root and a child junction:
+  - A's topic reaches B, and a name the child's file keeps in does not;
+  - calls work both ways;
+  - 100 transmissions arrive in order;
+  - the root restarting, then the child: delivery resumes after each, in 1.7 s and
+    6.2 s, never out of order.
+- **Mutations**, each failing a test:
+  - credit from the most generous receiver, not the strictest;
+  - keep_last unbounded;
+  - a peer preempting;
+  - waiting for credit counted as silence;
+  - a lease answer lost on the way back;
+  - the link forwarding without credit;
+  - a party offered its own receiver (which first passed, and showed the test leaned on
+    a rule; it now uses a party that may both receive and transmit);
+  - a party attached to its own receiver;
+  - the uplink's relay forwarding without the junction's credit (failing `rx_check.py`:
+    the junction drops the overrun).
+- **Not covered by a failing test:** the library's lease-from-consumption change. Its
+  effect needs a relay handler waiting past a lease, which the harness does not arrange.
+
+**Not done:**
+
+- receive/transmit on the microcontroller, which has no receiver or transmitter of its
+  own yet;
+- several parents, or a mesh;
+- the i.MX and NAT runs, as before.
 

@@ -205,6 +205,10 @@ vectors) followed by encrypted, authenticated records:
     QNNT_JUNCTION_IDENTITY). Its identity file is its key: anyone who can read it is that
     node to the junction, so it is written mode 0600 and a looser mode is warned about.
     Processes sharing one identity are one party to the junction's rules.
+  * Junctions in a tree trust each other only as parties. The child's key file lists the
+    parent's public key with what the parent may bring in and take out; the parent's lists
+    the child's with what it may do there. A party at the root reaches names at the child
+    within both files' rules: widening either widens what crosses.
   * A microcontroller joins with its secret compiled into its firmware
     (-Djunction-secret). A slot image is signed, not encrypted, so anyone with the image has
     the key: for a bench, until keys are made and kept on the device.

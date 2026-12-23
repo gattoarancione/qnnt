@@ -33,6 +33,14 @@
 //!   * **A party never hears itself.** A subscription never matches a topic published on the
 //!     same connection, and a request never goes to a procedure served on it: an uplink that
 //!     exports and imports overlapping names cannot loop through the junction.
+//!
+//! Receive/transmit (proposals/receive-transmit.md) goes through it too, with the
+//! junction's own twist: a transmitter's message goes to **every** receiver of the name.
+//! Each pairing of a transmitter and a receiver is an attachment with its own credit, as
+//! a direct connection would have. The transmitter is granted what the most constrained
+//! `strict` receiver has room for, so none is overrun; a `keep_last` receiver holds no one
+//! back and is kept its newest messages instead. For an exclusive input the junction is
+//! where priority, takeover and the lease are decided, once for all its receivers.
 
 const std = @import("std");
 const proto = @import("../proto/junction.zig");
@@ -105,9 +113,66 @@ const Cursor = struct {
 
 const Sub = struct { conn: *Conn, ch: u32, glob: []u8, lazy: bool, cursors: std.ArrayList(*Cursor) = .empty };
 const Serve = struct { conn: *Conn, ch: u32, name: []u8, share: bool };
-/// A `procs` watch, with the names it has been offered, so each offer and withdrawal is
-/// sent once and only on a change.
-const Watch = struct { conn: *Conn, ch: u32, glob: []u8, offered: std.StringHashMap(void) };
+/// A `procs` or `receivers` watch, with the names it has been offered, so each offer and
+/// withdrawal is sent once and only on a change.
+const Watch = struct { conn: *Conn, ch: u32, glob: []u8, offered: std.StringHashMap(void), kind: enum { procs, receivers } = .procs };
+
+/// A receive/transmit name: its receivers, its transmitters, and for an exclusive input
+/// the one transmitter holding it. Exists while either list is not empty.
+const Input = struct {
+    name: []u8,
+    receivers: std.ArrayList(*Receiver) = .empty,
+    txs: std.ArrayList(*Tx) = .empty,
+    holder: ?*Tx = null,
+
+    /// The terms every receiver of the name shares; null while it has none.
+    fn contract(in: *const Input) ?proto.Contract {
+        return if (in.receivers.items.len == 0) null else in.receivers.items[0].contract;
+    }
+
+    fn exclusive(in: *const Input) bool {
+        return if (in.contract()) |c| c.mode == .exclusive else false;
+    }
+};
+
+const Receiver = struct {
+    conn: *Conn,
+    ch: u32,
+    input: *Input,
+    /// Its `schema` points into `schema_buf`.
+    contract: proto.Contract,
+    schema_buf: []u8,
+    attaches: std.ArrayList(*Attach) = .empty,
+};
+
+const Tx = struct {
+    conn: *Conn,
+    ch: u32,
+    input: *Input,
+    priority: u8,
+    schema: []u8,
+    delivery: ?proto.Delivery,
+    /// Credit the transmitter's party holds and has not used.
+    granted: u64 = 0,
+    attaches: std.ArrayList(*Attach) = .empty,
+    /// When it last sent a message or a beat: an exclusive holder keeps its lease by this.
+    heard_us: u64,
+    overrun_logged: bool = false,
+};
+
+/// One transmitter sending to one receiver, on a channel of the receiver's connection.
+const Attach = struct {
+    tx: *Tx,
+    rx: *Receiver,
+    ch: u32,
+    /// Messages the receiver's party will still take on it.
+    credit: u64,
+    /// What arrived with no credit for it, oldest first: under `keep_last` the newest
+    /// `keep`; under `strict` only what was granted before this receiver came.
+    held: std.ArrayList([]u8) = .empty,
+    /// `keep_last` messages dropped here, not yet reported.
+    dropped: u64 = 0,
+};
 const PendingReq = struct { target: []u8, mode: ?proto.Mode, timeout_ms: u32 };
 
 const Leg = struct {
@@ -150,6 +215,9 @@ const Chan = union(enum) {
     req_pending: *PendingReq,
     req_active: *Call,
     leg: struct { call: *Call, index: usize },
+    rx: *Receiver,
+    tx: *Tx,
+    attach: *Attach,
 };
 
 const Conn = struct {
@@ -182,6 +250,8 @@ const Conn = struct {
     last_ping_us: u64,
     close_at_us: ?u64 = null,
     dead: bool = false,
+    /// In-process, from `acceptInternal`: frames as they are, no records, no Noise.
+    internal: bool = false,
 
     fn node(c: *const Conn) []const u8 {
         return c.node_buf[0..c.node_len];
@@ -214,11 +284,27 @@ pub const Core = struct {
     serves: std.ArrayList(*Serve) = .empty,
     watches: std.ArrayList(*Watch) = .empty,
     calls: std.ArrayList(*Call) = .empty,
+    inputs: std.StringHashMap(*Input),
     next_call: u64 = 1,
     rr_first: usize = 0,
 
     /// Counters, for the status line and the tests.
-    stats: struct { messages_in: u64 = 0, messages_out: u64 = 0, skipped: u64 = 0, slow_closes: u64 = 0, denied: u64 = 0, auth_failures: u64 = 0, oversized: u64 = 0 } = .{},
+    stats: struct {
+        messages_in: u64 = 0,
+        messages_out: u64 = 0,
+        skipped: u64 = 0,
+        slow_closes: u64 = 0,
+        denied: u64 = 0,
+        auth_failures: u64 = 0,
+        oversized: u64 = 0,
+        /// Receive/transmit: messages from transmitters, and copies sent to receivers.
+        transmitted: u64 = 0,
+        delivered: u64 = 0,
+        /// `keep_last` messages a receiver's attachment dropped for newer ones.
+        superseded: u64 = 0,
+        /// Messages a transmitter sent beyond its credit, dropped.
+        overrun: u64 = 0,
+    } = .{},
 
     /// Takes ownership of `table`. `rng` must be a CSPRNG: it makes every handshake's
     /// ephemeral key.
@@ -231,6 +317,7 @@ pub const Core = struct {
             .rng = rng,
             .conns = .init(gpa),
             .topics = .init(gpa),
+            .inputs = .init(gpa),
         };
     }
 
@@ -246,6 +333,7 @@ pub const Core = struct {
         core.serves.deinit(core.gpa);
         core.watches.deinit(core.gpa);
         core.calls.deinit(core.gpa);
+        core.inputs.deinit();
         core.table.deinit();
     }
 
@@ -279,11 +367,50 @@ pub const Core = struct {
         return c.id;
     }
 
+    /// A party in this process -- the link to a parent junction (`bridge.zig`) -- speaking
+    /// the frame stream directly, already authenticated as the key-file entry for `public`:
+    /// the key its far end proved. Its `jct-ok` is the first thing `pending` gives.
+    pub fn acceptInternal(core: *Core, public: [noise.key_len]u8, node_id: []const u8) !ConnId {
+        const key = core.table.findByPublic(public) orelse return error.UnknownKey;
+        const c = try core.gpa.create(Conn);
+        errdefer core.gpa.destroy(c);
+        c.* = .{
+            .id = core.next_conn,
+            .hs = undefined,
+            .channels = .init(core.gpa),
+            .opened_us = core.now_us,
+            .last_rx_us = core.now_us,
+            .last_ping_us = core.now_us,
+            .internal = true,
+            .state = .ready,
+            .static_key = public,
+            .key = key,
+            .max_frame = core.opts.max_frame,
+        };
+        c.node_len = @min(node_id.len, c.node_buf.len);
+        @memcpy(c.node_buf[0..c.node_len], node_id[0..c.node_len]);
+        c.key_id_len = @min(key.id.len, c.key_id_buf.len);
+        @memcpy(c.key_id_buf[0..c.key_id_len], key.id[0..c.key_id_len]);
+        core.next_conn +%= 1;
+        if (core.next_conn == 0) core.next_conn = 1;
+        try core.conns.put(c.id, c);
+        core.sendLine(c, .{ .ok = .{ .max_frame = c.max_frame, .time_us = core.now_us, .name = c.keyId() } });
+        core.log("{s}: connected, the link to the parent junction", .{c.keyId()});
+        return c.id;
+    }
+
     /// Bytes read from connection `id`.
     pub fn receive(core: *Core, id: ConnId, bytes: []const u8) void {
         const c = core.conns.get(id) orelse return;
         if (c.dead or c.state == .failed) return;
         c.last_rx_us = core.now_us;
+        if (c.internal) {
+            c.in.appendSlice(core.gpa, bytes) catch {
+                c.dead = true;
+                return;
+            };
+            return core.frames(c);
+        }
         c.raw.appendSlice(core.gpa, bytes) catch {
             c.dead = true;
             return;
@@ -320,6 +447,11 @@ pub const Core = struct {
             return;
         };
         c.in.shrinkRetainingCapacity(at + plain.len);
+        core.frames(c);
+    }
+
+    /// Read the whole frames in `c.in`, keeping the partial one.
+    fn frames(core: *Core, c: *Conn) void {
         var off: usize = 0;
         while (!c.dead) {
             const f = proto.decode(c.in.items[off..], c.max_frame) catch {
@@ -341,6 +473,7 @@ pub const Core = struct {
     pub fn pending(core: *Core, id: ConnId) []const u8 {
         const c = core.conns.get(id) orelse return &.{};
         core.fill(c);
+        if (c.internal) return c.out.items[c.out_start..];
         core.seal(c);
         return c.wire.items[c.wire_start..];
     }
@@ -348,6 +481,14 @@ pub const Core = struct {
     /// `n` bytes of what `pending` returned were written.
     pub fn sent(core: *Core, id: ConnId, n: usize) void {
         const c = core.conns.get(id) orelse return;
+        if (c.internal) {
+            c.out_start += n;
+            if (c.out_start == c.out.items.len) {
+                c.out.clearRetainingCapacity();
+                c.out_start = 0;
+            }
+            return;
+        }
         c.wire_start += n;
         if (c.wire_start == c.wire.items.len) {
             c.wire.clearRetainingCapacity();
@@ -413,7 +554,10 @@ pub const Core = struct {
             .req_pending => |p| core.freePending(p),
             .req_active => |call| core.detachConn(call, c),
             .leg => |l| core.legFailed(l.call, l.index),
+            .rx => |r| core.removeReceiver(r),
+            .tx => |t| core.dropTx(t, "gone", false),
             .match => {}, // its sub removes it
+            .attach => {}, // its receiver removes it
         };
         c.channels.deinit();
         c.cursors.deinit(core.gpa);
@@ -439,6 +583,24 @@ pub const Core = struct {
                 c.last_ping_us = core.now_us;
                 core.sendLine(c, .ping);
             }
+        }
+        // Exclusive holders that fell silent lose the input, as at a receiver of their own.
+        var expired: std.ArrayList(*Tx) = .empty;
+        defer expired.deinit(core.gpa);
+        var ins = core.inputs.valueIterator();
+        while (ins.next()) |ip| {
+            const in = ip.*;
+            const h = in.holder orelse continue;
+            const c = in.contract() orelse continue;
+            // With no credit it is waiting for its receivers, as a `transmit` waiting on a
+            // direct connection is, and that costs it nothing: its lease restarts with
+            // the next grant.
+            if (h.granted == 0 and h.attaches.items.len != 0) continue;
+            if (c.mode == .exclusive and core.now_us -| h.heard_us > @as(u64, c.lease_ms) * 1000) expired.append(core.gpa, h) catch {};
+        }
+        for (expired.items) |h| {
+            core.log("{s}: silent for over {d} ms on {s}; it lost the input", .{ h.conn.keyId(), h.input.contract().?.lease_ms, h.input.name });
+            core.dropTx(h, "expired", true);
         }
         // Requesters past their deadline get their `end`; a call nobody waits for ends.
         var i: usize = 0;
@@ -499,6 +661,23 @@ pub const Core = struct {
                 _ = s.conn.channels.remove(s.ch);
                 core.removeServe(s);
             } else si += 1;
+        }
+        var lost_rx: std.ArrayList(*Receiver) = .empty;
+        defer lost_rx.deinit(core.gpa);
+        var lost_tx: std.ArrayList(*Tx) = .empty;
+        defer lost_tx.deinit(core.gpa);
+        var ii = core.inputs.valueIterator();
+        while (ii.next()) |ip| {
+            for (ip.*.receivers.items) |r| if (!r.conn.dead and !r.conn.key.?.allows(.receive, r.input.name)) lost_rx.append(core.gpa, r) catch {};
+            for (ip.*.txs.items) |t| if (!t.conn.dead and !t.conn.key.?.allows(.transmit, t.input.name)) lost_tx.append(core.gpa, t) catch {};
+        }
+        for (lost_rx.items) |r| {
+            core.deny(r.conn, r.ch, "receive", r.input.name);
+            core.removeReceiver(r);
+        }
+        for (lost_tx.items) |t| {
+            core.deny(t.conn, t.ch, "transmit", t.input.name);
+            core.dropTx(t, "denied", false);
         }
         for (core.subs.items) |s| {
             if (s.conn.dead) continue;
@@ -587,8 +766,13 @@ pub const Core = struct {
             .@"pub" => |p| core.declarePub(c, p),
             .sub => |s| core.declareSub(c, s),
             .serve => |s| core.declareServe(c, s),
-            .procs => |p| core.declareProcs(c, p),
+            .procs => |p| core.declareProcs(c, p, .procs),
+            .receivers => |p| core.declareProcs(c, p, .receivers),
             .req => |r| core.declareReq(c, r),
+            .rx => |r| core.declareRx(c, r),
+            .tx => |t| core.declareTx(c, t),
+            .grant => |g| if (c.channels.get(g.ch)) |chan| if (chan == .attach) core.granted(chan.attach, g.n),
+            .beat => |ch| if (c.channels.get(ch)) |chan| if (chan == .tx) core.beat(chan.tx),
             .want, .quiet => |ch| {
                 const active = line == .want;
                 const chan = c.channels.get(ch) orelse return;
@@ -620,6 +804,7 @@ pub const Core = struct {
                 core.freePending(p);
             },
             .leg => |l| core.legReplied(l.call, l.index, payload),
+            .tx => |t| core.transmitted(t, payload),
             else => {},
         }
     }
@@ -737,6 +922,26 @@ pub const Core = struct {
                 if (reason.len != 0 and !std.mem.eql(u8, reason, "refused")) core.log("{s}: call on {s} failed: {s}", .{ c.keyId(), l.call.target, reason });
                 c.channels.put(ch, chan) catch {}; // legFailed takes it out itself
                 core.legFailed(l.call, l.index);
+            },
+            .rx => |r| {
+                c.channels.put(ch, chan) catch {};
+                core.removeReceiver(r);
+            },
+            .tx => |t| {
+                c.channels.put(ch, chan) catch {};
+                core.dropTx(t, "gone", false);
+            },
+            // The receiver's party let this transmitter go (its own receiver preferred a
+            // local one, or it is stopping): the others still get its messages. But for an
+            // exclusive input, a lease answer from further on -- the receiver is beyond
+            // another junction, which refused or ended this one there -- is the
+            // transmitter's answer: it holds the input for every receiver or for none.
+            .attach => |a| {
+                c.channels.put(ch, chan) catch {};
+                if (a.tx.input.exclusive() and isLeaseAnswer(reason)) return core.dropTx(a.tx, reason, true);
+                core.removeAttach(a);
+                core.regrant(a.tx);
+                core.gpa.destroy(a);
             },
         }
     }
@@ -922,6 +1127,298 @@ pub const Core = struct {
         while (t.count() != 0 and t.oldestSeq() < low) core.dropOldest(t);
     }
 
+    // ------------------------------------------------------------ receive/transmit
+
+    fn inputFor(core: *Core, name: []const u8) ?*Input {
+        if (core.inputs.get(name)) |in| return in;
+        const in = core.gpa.create(Input) catch return null;
+        in.* = .{ .name = core.gpa.dupe(u8, name) catch {
+            core.gpa.destroy(in);
+            return null;
+        } };
+        core.inputs.put(in.name, in) catch {
+            core.gpa.free(in.name);
+            core.gpa.destroy(in);
+            return null;
+        };
+        return in;
+    }
+
+    fn releaseInput(core: *Core, in: *Input) void {
+        if (in.receivers.items.len != 0 or in.txs.items.len != 0) return;
+        _ = core.inputs.remove(in.name);
+        in.receivers.deinit(core.gpa);
+        in.txs.deinit(core.gpa);
+        core.gpa.free(in.name);
+        core.gpa.destroy(in);
+    }
+
+    fn offerReceivers(core: *Core, name: []const u8) void {
+        for (core.watches.items) |w| if (w.kind == .receivers) core.refreshOffer(w, name);
+    }
+
+    /// Why `t` may not send to receivers on these terms, or null if it may.
+    fn mismatch(t: *const Tx, c: proto.Contract) ?[]const u8 {
+        if (c.schema.len != 0 and !std.mem.eql(u8, t.schema, c.schema)) return "schema";
+        if (t.delivery) |d| if (d != c.delivery) return "delivery";
+        return null;
+    }
+
+    fn declareRx(core: *Core, c: *Conn, r: proto.Rx) void {
+        if (!core.channelFree(c, r.ch)) return;
+        if (!c.key.?.allows(.receive, r.name)) return core.deny(c, r.ch, "receive", r.name);
+        const in = core.inputFor(r.name) orelse return;
+        if (in.contract()) |terms| if (!terms.sameTerms(r.contract)) {
+            // One name, one set of terms: a transmitter is told them once, by the offer.
+            core.log("{s}: rx {s} refused: its terms differ from those of the receivers already there", .{ c.keyId(), r.name });
+            core.sendLine(c, .{ .close = .{ .ch = r.ch, .reason = "contract" } });
+            return core.releaseInput(in);
+        };
+        const rx = core.gpa.create(Receiver) catch return core.releaseInput(in);
+        rx.* = .{ .conn = c, .ch = r.ch, .input = in, .contract = r.contract, .schema_buf = core.gpa.dupe(u8, r.contract.schema) catch {
+            core.gpa.destroy(rx);
+            return core.releaseInput(in);
+        } };
+        rx.contract.schema = rx.schema_buf;
+        const first = in.receivers.items.len == 0;
+        in.receivers.append(core.gpa, rx) catch {};
+        c.channels.put(r.ch, .{ .rx = rx }) catch {};
+
+        if (first) {
+            // Transmitters that came before any receiver meet the terms only now.
+            var i: usize = in.txs.items.len;
+            while (i > 0) {
+                i -= 1;
+                const t = in.txs.items[i];
+                if (mismatch(t, rx.contract)) |why| core.dropTx(t, why, true);
+            }
+            if (rx.contract.mode == .exclusive and in.holder == null and in.txs.items.len != 0) {
+                var best = in.txs.items[0];
+                for (in.txs.items[1..]) |t| if (t.priority > best.priority) {
+                    best = t;
+                };
+                in.holder = best;
+                best.heard_us = core.now_us; // the lease starts now, as at a connect
+                var j: usize = in.txs.items.len;
+                while (j > 0) {
+                    j -= 1;
+                    const t = in.txs.items[j];
+                    if (t != best) core.dropTx(t, core.busyReason(best), true);
+                }
+            }
+        }
+        for (in.txs.items) |t| {
+            if (t.conn == c) continue;
+            if (in.holder != null and in.holder != t) continue;
+            core.attach(t, rx);
+            core.regrant(t);
+        }
+        core.offerReceivers(in.name);
+    }
+
+    var busy_buf: [32]u8 = undefined;
+
+    fn isLeaseAnswer(reason: []const u8) bool {
+        return std.mem.eql(u8, reason, "preempted") or std.mem.eql(u8, reason, "expired") or std.mem.startsWith(u8, reason, "busy");
+    }
+
+    /// `busy <priority>`: the holder's, so the party knows what would take over.
+    fn busyReason(core: *Core, holder: *const Tx) []const u8 {
+        _ = core;
+        return std.fmt.bufPrint(&busy_buf, "busy {d}", .{holder.priority}) catch "busy";
+    }
+
+    fn declareTx(core: *Core, c: *Conn, d: proto.Tx) void {
+        if (!core.channelFree(c, d.ch)) return;
+        if (!c.key.?.allows(.transmit, d.name)) return core.deny(c, d.ch, "transmit", d.name);
+        const in = core.inputFor(d.name) orelse return;
+        const t = core.gpa.create(Tx) catch return core.releaseInput(in);
+        t.* = .{ .conn = c, .ch = d.ch, .input = in, .priority = d.priority, .delivery = d.delivery, .heard_us = core.now_us, .schema = core.gpa.dupe(u8, d.schema) catch {
+            core.gpa.destroy(t);
+            return core.releaseInput(in);
+        } };
+        if (in.contract()) |terms| {
+            if (mismatch(t, terms)) |why| {
+                core.sendLine(c, .{ .close = .{ .ch = d.ch, .reason = why } });
+                core.gpa.free(t.schema);
+                core.gpa.destroy(t);
+                return core.releaseInput(in);
+            }
+            if (terms.mode == .exclusive) if (in.holder) |h| {
+                // As at a receiver: higher takes over, the same or lower is refused, so a
+                // holder is never preempted by a peer.
+                if (t.priority <= h.priority) {
+                    core.sendLine(c, .{ .close = .{ .ch = d.ch, .reason = core.busyReason(h) } });
+                    core.gpa.free(t.schema);
+                    core.gpa.destroy(t);
+                    return;
+                }
+                core.log("{s} (priority {d}) takes {s} over from {s} (priority {d})", .{ c.keyId(), t.priority, in.name, h.conn.keyId(), h.priority });
+                core.dropTx(h, "preempted", true);
+            };
+        }
+        in.txs.append(core.gpa, t) catch {};
+        c.channels.put(d.ch, .{ .tx = t }) catch {};
+        if (in.exclusive()) in.holder = t;
+        for (in.receivers.items) |rx| if (rx.conn != c) core.attach(t, rx);
+        core.regrant(t);
+    }
+
+    fn attach(core: *Core, t: *Tx, rx: *Receiver) void {
+        const rc = rx.conn;
+        if (rc.channels.count() >= core.opts.max_channels) {
+            core.log("{s}: no channel left to attach a transmitter to {s}", .{ rc.keyId(), rx.input.name });
+            return;
+        }
+        const a = core.gpa.create(Attach) catch return;
+        a.* = .{ .tx = t, .rx = rx, .ch = junctionChannel(rc), .credit = rx.contract.credit };
+        t.attaches.append(core.gpa, a) catch {
+            core.gpa.destroy(a);
+            return;
+        };
+        rx.attaches.append(core.gpa, a) catch {};
+        rc.channels.put(a.ch, .{ .attach = a }) catch {};
+        core.sendLine(rc, .{ .attach = .{ .rx_ch = rx.ch, .ch = a.ch, .priority = t.priority } });
+    }
+
+    /// Take `a` out of both its lists and its channel; frees what it held, not itself.
+    fn removeAttach(core: *Core, a: *Attach) void {
+        removePtr(*Attach, &a.tx.attaches, a);
+        removePtr(*Attach, &a.rx.attaches, a);
+        _ = a.rx.conn.channels.remove(a.ch);
+        for (a.held.items) |m| core.gpa.free(m);
+        a.held.deinit(core.gpa);
+    }
+
+    /// Top the transmitter's credit up to what every `strict` receiver has room for, or,
+    /// with only `keep_last` receivers, to the largest window: those never hold it back.
+    /// Sent once at least half a window is due, so grants stay a fraction of the traffic.
+    fn regrant(core: *Core, t: *Tx) void {
+        if (t.conn.dead or t.attaches.items.len == 0) return;
+        if (t.input.holder) |h| if (h != t) return;
+        var strict_room: ?u64 = null;
+        var window: u64 = 0;
+        for (t.attaches.items) |a| {
+            window = @max(window, a.rx.contract.credit);
+            if (a.rx.contract.delivery == .strict) {
+                const room = if (a.held.items.len == 0) a.credit else 0;
+                strict_room = @min(strict_room orelse room, room);
+            }
+        }
+        const target = strict_room orelse window;
+        if (target <= t.granted) return;
+        const due = target - t.granted;
+        if (t.granted != 0 and due < @max(1, window / 2)) return;
+        if (t.granted == 0) t.heard_us = core.now_us;
+        t.granted += due;
+        core.sendLine(t.conn, .{ .grant = .{ .ch = t.ch, .n = due } });
+    }
+
+    fn transmitted(core: *Core, t: *Tx, payload: []const u8) void {
+        t.heard_us = core.now_us;
+        if (t.input.holder) |h| if (h != t) return;
+        if (t.granted == 0) {
+            // A party that does not keep to its credit; its own receivers would drop it.
+            core.stats.overrun += 1;
+            if (!t.overrun_logged) core.log("{s}: sent to {s} without credit; dropped", .{ t.conn.keyId(), t.input.name });
+            t.overrun_logged = true;
+            return;
+        }
+        t.granted -= 1;
+        core.stats.transmitted += 1;
+        for (t.attaches.items) |a| {
+            const rx = a.rx;
+            if ((rx.contract.max != 0 and payload.len > rx.contract.max) or payload.len > rx.conn.max_frame) {
+                core.stats.oversized += 1;
+                continue;
+            }
+            if (a.credit != 0 and a.held.items.len == 0) {
+                core.sendData(rx.conn, a.ch, payload);
+                a.credit -= 1;
+                core.stats.delivered += 1;
+                continue;
+            }
+            const copy = core.gpa.dupe(u8, payload) catch continue;
+            a.held.append(core.gpa, copy) catch {
+                core.gpa.free(copy);
+                continue;
+            };
+            if (rx.contract.delivery == .keep_last and a.held.items.len > rx.contract.keep) {
+                core.gpa.free(a.held.orderedRemove(0));
+                a.dropped += 1;
+                core.stats.superseded += 1;
+            }
+        }
+        core.regrant(t);
+    }
+
+    /// The receiver's party took `n` more messages' worth on `a`.
+    fn granted(core: *Core, a: *Attach, n: u64) void {
+        a.credit = @min(a.credit + n, std.math.maxInt(u32));
+        const rc = a.rx.conn;
+        if (a.dropped != 0) {
+            core.sendLine(rc, .{ .skipped = .{ .ch = a.ch, .n = a.dropped } });
+            a.dropped = 0;
+        }
+        var taken: usize = 0;
+        while (a.credit != 0 and taken < a.held.items.len) : (taken += 1) {
+            core.sendData(rc, a.ch, a.held.items[taken]);
+            core.gpa.free(a.held.items[taken]);
+            a.credit -= 1;
+            core.stats.delivered += 1;
+        }
+        const rest = a.held.items.len - taken;
+        std.mem.copyForwards([]u8, a.held.items[0..rest], a.held.items[taken..]);
+        a.held.shrinkRetainingCapacity(rest);
+        core.regrant(a.tx);
+    }
+
+    fn beat(core: *Core, t: *Tx) void {
+        t.heard_us = core.now_us;
+        if (t.input.holder) |h| if (h != t) return;
+        for (t.attaches.items) |a| core.sendLine(a.rx.conn, .{ .beat = a.ch });
+    }
+
+    /// The transmitter is gone, refused or lost the input: every receiver it was attached
+    /// to hears why, and, if `tell` and it is still there, so does it.
+    fn dropTx(core: *Core, t: *Tx, why: []const u8, tell: bool) void {
+        while (t.attaches.items.len != 0) {
+            const a = t.attaches.items[0];
+            if (!a.rx.conn.dead) core.sendLine(a.rx.conn, .{ .close = .{ .ch = a.ch, .reason = why } });
+            core.removeAttach(a);
+            core.gpa.destroy(a);
+        }
+        if (tell and !t.conn.dead) core.sendLine(t.conn, .{ .close = .{ .ch = t.ch, .reason = why } });
+        _ = t.conn.channels.remove(t.ch);
+        const in = t.input;
+        removePtr(*Tx, &in.txs, t);
+        if (in.holder == t) in.holder = null;
+        t.attaches.deinit(core.gpa);
+        core.gpa.free(t.schema);
+        core.gpa.destroy(t);
+        core.releaseInput(in);
+    }
+
+    fn removeReceiver(core: *Core, rx: *Receiver) void {
+        while (rx.attaches.items.len != 0) {
+            const a = rx.attaches.items[0];
+            core.removeAttach(a);
+            core.gpa.destroy(a);
+        }
+        _ = rx.conn.channels.remove(rx.ch);
+        const in = rx.input;
+        removePtr(*Receiver, &in.receivers, rx);
+        // No receivers, no terms: the next one's decide again whether there is a holder.
+        if (in.receivers.items.len == 0) in.holder = null;
+        rx.attaches.deinit(core.gpa);
+        core.gpa.free(rx.schema_buf);
+        core.gpa.destroy(rx);
+        // A transmitter whose last strict receiver went may now be owed credit by the rest.
+        for (in.txs.items) |t| core.regrant(t);
+        core.offerReceivers(in.name);
+        core.releaseInput(in);
+    }
+
     // ------------------------------------------------------------ request/reply
 
     fn declareServe(core: *Core, c: *Conn, s: proto.Serve) void {
@@ -934,7 +1431,7 @@ pub const Core = struct {
         }, .share = s.share };
         core.serves.append(core.gpa, serve) catch {};
         c.channels.put(s.ch, .{ .serve = serve }) catch {};
-        for (core.watches.items) |w| core.refreshOffer(w, serve.name);
+        for (core.watches.items) |w| if (w.kind == .procs) core.refreshOffer(w, serve.name);
     }
 
     fn served(core: *Core, name: []const u8) bool {
@@ -947,14 +1444,23 @@ pub const Core = struct {
     fn refreshOffer(core: *Core, w: *Watch, name: []const u8) void {
         if (w.conn.dead or !topics.globMatch(w.glob, name)) return;
         var should = false;
-        if (w.conn.key.?.allows(.request, name)) {
-            for (core.serves.items) |s| if (s.conn != w.conn and std.mem.eql(u8, s.name, name)) {
-                should = true;
-            };
+        var o: proto.Offer = .{ .ch = w.ch, .procedure = name };
+        switch (w.kind) {
+            .procs => if (w.conn.key.?.allows(.request, name)) {
+                for (core.serves.items) |s| if (s.conn != w.conn and std.mem.eql(u8, s.name, name)) {
+                    should = true;
+                };
+            },
+            .receivers => if (w.conn.key.?.allows(.transmit, name)) if (core.inputs.get(name)) |in| {
+                for (in.receivers.items) |r| if (r.conn != w.conn) {
+                    should = true;
+                    o.contract = r.contract;
+                    break;
+                };
+            },
         }
         const has = w.offered.contains(name);
         if (should == has) return;
-        const o: proto.Offer = .{ .ch = w.ch, .procedure = name };
         if (should) {
             const key = core.gpa.dupe(u8, name) catch return;
             w.offered.put(key, {}) catch {
@@ -984,23 +1490,30 @@ pub const Core = struct {
         };
         removePtr(*Serve, &core.serves, s);
         _ = s.conn.channels.remove(s.ch);
-        for (core.watches.items) |w| core.refreshOffer(w, s.name);
+        for (core.watches.items) |w| if (w.kind == .procs) core.refreshOffer(w, s.name);
         core.gpa.free(s.name);
         core.gpa.destroy(s);
         core.finishDone();
     }
 
-    fn declareProcs(core: *Core, c: *Conn, p: proto.Procs) void {
+    fn declareProcs(core: *Core, c: *Conn, p: proto.Procs, kind: @FieldType(Watch, "kind")) void {
         if (!core.channelFree(c, p.ch)) return;
-        if (!c.key.?.any(.request)) return core.deny(c, p.ch, "procs", p.glob);
+        const verb: rules.Verb = if (kind == .procs) .request else .transmit;
+        if (!c.key.?.any(verb)) return core.deny(c, p.ch, @tagName(kind), p.glob);
         const w = core.gpa.create(Watch) catch return;
         w.* = .{ .conn = c, .ch = p.ch, .glob = core.gpa.dupe(u8, p.glob) catch {
             core.gpa.destroy(w);
             return;
-        }, .offered = .init(core.gpa) };
+        }, .offered = .init(core.gpa), .kind = kind };
         core.watches.append(core.gpa, w) catch {};
         c.channels.put(p.ch, .{ .procs = w }) catch {};
-        for (core.serves.items) |s| core.refreshOffer(w, s.name);
+        switch (kind) {
+            .procs => for (core.serves.items) |s| core.refreshOffer(w, s.name),
+            .receivers => {
+                var it = core.inputs.keyIterator();
+                while (it.next()) |name| core.refreshOffer(w, name.*);
+            },
+        }
     }
 
     fn removeWatch(core: *Core, w: *Watch) void {

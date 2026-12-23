@@ -873,4 +873,4 @@ The rest can wait for the phase that needs them.
    first-wins rule and a single credit window per transmitter on the direct path. Several
    receivers of one name (a controller and a logger of the same setpoints) is a junction
    feature: the junction proposal (proposals/junction.md) fans a transmitter's messages
-   out to all of them.
+   out to all of them, built in its phase 5.
