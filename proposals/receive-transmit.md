@@ -24,7 +24,7 @@ ring. This revision builds on them instead of beside them:
 - **Shared memory looks simpler now.** One ring per transmitter, written by the transmitter
   and read by the receiver, is the built `lib/ring.zig` with one reader. No new ring design
   is needed, only a reversed offer.
-- **One receiver per name,** decided; several receivers of a name stay a broadcaster
+- **One receiver per name,** decided; several receivers of a name stay a junction
   feature (open question 7).
 
 ## Summary
@@ -871,5 +871,6 @@ The rest can wait for the phase that needs them.
 6. **Text framing.** Needed in the first version, or later? Later is proposed.
 7. **One receiver per name, or several.** *Decided: one per name,* keeping the directory's
    first-wins rule and a single credit window per transmitter on the direct path. Several
-   receivers of one name (a controller and a logger of the same setpoints) is a broadcaster
-   feature: the broadcaster proposal fans a transmitter's messages out to all of them.
+   receivers of one name (a controller and a logger of the same setpoints) is a junction
+   feature: the junction proposal (proposals/junction.md) fans a transmitter's messages
+   out to all of them.

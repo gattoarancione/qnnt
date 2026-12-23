@@ -1,14 +1,14 @@
-# The broadcaster: a public concentrator for a qnnt federation
+# The junction: a public concentrator for a qnnt federation
 
 Design proposal, 2026-12-19. Status: draft for review; nothing here is implemented.
 
 ## Summary
 
-A **broadcaster** is a qnnt node at a public address with one well-known port. Nodes that
+A **junction** is a qnnt node at a public address with one well-known port. Nodes that
 cannot accept connections, such as those behind NAT, on a cellular link, behind a firewall
 or on a microcontroller, dial it and keep one connection open: the **uplink**. Everything
 those nodes publish, subscribe to, serve and request goes over that one connection, and the
-broadcaster replicates it:
+junction replicates it:
 
 - **pub/sub:** each message a publisher sends up once goes to every subscriber whose topic
   or glob matches, on every uplink;
@@ -18,12 +18,12 @@ broadcaster replicates it:
   several requesters at the same time are answered by one call, and each of them gets the
   replies.
 
-Nobody needs a port forward, a tunnel or a reachable address except the broadcaster. The
+Nobody needs a port forward, a tunnel or a reachable address except the junction. The
 directory keeps its current role: federation still carries the address book between hosts
-that can reach each other, and the broadcaster carries the messages for those that can't.
+that can reach each other, and the junction carries the messages for those that can't.
 
 The first phase needs no change to the library. It is two programs on the public API: the
-broadcaster itself, and `qnnt-uplink`, which joins a site's whole federation to it. Uplinks
+junction itself, and `qnnt-uplink`, which joins a site's whole federation to it. Uplinks
 built into the library and into the MCU core come after, once the protocol has been proved.
 
 ## Why
@@ -41,16 +41,16 @@ through a firewall (EXAMPLES.txt section 7). It does not work when:
 | Several responders for one name, such as `status` on each device | The directory allows one responder per name, so there's no way to ask all of them at once |
 
 What all of these need is a meeting point that everyone can dial out to. That's the
-broadcaster.
+junction.
 
 ## Goals and non-goals
 
 Goals:
 
-- One public TCP port per broadcaster, the only listener that has to be reachable. Every
+- One public TCP port per junction, the only listener that has to be reachable. Every
   other party only dials out.
 - One copy per message on each uplink, whatever the number of subscribers behind the
-  broadcaster. A publisher on a 100 kbit/s link serves a thousand subscribers at the cost of
+  junction. A publisher on a 100 kbit/s link serves a thousand subscribers at the cost of
   one.
 - **Nothing sent upstream that nobody wants.** A publisher's messages go up only while
   some subscription matches them.
@@ -59,18 +59,18 @@ Goals:
   "anyone who can reach the port gets everything" (SECURITY.txt section 4) is not acceptable
   here.
 - The same topic names, globs, framings (lines, TOLD) and semantics as the rest of qnnt. An
-  application doesn't know its subscription goes through a broadcaster.
+  application doesn't know its subscription goes through a junction.
 
 Non-goals:
 
 - **Not a replacement for direct connections.** Nodes that can reach each other keep talking
-  directly; the broadcaster is the path when they can't.
+  directly; the junction is the path when they can't.
 - **Not a store.** No persistence, no replay of history, no delivery to a subscriber that
   wasn't connected. That's a recorder, and a recorder can be an ordinary subscriber.
 - **Not a message queue** with acknowledgements or exactly-once delivery: delivery is as
   qnnt's is today, in order per publisher, while connected.
 - **Not a NAT traversal service.** No hole punching or STUN to connect nodes directly: the
-  data goes through the broadcaster. That costs bandwidth on the broadcaster, and it's what
+  data goes through the junction. That costs bandwidth on the junction, and it's what
   makes it work on every network.
 
 ## Roles and topology
@@ -78,7 +78,7 @@ Non-goals:
 ```
    site A (NAT)                         public                          site B (NAT)
  ┌─────────────────────┐          ┌──────────────────┐          ┌─────────────────────┐
- │ nodes ─federation─┐ │          │   broadcaster    │          │ ┌─federation─ nodes │
+ │ nodes ─federation─┐ │          │     junction     │          │ ┌─federation─ nodes │
  │                   ▼ │  uplink  │  :2224 (TCP)     │  uplink  │ ▼                   │
  │            qnnt-uplink ──────────▶ route table   ◀────────── qnnt-uplink         │
  │                     │          │  rings, fan-out  │          │                     │
@@ -88,15 +88,15 @@ Non-goals:
                MCU leaf on LTE ──────┘          └────── laptop with a dashboard
 ```
 
-Three kinds of party dial the broadcaster, all speaking the same uplink protocol:
+Three kinds of party dial the junction, all speaking the same uplink protocol:
 
 | Party | What it is | Phase |
 |---|---|---|
-| **Site uplink** | `qnnt-uplink`, a qnnt node on a site. It subscribes locally to what the broadcaster wants from the site, and republishes locally what the site wants from elsewhere | 1 |
-| **Node uplink** | Any qnnt process with `QNNT_BROADCASTER=host:port`, alone on its network | 3 |
-| **MCU uplink** | The MCU core, using the broadcaster as its gateway and data path | 4 |
+| **Site uplink** | `qnnt-uplink`, a qnnt node on a site. It subscribes locally to what the junction wants from the site, and republishes locally what the site wants from elsewhere | 1 |
+| **Node uplink** | Any qnnt process with `QNNT_JUNCTION=host:port`, alone on its network | 3 |
+| **MCU uplink** | The MCU core, using the junction as its gateway and data path | 4 |
 
-A site that has a `qnnt-uplink` doesn't need its nodes to know about the broadcaster:
+A site that has a `qnnt-uplink` doesn't need its nodes to know about the junction:
 remote topics show up in the site's directory as ordinary publishers on the uplink's host,
 and local topics wanted elsewhere are read from their publishers like any subscription.
 That's why phase 1 can be built on the public API alone.
@@ -107,12 +107,12 @@ That's why phase 1 can be built on the public API alone.
 |---|---|---|
 | 2222 | registry | loopback, as today |
 | 2223 | federation | as today |
-| **2224** | **broadcaster uplinks**, TCP | 0.0.0.0, on the broadcaster only |
+| **2224** | **junction uplinks**, TCP | 0.0.0.0, on the junction only |
 
-2224 continues the series. It's configurable (`QNNT_BROADCASTER_PORT`) for networks
+2224 continues the series. It's configurable (`QNNT_JUNCTION_PORT`) for networks
 that block it; whether to also offer 443 is an open question below.
 
-A broadcaster is also an ordinary qnnt node of its own site: it can have a registry,
+A junction is also an ordinary qnnt node of its own site: it can have a registry,
 federation and local publishers, which is how its own process can publish and subscribe. It
 doesn't need any of them to relay.
 
@@ -135,14 +135,14 @@ ends the connection, because nothing after it can be trusted to be in step.
 Federation's challenge, extended to prove both sides (as the MCU time extension does):
 
 ```
-B: bcast-hello 1 nonce=<hex32>
-U: bcast-auth node=<node-id> key=<key-id> mac=<HMAC-SHA256(key, nonce‖node-id)> nonce=<hex32> max_frame=65536
-B: bcast-ok mac=<HMAC-SHA256(key, nonce_U‖node-id)> max_frame=65536 time=<µs>
+J: jct-hello 1 nonce=<hex32>
+U: jct-auth node=<node-id> key=<key-id> mac=<HMAC-SHA256(key, nonce‖node-id)> nonce=<hex32> max_frame=65536
+J: jct-ok mac=<HMAC-SHA256(key, nonce_U‖node-id)> max_frame=65536 time=<µs>
 ```
 
-Keys are **per node or per site**, not one cluster key: the broadcaster has a key file
+Keys are **per node or per site**, not one cluster key: the junction has a key file
 mapping key ids to keys and access rules (see Access). A wrong MAC is answered by closing
-the connection, with no reason given, after a delay. The broadcaster's own MAC lets an uplink
+the connection, with no reason given, after a delay. The junction's own MAC lets an uplink
 refuse an impostor before it believes any routes.
 
 ### Declarations (channel 0)
@@ -154,13 +154,13 @@ refuse an impostor before it believes any routes.
 | `serve <ch> <procedure>` | U | I answer this procedure; requests come on `<ch>` |
 | `rx <ch> <name> credit=<n> mode=shared\|exclusive` | U | I'm a receiver; transmissions come on `<ch>` |
 | `tx <ch> <name>` | U | I transmit to this name on `<ch>` |
-| `want <ch>` / `quiet <ch>` | B | Start or stop sending on a `pub` or `tx` channel: someone is (or no longer is) interested |
-| `skipped <ch> <n>` | B | `<n>` whole messages on this subscription were dropped by the `latest` policy |
+| `want <ch>` / `quiet <ch>` | J | Start or stop sending on a `pub` or `tx` channel: someone is (or no longer is) interested |
+| `skipped <ch> <n>` | J | `<n>` whole messages on this subscription were dropped by the `latest` policy |
 | `close <ch> [reason]` | either | The channel is gone |
 | `ping` / `pong` | either | Keepalive, every 10 s; three missed and the connection is dead |
 
 `pub` before `want` is the interest rule: a publisher declares, then stays silent until the
-broadcaster says a subscription somewhere matches. A sensor on LTE publishing 40 topics, of
+junction says a subscription somewhere matches. A sensor on LTE publishing 40 topics, of
 which one is being watched, sends one.
 
 ## Replication
@@ -168,7 +168,7 @@ which one is being watched, sends one.
 ### Pub/sub
 
 - **Route table:** topic → publishing channel, and glob → subscribing channels. On each `pub`
-  and `sub`, the broadcaster matches the new entry against the other side with the shared
+  and `sub`, the junction matches the new entry against the other side with the shared
   matcher (`lib/topics.zig`), so globs mean here what they mean to `subscribePattern` and
   `qnnt-ls`. A topic with at least one match is sent `want`.
 - **One ring per topic, cursors per subscriber.** A message read from a publisher's channel is
@@ -190,17 +190,17 @@ which one is being watched, sends one.
 ### Transmit/receive
 
 This depends on `proposals/receive-transmit.md`, which isn't implemented yet. The
-broadcaster's part:
+junction's part:
 
 - A transmitter's message is replicated to **every receiver** of that name. Several receivers
   are expected here: a controller and a logger, or the same setpoint to several drives. This
-  is the broadcaster's own feature: on the direct path a name has one receiver
+  is the junction's own feature: on the direct path a name has one receiver
   (`proposals/receive-transmit.md`, open question 7).
-- **Credit across the hop:** the broadcaster grants a transmitter the smallest credit any
+- **Credit across the hop:** the junction grants a transmitter the smallest credit any
   `strict` receiver of the name has left, and refills it as they grant more. A `keep_last`
   receiver doesn't hold the transmitter back; it gets the newest message per transmitter.
-- **Exclusive receivers:** the broadcaster runs the lease and priority rules on their behalf,
-  so a takeover is decided once, at the broadcaster, and every receiver sees the same holder.
+- **Exclusive receivers:** the junction runs the lease and priority rules on their behalf,
+  so a takeover is decided once, at the junction, and every receiver sees the same holder.
 
 ### Request/reply
 
@@ -218,7 +218,7 @@ by a line naming the responder (`from <node-id> <procedure>`), then `end <ch> <a
 | `first` (default for a plain name) | one responder of the name | the first reply | at the first reply or the timeout |
 | `gather` (default for a glob) | every matching responder | every reply, as it arrives | when all have answered or at the timeout, with the count |
 
-- **Several responders per name.** The broadcaster, unlike the directory, accepts more than
+- **Several responders per name.** The junction, unlike the directory, accepts more than
   one `serve` of the same procedure. That's what makes `gather` useful: `status` served by
   every device, asked once.
 - **Shared requests.** When a request arrives for the same procedure and the same payload (by
@@ -235,7 +235,7 @@ by a line naming the responder (`from <node-id> <procedure>`), then `end <ch> <a
 
 ## Access
 
-Every key in the broadcaster's key file carries rules, as globs, for each verb:
+Every key in the junction's key file carries rules, as globs, for each verb:
 
 ```
 # key id     key (hex)         publish            subscribe            serve      request    transmit   receive
@@ -250,42 +250,42 @@ dashboard    77d0…             -                  vehicle/*/pos        -      
 - The file is reread on `SIGHUP`. A rule change closes the channels it no longer allows.
 
 This is the access control SECURITY.txt section 4 says the data plane can't express ("this
-node may read sensors/* but not control/*"), for traffic through a broadcaster. Direct
+node may read sensors/* but not control/*"), for traffic through a junction. Direct
 connections are as before.
 
 ## Confidentiality
 
 Authentication is required from phase 1, but payloads aren't encrypted until phase 2. Until
-then, a broadcaster on the open internet must sit behind TLS termination or a WireGuard
+then, a junction on the open internet must sit behind TLS termination or a WireGuard
 endpoint, and its README says so. Phase 2 adds a Noise handshake (`Noise_XX`, with
 X25519, ChaCha20-Poly1305 and BLAKE2s from `std.crypto`) per uplink, which is the per-stream
 encryption SECURITY.txt section 9 asks for. It also turns node identities into keys, which is
 item 2 there. Encryption is per uplink, not per message, so a small frame pays no extra bytes
 beyond the 16-byte tag per write.
 
-The broadcaster itself sees every payload. End-to-end encryption between publisher and
-subscribers, with the broadcaster only forwarding, is possible on top. It's not proposed: its
+The junction itself sees every payload. End-to-end encryption between publisher and
+subscribers, with the junction only forwarding, is possible on top. It's not proposed: its
 keys would have to be distributed to every subscriber, which is a different system.
 
 ## Failure and recovery
 
 | Event | What happens |
 |---|---|
-| Uplink drops | The broadcaster closes its channels: subscribers of its topics get `close <ch> gone`, and pending requests to its responders count them as unanswered. The uplink redials with backoff (1 s, doubling to 30 s) and declares everything again. |
-| Broadcaster restarts | Every uplink redials and redeclares. The broadcaster has no state to recover, by design. |
+| Uplink drops | The junction closes its channels: subscribers of its topics get `close <ch> gone`, and pending requests to its responders count them as unanswered. The uplink redials with backoff (1 s, doubling to 30 s) and declares everything again. |
+| Junction restarts | Every uplink redials and redeclares. The junction has no state to recover, by design. |
 | A publisher reappears | Its `pub` replaces the closed channel; subscribers' cursors start at its next message. No duplicates and no replay, matching a reconnecting subscriber today. |
 | Half-open connection | Caught by the keepalive within 30 s. The same failure that hid the Teensy's reboot (`breakSubscriptionsTo`) is why the keepalive is in the protocol from the start. |
-| Broadcaster overloaded | Per-uplink caps (channels, ring bytes, frames per second) and a global ring budget. An uplink that exceeds its cap has new declarations refused with `close <ch> limit`; existing traffic continues. |
+| Junction overloaded | Per-uplink caps (channels, ring bytes, frames per second) and a global ring budget. An uplink that exceeds its cap has new declarations refused with `close <ch> limit`; existing traffic continues. |
 
-**More than one broadcaster** for availability is an uplink listing several addresses and
-using the first that answers. Two broadcasters each serving part of the uplinks need to
-exchange routes and traffic between themselves, so a broadcaster has to uplink into another
+**More than one junction** for availability is an uplink listing several addresses and
+using the first that answers. Two junctions each serving part of the uplinks need to
+exchange routes and traffic between themselves, so a junction has to uplink into another
 one with loop prevention (an origin id and hop count on each declaration). That's phase 5,
 and it's the main open design question.
 
 ## Implementation
 
-- **`tools/qnnt_broadcaster.zig`**, a standalone program in phase 1:
+- **`tools/qnnt_junction.zig`**, a standalone program in phase 1:
   - an event loop over the uplinks: one thread for I/O with non-blocking sockets, and a
     worker for the crypto in phase 2;
   - the route table, the topic rings (the record ring of the adaptive-transport proposal),
@@ -300,11 +300,11 @@ and it's the main open design question.
     through the site is impossible by construction.
   - Its glob interest is the site's: what local subscribers have asked for, which it learns
     from the registry's subscriber reports.
-- **`lib/proto/bcast.zig`:** the framing, the declaration lines, the handshake, pure and
-  shared by the broadcaster, the uplink tool, and later the library and the MCU core, so the
+- **`lib/proto/junction.zig`:** the framing, the declaration lines, the handshake, pure and
+  shared by the junction, the uplink tool, and later the library and the MCU core, so the
   parties can't drift apart on the wire.
-- **Library uplink (phase 3):** `QNNT_BROADCASTER=host:port` and a key make a node use the
-  broadcaster for any topic or procedure its own directory doesn't have.
+- **Library uplink (phase 3):** `QNNT_JUNCTION=host:port` and a key make a node use the
+  junction for any topic or procedure its own directory doesn't have.
 - **MCU uplink (phase 4):** the uplink protocol replaces federation as the MCU's way onto
   the bus when no gateway is on its LAN. Its one connection carries everything, which suits
   a device with eight TCP connections better than one per topic.
@@ -324,33 +324,38 @@ and it's the main open design question.
 - **Access:** every verb denied outside its rule, glob narrowing, rule reload closing
   channels.
 - **End to end on one host:** two qnnt clusters on separate registry ports, each with a
-  `qnnt-uplink`, joined only through a broadcaster. A publisher in one, subscribers in both,
+  `qnnt-uplink`, joined only through a junction. A publisher in one, subscribers in both,
   through restarts of every party in turn. Delivery checked in order, with no duplicates.
 - **Through NAT:** the colima VM behind its NAT as one site, the Mac as the other, the
-  broadcaster on the i.MX8M Plus. Fan-out throughput and latency measured against direct
+  junction on the i.MX8M Plus. Fan-out throughput and latency measured against direct
   connections, for the record in `bench/`.
-- **The Teensy over the broadcaster** in phase 4, including a live update through it.
+- **The Teensy over the junction** in phase 4, including a live update through it.
 - **Fuzzing** the frame parser and the declaration lines, since they face the internet.
 
 ## Phases
 
-1. **Pub/sub and request/reply through a broadcaster:** `lib/proto/bcast.zig`, the
-   broadcaster with authentication and access rules, `qnnt-uplink`; `first` and `gather`,
+1. **Pub/sub and request/reply through a junction:** `lib/proto/junction.zig`, the
+   junction with authentication and access rules, `qnnt-uplink`; `first` and `gather`,
    shared requests; the end-to-end test. Deploy behind TLS or WireGuard.
 2. **Encryption:** the Noise handshake, node identities as keys.
-3. **Library uplink:** `QNNT_BROADCASTER` for nodes alone on their network; `qnnt-ls`
-   shows routes through a broadcaster, `qnnt-cat` works through one.
+3. **Library uplink:** `QNNT_JUNCTION` for nodes alone on their network; `qnnt-ls`
+   shows routes through a junction, `qnnt-cat` works through one.
 4. **MCU uplink**, on the Teensy.
-5. **Transmit/receive through the broadcaster**, once receive/transmit exists; and several
-   broadcasters exchanging routes.
+5. **Transmit/receive through the junction**, once receive/transmit exists; and several
+   junctions exchanging routes.
 
 ## Open questions
 
-1. **The name.** "Broadcaster" says replication; "concentrator" or "relay" say the
-   topology. The protocol verbs are `bcast-…` for now.
+1. **The name.** *Decided: junction* (2026-12-23), first drafted as "broadcaster", which
+   said only replication. Not "broker": the library is brokerless, and the junction is
+   where sites meet and pass traffic under access rules, not a party that owns the
+   messages; it is also meant as an interconnection between protected sites, not only a
+   meeting point for clients. Gateway, bridge, hub, station, relay and exchange already
+   name other things in this repository. The protocol verbs are `jct-…`, as federation's
+   are `fed-…`.
 2. **Port 443.** Offering the uplink on 443, inside TLS, reaches networks that block
-   everything else, at the cost of TLS in the broadcaster or a terminator in front of it.
-3. **Several publishers on one topic.** First-wins matches the directory. A broadcaster could
+   everything else, at the cost of TLS in the junction or a terminator in front of it.
+3. **Several publishers on one topic.** First-wins matches the directory. A junction could
    instead merge them, which some fleets (every vehicle on `fleet/pos`) would want, though
    per-vehicle topics with a glob subscription already give them that.
 4. **Shared replies beyond identical requests.** As proposed, a requester gets only the replies
@@ -358,7 +363,7 @@ and it's the main open design question.
    procedure and see every reply to anyone, as a subscription? That's useful for
    monitoring, and it means replies are no longer private to the requester, which access
    rules would have to cover.
-5. **Direct when possible.** When two parties of a broadcaster could reach each other directly,
-   should the broadcaster tell them so and step out of the data path, saving its bandwidth?
+5. **Direct when possible.** When two parties of a junction could reach each other directly,
+   should the junction tell them so and step out of the data path, saving its bandwidth?
    That's the NAT traversal declared a non-goal above, and the first thing users will ask for.
-6. **Broadcaster to broadcaster:** a full mesh, a tree, or gossip like federation?
+6. **Junction to junction:** a full mesh, a tree, or gossip like federation?
