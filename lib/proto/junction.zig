@@ -161,6 +161,9 @@ pub const Close = struct { ch: u32, reason: []const u8 = "" };
 pub const Auth = struct { node: []const u8, max_frame: u32 };
 /// `name` is the key file's name for the party, so it can say who it was taken for.
 pub const Ok = struct { max_frame: u32, time_us: u64, name: []const u8 = "" };
+/// `time` is the junction's clock when it answered a `ping`: with the ping's round trip,
+/// a time sample for a party with no clock of its own (a microcontroller).
+pub const Pong = struct { time_us: ?u64 = null };
 
 /// One line on channel 0. `parse` borrows from the text it was given.
 pub const Line = union(enum) {
@@ -197,7 +200,7 @@ pub const Line = union(enum) {
     skipped: Count,
     close: Close,
     ping,
-    pong,
+    pong: Pong,
 
     pub fn parse(text: []const u8) ?Line {
         var it = std.mem.tokenizeScalar(u8, text, ' ');
@@ -310,7 +313,13 @@ pub const Line = union(enum) {
                 return .{ .close = .{ .ch = ch, .reason = it.rest() } };
             },
             .ping => return .ping,
-            .pong => return .pong,
+            .pong => {
+                var p: Pong = .{};
+                while (it.next()) |t| if (value(t, "time")) |x| {
+                    p.time_us = std.fmt.parseInt(u64, x, 10) catch return null;
+                };
+                return .{ .pong = p };
+            },
         }
     }
 
@@ -341,7 +350,7 @@ pub const Line = union(enum) {
             .skipped => |s| try w.print("skipped {d} {d}", .{ s.ch, s.n }),
             .close => |c| if (c.reason.len == 0) try w.print("close {d}", .{c.ch}) else try w.print("close {d} {s}", .{ c.ch, c.reason }),
             .ping => try w.writeAll("ping"),
-            .pong => try w.writeAll("pong"),
+            .pong => |p| if (p.time_us) |t| try w.print("pong time={d}", .{t}) else try w.writeAll("pong"),
         }
     }
 };
@@ -410,7 +419,8 @@ test "every line survives its own framing and parse" {
         .{ .close = .{ .ch = 1, .reason = "conflict" } },
         .{ .close = .{ .ch = 1 } },
         .ping,
-        .pong,
+        .{ .pong = .{} },
+        .{ .pong = .{ .time_us = 1_766_500_000_000_000 } },
     };
     for (lines) |l| try roundTrip(l);
 }

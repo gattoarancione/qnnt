@@ -84,6 +84,13 @@ zig-out/bin/qnnt-flash teensy41 v2.slot --key qemu-federation-key --federation-p
 - **The loader's copy of itself was still in the data cache.** The ROM leaves the data cache on, and the loader copies its code into OCRAM, which is cached; the core then fetched instructions from OCRAM that the copy had not written there yet, and the board sat dark. The reset handler now cleans the copied range out of the data cache and invalidates the instruction cache before jumping. A whole image never meets this, because ITCM is not cached.
 - **A host subscriber waited for ever on a rebooted board.** A board that resets closes nothing, so the host's subscription to its state topic stayed on a half-open connection. Federation now breaks a node's subscriptions to a topic whose remote publisher has moved endpoint, and they redial; `lib/mcu_update.test.zig` leaks the simulated board's sockets on each reset to reproduce it.
 
+**Through a junction** (proposals/junction.md, phase 4) the same firmware, built with
+`-Djunction=192.168.2.22:2224 -Djunction-key=<the junction's public key>
+-Djunction-secret=<the last line of a qnnt-uplink keygen file>`, joins a junction instead
+of the gateway, and `qnnt-flash` runs with `QNNT_JUNCTION`, `QNNT_JUNCTION_KEY` and
+`QNNT_JUNCTION_IDENTITY` set instead of `--key`. Built, not yet run on the board: it ran
+on the simulated board (`examples/junction/mcu_check.py`) and on QEMU.
+
 ## Files
 
 | File | What |
@@ -147,3 +154,5 @@ Each step proves one layer; do not go on until it passes.
 - **Sleeping.** `idle()` services USB and returns; nothing sleeps until USB and Ethernet
   have interrupts to wake the core.
 - **Benchmarks** (`qnnt-perf`, round trips, CPU from the cycle counter): with the board.
+- **The junction on the board:** the handshake's time on the M7, and a live update through
+  a junction, as above.

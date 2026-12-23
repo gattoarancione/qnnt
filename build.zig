@@ -1084,6 +1084,13 @@ pub fn build(b: *Build) void {
             app_config.addOption([]const u8, "update_pubkey", b.option([]const u8, "update-pubkey", "Public key update_leaf trusts, hex from qnnt-image keygen") orelse "");
             app_config.addOption([]const u8, "cluster_key", b.option([]const u8, "cluster-key", "Federation key for update_leaf (default qemu-federation-key)") orelse "qemu-federation-key");
             app_config.addOption([]const u8, "node_name", b.option([]const u8, "node-name", "Topic prefix for update_leaf's update topics (default teensy41)") orelse "teensy41");
+            // Junction mode (proposals/junction.md, phase 4): the node dials a junction instead
+            // of a gateway. The secret ends up in the image, which a slot image signs but does
+            // not encrypt: for a bench or a test, not for a fleet.
+            const junction_spec = b.option([]const u8, "junction", "Junction host:port for firmware apps; joins it instead of a gateway") orelse "";
+            app_config.addOption([]const u8, "junction", junction_spec);
+            app_config.addOption([]const u8, "junction_key", b.option([]const u8, "junction-key", "The junction's public key, 64 hex digits") orelse "");
+            app_config.addOption([]const u8, "junction_secret", b.option([]const u8, "junction-secret", "This node's static secret, 64 hex digits (the last line of a qnnt-uplink keygen file)") orelse "");
             app_config.addOption([]const u8, "misbehave", b.option([]const u8, "misbehave", "update_leaf: none, hang or no-confirm, to see a rollback") orelse "none");
             app_mod.addImport("board", board_mod);
             app_mod.addOptions("app_config", app_config);
@@ -1127,7 +1134,8 @@ pub fn build(b: *Build) void {
             // Symbols kept in the ELF, for objdump and a debugger; none of them reach a HEX.
             app_mod.strip = false;
             const fw = b.addExecutable(.{
-                .name = b.fmt("{s}-{s}{s}", .{ @tagName(board_opt), app, if (slot) "-slot" else "" }),
+                // A junction build is named so: it must not overwrite the gateway one.
+                .name = b.fmt("{s}-{s}{s}{s}", .{ @tagName(board_opt), app, if (junction_spec.len != 0) "-junction" else "", if (slot) "-slot" else "" }),
                 .root_module = app_mod,
             });
             if (is_loader) {
@@ -1147,7 +1155,7 @@ pub fn build(b: *Build) void {
             // The Teensy loader takes Intel HEX.
             if (board_opt == .teensy41 and !slot) {
                 const hex = b.addObjCopy(fw.getEmittedBin(), .{ .format = .hex });
-                fw_step.dependOn(&b.addInstallFileWithDir(hex.getOutput(), .{ .custom = "firmware" }, b.fmt("teensy41-{s}.hex", .{app})).step);
+                fw_step.dependOn(&b.addInstallFileWithDir(hex.getOutput(), .{ .custom = "firmware" }, b.fmt("teensy41-{s}{s}.hex", .{ app, if (junction_spec.len != 0) "-junction" else "" })).step);
             }
 
             // The Linux side of the QEMU scenarios: a qnnt gateway that checks what the
@@ -1183,7 +1191,18 @@ pub fn build(b: *Build) void {
             gw_mod.addImport("qnnt", linux_qnnt);
             const gw = b.addExecutable(.{ .name = "qnnt-gateway-check", .root_module = gw_mod });
             const install_gw = b.addInstallArtifact(gw, .{ .dest_dir = .{ .override = .{ .custom = "firmware" } } });
-            b.step("qemu-gateway", "Build the Linux gateway for the QEMU scenarios").dependOn(&install_gw.step);
+            const qemu_gw_step = b.step("qemu-gateway", "Build the Linux gateway and junction for the QEMU scenarios");
+            qemu_gw_step.dependOn(&install_gw.step);
+            // The junction, for the junction scenario.
+            const jct_mod = b.createModule(.{
+                .root_source_file = b.path("tools/qnnt_junction.zig"),
+                .target = linux,
+                .optimize = .ReleaseSafe,
+                .link_libc = true,
+            });
+            jct_mod.addImport("qnnt", linux_qnnt);
+            const jct = b.addExecutable(.{ .name = "qnnt-junction", .root_module = jct_mod });
+            qemu_gw_step.dependOn(&b.addInstallArtifact(jct, .{ .dest_dir = .{ .override = .{ .custom = "firmware" } } }).step);
 
             // The same gateway for this machine, for boards on a bench network.
             const host_gw_mod = b.createModule(.{

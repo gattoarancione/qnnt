@@ -30,6 +30,29 @@ pub const Counters = node.Counters;
 pub const PublishError = node.PublishError;
 pub const SetupError = node.SetupError;
 pub const Transport = @import("mcu/transport.zig").Transport;
+/// Joining a junction instead of a gateway (proposals/junction.md, phase 4).
+pub const JunctionOptions = node.JunctionOptions;
+
+/// Junction options from build-time text -- `host:port`, the junction's public key and this
+/// node's secret, hex -- or null when `spec` is empty. A malformed one fails the build.
+pub fn junctionOptions(comptime spec: []const u8, comptime key_hex: []const u8, comptime secret_hex: []const u8) ?JunctionOptions {
+    if (spec.len == 0) return null;
+    const std = @import("std");
+    comptime {
+        const colon = std.mem.lastIndexOfScalar(u8, spec, ':');
+        const host = if (colon) |c| spec[0..c] else spec;
+        const port = if (colon) |c| std.fmt.parseInt(u16, spec[c + 1 ..], 10) catch @compileError("bad junction port in " ++ spec) else 2224;
+        if (key_hex.len != 64) @compileError("the junction needs its public key: -Djunction-key=<64 hex digits>");
+        if (secret_hex.len != 64) @compileError("the junction needs this node's secret: -Djunction-secret=<64 hex digits>");
+        var key: [32]u8 = undefined;
+        var secret: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&key, key_hex) catch @compileError("bad -Djunction-key");
+        _ = std.fmt.hexToBytes(&secret, secret_hex) catch @compileError("bad -Djunction-secret");
+        const k = key;
+        const sec = secret;
+        return .{ .host = host, .port = port, .junction_key = k, .secret = sec };
+    }
+}
 pub const Handle = @import("mcu/transport.zig").Handle;
 pub const ClockStatus = @import("mcu/clock.zig").Status;
 pub const proto = @import("proto/proto.zig");
@@ -67,6 +90,9 @@ test "the core neither allocates nor reaches the OS" {
         .{ "mcu/ring.zig", @embedFile("mcu/ring.zig") },
         .{ "mcu/parser.zig", @embedFile("mcu/parser.zig") },
         .{ "mcu/clock.zig", @embedFile("mcu/clock.zig") },
+        .{ "mcu/junction_link.zig", @embedFile("mcu/junction_link.zig") },
+        .{ "proto/junction.zig", @embedFile("proto/junction.zig") },
+        .{ "proto/noise.zig", @embedFile("proto/noise.zig") },
         .{ "mcu/transport.zig", @embedFile("mcu/transport.zig") },
         .{ "mcu/net/stack.zig", @embedFile("mcu/net/stack.zig") },
         .{ "mcu/net/tcp.zig", @embedFile("mcu/net/tcp.zig") },
@@ -111,6 +137,8 @@ test {
     _ = @import("mcu/parser.zig");
     _ = @import("mcu/clock.zig");
     _ = @import("mcu/node.test.zig");
+    _ = @import("mcu/junction_link.zig");
+    _ = @import("mcu/junction.test.zig");
     _ = qnnet;
     _ = @import("mcu/ports/qnnet.zig");
     _ = update;

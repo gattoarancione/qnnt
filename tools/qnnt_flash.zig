@@ -119,6 +119,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     defer alloc.free(img);
     var sender = mcu.UpdateSender.init(img, apply) catch return fail("{s} is not a whole slot image", .{positional[1]});
 
+    // QNNT_JUNCTION among the rest: a node reached only through a junction is updated
+    // through it.
+    Q.configureFromEnvironment();
     if (key) |k| if (!Q.setClusterKey(k)) return fail("bad cluster key", .{});
     if (fed_port) |p| if (!Q.setFederationPort(p)) return fail("bad federation port", .{});
     if (!Q.run()) return fail("qnnt did not start", .{});

@@ -43,8 +43,7 @@ pub fn load(path: []const u8, warn_prefix: []const u8) LoadError!noise.KeyPair {
     const fd = std.c.open(pathz, .{ .ACCMODE = .RDONLY });
     if (fd < 0) return error.CannotRead;
     defer _ = std.c.close(fd);
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) == 0 and (st.mode & 0o077) != 0)
+    if (modeOf(fd, pathz)) |mode| if (mode & 0o077 != 0)
         std.debug.print("{s}: {s} can be read by others; it holds a secret key (chmod 600)\n", .{ warn_prefix, path });
     var buf: [1024]u8 = undefined;
     var n: usize = 0;
@@ -55,6 +54,18 @@ pub fn load(path: []const u8, warn_prefix: []const u8) LoadError!noise.KeyPair {
     }
     defer std.crypto.secureZero(u8, &buf);
     return parse(buf[0..n]) orelse error.Malformed;
+}
+
+/// The file's permission bits. std.c has no fstat for Linux, where statx is the call.
+fn modeOf(fd: std.c.fd_t, pathz: [*:0]const u8) ?u32 {
+    if (@import("builtin").os.tag == .linux) {
+        var sx: std.os.linux.Statx = undefined;
+        if (std.c.statx(std.c.AT.FDCWD, pathz, 0, .{ .MODE = true }, &sx) != 0) return null;
+        return sx.mode;
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return null;
+    return @intCast(st.mode);
 }
 
 pub const SaveError = error{ Exists, CannotWrite, WeakKey };

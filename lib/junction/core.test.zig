@@ -49,12 +49,19 @@ const Party = struct {
     got: std.ArrayList(Frame) = .empty,
     /// How far `next` has read into `got`.
     read: usize = 0,
+    /// What this party announces, and the largest record body the junction sent it.
+    max_frame: u32 = 1 << 20,
+    max_rec: usize = 0,
 
     var eph_counter: u8 = 0x40;
 
     /// The uplink's side of the handshake, as `qnnt-uplink` runs it. Refused: an error.
     fn open(core: *Core, key_id: []const u8, node: []const u8) !Party {
-        var p: Party = .{ .core = core, .id = try core.accept() };
+        return openWith(core, key_id, node, 1 << 20);
+    }
+
+    fn openWith(core: *Core, key_id: []const u8, node: []const u8, max_frame: u32) !Party {
+        var p: Party = .{ .core = core, .id = try core.accept(), .max_frame = max_frame };
         errdefer p.deinit();
         try p.handshake(secretOf(key_id), node);
         p.drain();
@@ -76,7 +83,7 @@ const Party = struct {
         try testing.expectEqualSlices(u8, &junction_pub, &hs.remoteStatic().?);
         var auth_buf: [128]u8 = undefined;
         var w: std.Io.Writer = .fixed(&auth_buf);
-        try (proto.Line{ .auth = .{ .node = node, .max_frame = 1 << 20 } }).format(&w);
+        try (proto.Line{ .auth = .{ .node = node, .max_frame = p.max_frame } }).format(&w);
         p.record(try hs.writeMessage(w.buffered(), &buf));
         p.transport = hs.split();
     }
@@ -106,6 +113,7 @@ const Party = struct {
         const r = (proto.decodeRecord(p.raw.items, proto.max_record) catch unreachable) orelse return null;
         p.rec.clearRetainingCapacity();
         p.rec.appendSlice(testing.allocator, r.body) catch unreachable;
+        p.max_rec = @max(p.max_rec, r.body.len);
         std.mem.copyForwards(u8, p.raw.items, p.raw.items[r.size..]);
         p.raw.shrinkRetainingCapacity(p.raw.items.len - r.size);
         return p.rec.items;
@@ -702,6 +710,10 @@ test "pings when idle, and a peer silent for three of them is dropped" {
     a.line(.ping);
     a.drain();
     try testing.expectEqual(@as(usize, 1), a.count(.pong));
+    // The pong carries the junction's clock: a microcontroller's time sample.
+    for (a.got.items) |f| if (f.line) |l| if (proto.Line.parse(l)) |pl| if (pl == .pong) {
+        try testing.expectEqual(core.now_us, pl.pong.time_us.?);
+    };
     core.now_us += core.opts.ping_interval_us;
     core.tick();
     a.drain();
@@ -795,4 +807,34 @@ test "a message larger than a record crosses in pieces, both ways, intact" {
         got = d;
     };
     try testing.expectEqualSlices(u8, blob, got.?);
+}
+
+test "a party with small buffers gets records no larger than one of its frames, and no message it cannot take" {
+    var core = try newCore(.{});
+    defer core.deinit();
+    var a = try Party.open(&core, "site-a", node_a);
+    defer a.deinit();
+    // A microcontroller: the protocol's smallest max_frame.
+    var b = try Party.openWith(&core, "site-b", node_b, proto.min_max_frame);
+    defer b.deinit();
+    a.line(.{ .@"pub" = .{ .ch = 1, .topic = "site-a/imu" } });
+    b.line(.{ .sub = .{ .ch = 1, .glob = "site-a/*" } });
+    a.drain();
+    b.drain();
+    const m = (try b.expectLine()).match;
+
+    const small: [100]u8 = @splat('s');
+    const big: [3000]u8 = @splat('b');
+    for (0..50) |_| a.data(1, &small);
+    a.data(1, &big);
+    a.data(1, &small);
+    b.drain();
+    // Fifty-one small messages arrive -- 5 KiB in all, so several records -- and no record
+    // is larger than one 1024-byte frame and its header, sealed.
+    try testing.expectEqual(@as(usize, 51), b.dataOn(m.ch));
+    try testing.expect(b.max_rec <= proto.min_max_frame + proto.header_len + noise.tag_len);
+    try testing.expect(b.max_rec > 1000);
+    // The 3000-byte one is skipped and counted, as a slow reader's would be.
+    try testing.expectEqual(@as(u64, 1), b.skippedOn(m.ch));
+    try testing.expectEqual(@as(u64, 1), core.stats.oversized);
 }

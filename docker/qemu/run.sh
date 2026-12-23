@@ -127,6 +127,51 @@ case "$scenario" in
     wait_for A "host/cmd: 100 received, 0 gaps" 30
     echo "PASS: $board runs a qnnt leaf over $stack: 300 frames out and 100 in, in order, signed time"
     ;;
+  junction)
+    # Phase 4 of proposals/junction.md: the leaf joins a junction instead of a gateway, and
+    # the checker reaches it only through the junction, as a node with QNNT_JUNCTION set.
+    # Keys are fixed test secrets, matching the firmware's build options (the header of
+    # docker/qemu.sh has the command): the junction's is 0x10 repeated, the leaf's 0x4d,
+    # the checker's 0x4e.
+    jct=/work/firmware/qnnt-junction
+    gw=/work/firmware/qnnt-gateway-check
+    [ -x "$jct" ] && [ -x "$gw" ] || fail "no junction or gateway: zig build qemu-gateway first"
+    keys=$(mktemp -d)
+    printf '%s\n' "$(printf '10%.0s' $(seq 32))" > "$keys/junction.id"
+    printf '%s\n' "$(printf '4e%.0s' $(seq 32))" > "$keys/host.id"
+    chmod 600 "$keys"/*.id
+    cat > "$keys/keys" <<KEYS
+mcu   f24a1450d7f84eb6112dfc800c8ee33dd74139f6b66ef2b5f03d2cd7de76f93b  mcu/*   host/*
+host  1a61189b2818f9111a3280b9cee17fe2edc11271f54c1187e80ddefae590df7d  host/*  mcu/*
+KEYS
+    "$jct" --identity "$keys/junction.id" --keys "$keys/keys" --port 2224 --bind 0.0.0.0 --status 5 > "$out/junction.log" 2>&1 &
+    pids+=($!)
+    tail -n +1 -f "$out/junction.log" 2>/dev/null | awk '{ print "[jct] " $0; fflush() }' &
+    pids+=($!)
+    sleep 0.5
+    # The checker: no federation peer, its own registry, the junction its only way out.
+    QNNT_REGISTRY_PORT=2322 QNNT_JUNCTION=127.0.0.1:2224 \
+      QNNT_JUNCTION_KEY=781faab908430150daccdd6f9d6c5086e34f73a93ebbaa271765e5036edfc519 \
+      QNNT_JUNCTION_IDENTITY="$keys/host.id" "$gw" 300 90 > "$out/gateway.log" 2>&1 &
+    gw_pid=$!
+    tail -n +1 -f "$out/gateway.log" 2>/dev/null | awk '{ print "[host] " $0; fflush() }' &
+    pids+=($!)
+    dnsmasq --interface=br0 --bind-interfaces --port=0 --no-daemon --log-dhcp \
+      --dhcp-range=192.168.77.10,192.168.77.50,255.255.255.0,2m \
+      --dhcp-host=52:54:00:12:34:02,192.168.77.2 \
+      --dhcp-option=option:router,192.168.77.1 > "$out/dnsmasq.log" 2>&1 &
+    pids+=($!)
+    boot A "$board" "/work/firmware/${board//-/_}-leaf-junction" 52:54:00:12:34:02 tap0
+    wait_for A "dhcp: bound 192.168.77.2" 20
+    wait_for A "junction 192.168.77.1:2224" 15
+    wait_for A "event gateway_up" 30
+    wait_for A "time synced" 30
+    grep -q "gateway proved true" "$out/uart-A.log" || fail "the junction's key was not proven"
+    wait "$gw_pid" || fail "the host did not receive 300 mcu/imu frames in order through the junction"
+    wait_for A "host/cmd: 100 received, 0 gaps" 30
+    grep -q "mcu: connected" "$out/junction.log" || fail "the junction did not log the leaf by its key's name"
+    echo "PASS: $board joins a junction over $stack: Noise handshake, 300 frames out and 100 in, in order, time from the junction"
+    ;;
   dhcp-renew)
     # The lease is two minutes, dnsmasq's shortest, so T1 comes at one minute: the firmware
     # must renew by unicast and be acknowledged again, keeping its address.

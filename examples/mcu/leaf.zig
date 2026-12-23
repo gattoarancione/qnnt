@@ -5,6 +5,10 @@
 //! Everything worth knowing goes to the UART, which docker/qemu/run.sh reads.
 //!
 //!     zig build firmware -Dapp=leaf && zig build qemu-gateway && docker/qemu.sh leaf
+//!
+//! Built with `-Djunction=host:port -Djunction-key=<hex> -Djunction-secret=<hex>` it joins
+//! that junction instead (proposals/junction.md, phase 4), with the same topics:
+//! `docker/qemu.sh junction` builds and checks it.
 
 const std = @import("std");
 const board = @import("board");
@@ -22,7 +26,8 @@ const cluster_key = "qemu-federation-key";
 
 const Net = qnnet.Stack(.{});
 const Tcp = qnnet.Tcp(.{ .connections = 8, .tx_bytes = 4096 }, Net);
-const Node = mcu.Node(.{ .max_frame_bytes = 256, .ring_bytes = 4096, .max_subscribers_per_topic = 2 });
+const junction = mcu.junctionOptions(app_config.junction, app_config.junction_key, app_config.junction_secret);
+const Node = mcu.Node(.{ .max_frame_bytes = 256, .ring_bytes = 4096, .max_subscribers_per_topic = 2, .junction = junction != null });
 const Dhcp = qnnet.Dhcp(.{ .retry_us = 1_000_000 }, Net);
 
 var net: Net = undefined;
@@ -49,6 +54,15 @@ fn onCmd(_: ?*anyopaque, _: []const u8, msg: []const u8) void {
     last_cmd = n;
     cmds += 1;
     if (cmds % 50 == 0) board.uart.print("host/cmd: {d} received, {d} gaps\r\n", .{ cmds, cmd_gaps });
+}
+
+/// The handshake's ephemeral keys. The QEMU model has no TRNG, so this is ChaCha20 keyed
+/// from what differs between boots -- the MAC, the boot time, the node id -- which is
+/// unpredictable enough for a test and nothing more. A real board feeds its hardware
+/// generator here, as update_leaf does on the Teensy.
+var csprng: std.Random.ChaCha = undefined;
+fn random(out: []u8) void {
+    csprng.fill(out);
 }
 
 fn onEvent(_: ?*anyopaque, event: mcu.Event, topic: []const u8) void {
@@ -90,19 +104,29 @@ pub fn appMain() noreturn {
     const a = net.ip;
     board.uart.print("{s}: bound {d}.{d}.{d}.{d}, router {d}.{d}.{d}.{d}\r\n", .{ if (dhcp.bound()) "dhcp" else "static", a[0], a[1], a[2], a[3], net.gateway[0], net.gateway[1], net.gateway[2], net.gateway[3] });
 
+    var seed_bytes: [32]u8 = @splat(0);
+    std.mem.writeInt(u64, seed_bytes[0..8], seed, .little);
+    std.mem.writeInt(u64, seed_bytes[8..16], board.nowUs(), .little);
+    @memcpy(seed_bytes[16..32], &board.uniqueId());
+    csprng = .init(seed_bytes);
     node.init(.{
         .node_id = board.uniqueId(),
         .gateway_host = gateway,
         .cluster_key = cluster_key,
         .now_us = board.nowUs,
+        .random = random,
         .require_gateway_proof = true,
         .on_event = onEvent,
+        .junction = junction,
     }, port.transport()) catch @panic("node options");
     tcp.attach(qnnet.tcp.eventsFor(&node));
 
     const imu = node.publisher("mcu/imu", .latest) catch @panic("publisher");
     node.subscribe("host/cmd", .text, onCmd, null) catch @panic("subscribe");
-    board.uart.print("qnnet up, node started; gateway {s}:2223\r\n", .{gateway});
+    if (junction) |j|
+        board.uart.print("qnnet up, node started; junction {s}:{d}\r\n", .{ j.host, j.port })
+    else
+        board.uart.print("qnnet up, node started; gateway {s}:2223\r\n", .{gateway});
 
     var frame_mem: [256]u8 = undefined;
     var scratch: [512]u8 = undefined;

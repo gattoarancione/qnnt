@@ -1,8 +1,9 @@
 # The junction: a public concentrator for a qnnt federation
 
-Design proposal, 2026-12-19. Status: phases 1 to 3 built (2026-12-23), but for the run
-through NAT with the junction on the i.MX8M Plus, which waits for the board; see "Phase 1
-as built", "Phase 2 as built" and "Phase 3 as built".
+Design proposal, 2026-12-19. Status: phases 1 to 4 built (2026-12-23). Two runs wait for
+hardware: the one through NAT with the junction on the i.MX8M Plus, and phase 4 on the
+Teensy itself, which was not connected. Phase 4 ran on the emulated Cortex-M and on the
+Teensy's firmware simulated on the Mac. See the "as built" sections.
 
 ## Summary
 
@@ -640,3 +641,96 @@ name relays it, and the others see it in the directory.
 **Not done.** The C and Python bindings get the node uplink through the environment only;
 there is no call to configure it in code outside Zig (`Qnnt.setJunction`). Nothing is
 retransmitted across a reconnect, as before.
+
+## Phase 4 as built
+
+Built 2026-12-23. A microcontroller node can join a junction instead of a gateway: one
+encrypted TCP connection out, carrying every topic it publishes or subscribes to.
+
+**In the core** (`lib/mcu`), with no allocation, no threads and no OS:
+
+- `junction_link.zig` is the byte level. It runs the Noise_XX initiator, reassembles and
+  opens records, splits frames, and seals each outgoing frame into a record of its own.
+  Its buffers are sized at compile time from the largest frame, at least the protocol's
+  1024 bytes: one record in, two frames of stream, two records out. About 6 KiB at that
+  floor.
+- `node.zig` drives it when built with `Config.junction` and given `Options.junction`. The
+  two ways onto the bus are exclusive.
+  - Each publisher is declared (`pub`). While the junction says `want`, its messages
+    leave whole from the publisher's ring, through a reader of the ring that only ever
+    stands on a message boundary. Under `latest` that reader is skipped forward like any
+    slow subscriber; under `strict` a full ring refuses the publish.
+  - Each subscription is declared (`sub`). Its matched topic's data frames go through the
+    subscription's parser, so a text topic arrives line by line exactly as over a direct
+    connection.
+  - `subscriberCount` counts a wanting junction as one subscriber, so an application that
+    publishes only when someone listens does so.
+  - `gatewayUp` and `gatewayProved` mean joined, with the junction's key proven by the
+    handshake. The update service's health check, which asks for both and a set clock,
+    therefore works unchanged.
+- `Options.random` is required in this mode: the ephemeral keys must be unpredictable, or
+  a listener can open the whole session.
+
+**Time.** `jct-ok` already carried the junction's clock. `pong` now carries it too
+(`pong time=<µs>`), so the node pings once per sync interval, 5 s, and feeds each round
+trip to the same clock filter federation fed. The junction answers a ping with its time.
+Other parties ignore the field.
+
+**The junction, for small parties.** Two changes, both in `core.zig`:
+
+- It cuts a party's records at that party's `max_frame` plus a frame header, not 64 KiB,
+  so a device can hold any record it is sent.
+- A message larger than a party's `max_frame` is skipped and counted (`skipped` on the
+  wire, `oversized` in the stats). Sent, it would have ended the connection at the far end.
+
+**Firmware.** `leaf` and `update_leaf` take
+`-Djunction=host:port -Djunction-key=<hex> -Djunction-secret=<hex>` and are then installed
+as `…-leaf-junction`. The secret is compiled into the image, and a slot image is signed,
+not encrypted: fine for a bench, not for a fleet, which needs the key generated on the
+device and kept in its flash. On the Teensy (`update_leaf`, ReleaseSmall), junction mode
+adds 23.0 KB of code (X25519, ChaChaPoly, BLAKE2s), 1.2 KB of data and 10.7 KB of RAM.
+The handshake's cost on the Cortex-M7 is not measured yet; the board was not connected.
+
+**`qnnt-flash`** reads the environment now, so with `QNNT_JUNCTION` set it updates a board
+reached only through a junction. `qnnt-update-node`, the Teensy's update firmware on the
+Mac with a file for its flash, takes `--junction`, `--junction-key` and `--identity`.
+
+**Tests.**
+
+- **Unit** (`lib/mcu/junction.test.zig`): two MCU nodes in junction mode, each with a
+  transport wired to a real junction core in the same test. Nothing is mocked above the
+  transport. Covered:
+  - the handshake, time from `jct-ok`, declarations, and data both ways, through a
+    transport that takes 50 bytes a call;
+  - a time sample from a pong;
+  - the link dropping, and coming back by itself with data resuming;
+  - a junction proving another key, refused before the node sends its identity;
+  - an unknown key getting silence and a backoff;
+  - a slow link skipping whole messages, never tearing one.
+- **Junction core:** a party announcing 1024 bytes gets no record larger than one of its
+  frames, and a 3000-byte message is skipped and counted. A pong carries the time.
+- **QEMU** (`docker/qemu.sh junction`): the leaf on the emulated Cortex-M4 (mps2-an386),
+  on qnnet and DHCP, joins a Linux `qnnt-junction` with the handshake. The checker reaches
+  it only as a node with `QNNT_JUNCTION` set, on its own registry. 300 frames go out and
+  100 come in, in order. Time is set from the junction (bound 4.7 ms), and the junction
+  logs the leaf by its key's name. The gateway `leaf` scenario still passes.
+- **Live update** (`examples/junction/mcu_check.py`): `qnnt-update-node` alone behind a
+  junction. `qnnt-flash`, with `QNNT_JUNCTION` and its own key, writes a 48 KiB v2 through
+  the junction. The board reboots into it on trial and confirms itself once healthy, all
+  in 5.1 s. An image signed with another key is refused, the refusal comes back through
+  the junction, and the board stays on v2. 7 checks.
+- **Mutations** that each fail a test:
+  - records not capped per party;
+  - oversized messages sent anyway;
+  - the junction not counted as a subscriber;
+  - any junction key accepted;
+  - `jct-ok`'s time ignored;
+  - a newly wanted publisher's reader not started at the ring's head.
+- **Linux build:** it found that `identity.zig`'s permission check used `std.c.fstat`,
+  which Zig's std does not declare for Linux. It now uses `statx` there. It had never been
+  built for Linux before, since only the tools load identity files.
+
+**Not done.** The run on the Teensy, the C ABI (`qnnt_mcu.h` has no junction options
+yet), request/reply on the MCU (the core has none either way), and on-device key
+generation.
+

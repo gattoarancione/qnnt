@@ -39,6 +39,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     const want: u32 = if (args.next()) |a| std.fmt.parseInt(u32, a, 10) catch 300 else 300;
     const seconds: u64 = if (args.next()) |a| std.fmt.parseInt(u64, a, 10) catch 60 else 60;
 
+    // QNNT_JUNCTION and its two companions, in the junction scenario: the leaf is then
+    // reached through the junction, and this node's uplink relays it here.
+    Q.configureFromEnvironment();
     if (!Q.setClusterKey("qemu-federation-key") or !Q.setFederationPort(2223)) return 2;
     if (!Q.run()) return 2;
     defer Q.deinit();

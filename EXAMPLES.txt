@@ -2805,5 +2805,21 @@ The junction reads what it carries: it is trusted with the payloads, as a broker
 An observer of the wire learns that a site talks to it, when and how much, but not which
 site, which topics or what they carry. Nothing is retransmitted across a reconnect: what is
 published while a link is down is gone, as it would be for a subscriber that restarted. An
-uplink on the microcontroller, and transmit/receive through the junction, are its later
-phases.
+Transmit/receive through the junction is its later phase.
+
+A MICROCONTROLLER ON ITS OWN
+
+The microcontroller core joins a junction the same way, built for it:
+
+    zig build firmware -Dboard=teensy41 -Dapp=update_leaf -Dslot ... \
+        -Djunction=j.example.org:2224 -Djunction-key=781faab9… -Djunction-secret=<its secret>
+    QNNT_JUNCTION=j.example.org:2224 QNNT_JUNCTION_KEY=781faab9… \
+        QNNT_JUNCTION_IDENTITY=bench.id qnnt-flash teensy41 v2.slot
+
+The board's secret is the last line of a `qnnt-uplink keygen` file; its public key goes in
+the junction's key file like any other. The secret is compiled into the image, so this is
+for a bench. On a board, junction mode costs about 23 KB of code and 11 KB of RAM, and the
+junction never sends it a record or a message larger than the frame size it announced.
+
+    docker/qemu.sh junction               # the leaf on an emulated Cortex-M, through a junction
+    python3 examples/junction/mcu_check.py    # a live update through one, on this machine

@@ -8,6 +8,10 @@
 //!         --version 2 --key sign.key -o v2.slot
 //!     qnnt-flash teensy41 v2.slot --key qemu-federation-key --federation-port 2223
 //!
+//! With `-Djunction=host:port -Djunction-key=<hex> -Djunction-secret=<hex>` it joins that
+//! junction instead of a gateway (proposals/junction.md, phase 4), and is updated through
+//! it: `qnnt-flash` then runs with QNNT_JUNCTION set rather than --key.
+//!
 //! `-Dmisbehave=hang` builds a firmware that stops feeding the watchdog five seconds after
 //! boot, and `-Dmisbehave=no-confirm` one that never confirms: both for seeing a rollback.
 
@@ -25,7 +29,20 @@ comptime {
 
 const Net = qnnet.Stack(.{});
 const Tcp = qnnet.Tcp(.{ .connections = 8, .tx_bytes = 4096 }, Net);
-const Node = mcu.Node(.{ .max_frame_bytes = 2048, .ring_bytes = 8192, .max_publishers = 2, .max_subscriptions = 1 });
+const junction = mcu.junctionOptions(app_config.junction, app_config.junction_key, app_config.junction_secret);
+const Node = mcu.Node(.{ .max_frame_bytes = 2048, .ring_bytes = 8192, .max_publishers = 2, .max_subscriptions = 1, .junction = junction != null });
+
+/// The handshake's ephemeral keys, from the TRNG.
+fn random(out: []u8) void {
+    var rest = out;
+    while (rest.len != 0) {
+        var w: [8]u8 = undefined;
+        std.mem.writeInt(u64, &w, board.random64(), .little);
+        const n = @min(rest.len, 8);
+        @memcpy(rest[0..n], w[0..n]);
+        rest = rest[n..];
+    }
+}
 const Dhcp = qnnet.Dhcp(.{ .retry_us = 1_000_000 }, Net);
 const Updater = update.Updater(32); // 8 KiB staged: qnnt-flash's window
 const Service = mcu.UpdateService(Node, Updater);
@@ -138,15 +155,20 @@ pub fn appMain() noreturn {
         board.idle();
     }
     const a = net.ip;
-    board.uart.print("{s} {d}.{d}.{d}.{d}; gateway {s}:2223\r\n", .{ if (dhcp.bound()) "dhcp" else "static", a[0], a[1], a[2], a[3], app_config.gateway });
+    if (junction) |j|
+        board.uart.print("{s} {d}.{d}.{d}.{d}; junction {s}:{d}\r\n", .{ if (dhcp.bound()) "dhcp" else "static", a[0], a[1], a[2], a[3], j.host, j.port })
+    else
+        board.uart.print("{s} {d}.{d}.{d}.{d}; gateway {s}:2223\r\n", .{ if (dhcp.bound()) "dhcp" else "static", a[0], a[1], a[2], a[3], app_config.gateway });
 
     node.init(.{
         .node_id = board.uniqueId(),
         .gateway_host = app_config.gateway,
         .cluster_key = app_config.cluster_key,
         .now_us = board.nowUs,
+        .random = random,
         .require_gateway_proof = true,
         .on_event = onEvent,
+        .junction = junction,
     }, port.transport()) catch @panic("node options");
     tcp.attach(qnnet.tcp.eventsFor(&node));
 

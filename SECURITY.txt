@@ -205,6 +205,9 @@ vectors) followed by encrypted, authenticated records:
     QNNT_JUNCTION_IDENTITY). Its identity file is its key: anyone who can read it is that
     node to the junction, so it is written mode 0600 and a looser mode is warned about.
     Processes sharing one identity are one party to the junction's rules.
+  * A microcontroller joins with its secret compiled into its firmware
+    (-Djunction-secret). A slot image is signed, not encrypted, so anyone with the image has
+    the key: for a bench, until keys are made and kept on the device.
 
 What it does not hide: that a site talks to the junction, when, and how much. The junction
 itself reads every payload it carries -- it is trusted, as a broker would be. Direct

@@ -814,7 +814,7 @@ fn handleLine(cfg: *const Config, line: proto.Line) void {
         .end => |e| if (forwarded.get(e.ch)) |f| {
             f.ended = true;
         },
-        .ping => _ = sendLine(.pong),
+        .ping => _ = sendLine(.{ .pong = .{} }),
         .pong => if (link.sync_ping_sent) link.synced.store(true, .monotonic),
         else => {},
     }

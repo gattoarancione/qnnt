@@ -218,7 +218,7 @@ pub const Core = struct {
     rr_first: usize = 0,
 
     /// Counters, for the status line and the tests.
-    stats: struct { messages_in: u64 = 0, messages_out: u64 = 0, skipped: u64 = 0, slow_closes: u64 = 0, denied: u64 = 0, auth_failures: u64 = 0 } = .{},
+    stats: struct { messages_in: u64 = 0, messages_out: u64 = 0, skipped: u64 = 0, slow_closes: u64 = 0, denied: u64 = 0, auth_failures: u64 = 0, oversized: u64 = 0 } = .{},
 
     /// Takes ownership of `table`. `rng` must be a CSPRNG: it makes every handshake's
     /// ephemeral key.
@@ -365,7 +365,9 @@ pub const Core = struct {
         if (c.state != .ready) return;
         var plain = c.out.items[c.out_start..];
         while (plain.len != 0) {
-            const n = @min(plain.len, proto.max_record_plain);
+            // No record larger than one of this party's frames: a party with small buffers
+            // (a microcontroller) must be able to hold a whole record to open it.
+            const n = @min(plain.len, recordPlainFor(c.max_frame));
             const at = c.wire.items.len;
             c.wire.resize(core.gpa, at + proto.record_header + n + noise.tag_len) catch {
                 c.dead = true;
@@ -380,6 +382,10 @@ pub const Core = struct {
         }
         c.out.clearRetainingCapacity();
         c.out_start = 0;
+    }
+
+    fn recordPlainFor(max_frame: u32) usize {
+        return @min(proto.max_record_plain, @as(usize, max_frame) + proto.header_len);
     }
 
     /// Whether the I/O side should close `id` now (and then call `disconnected`).
@@ -598,7 +604,7 @@ pub const Core = struct {
                 core.updateWant(cur.topic);
             },
             .close => |cl| core.closeFromUplink(c, cl.ch, cl.reason),
-            .ping => core.sendLine(c, .pong),
+            .ping => core.sendLine(c, .{ .pong = .{ .time_us = core.now_us } }),
             .pong => {},
             else => core.log("{s}: '{t}' is the junction's line, not an uplink's; ignored", .{ c.keyId(), line }),
         }
@@ -657,7 +663,17 @@ pub const Core = struct {
                 const t = cur.topic;
                 if (cur.next_seq < t.oldestSeq()) cur.next_seq = t.oldestSeq();
                 while (cur.next_seq < t.next_seq and c.outLen() < core.opts.out_high_water) {
-                    core.sendData(c, cur.ch, t.get(cur.next_seq).?);
+                    const msg = t.get(cur.next_seq).?;
+                    if (msg.len > c.max_frame) {
+                        // More than this party said it can take (a microcontroller's
+                        // buffers): skipped and counted, as a slow reader's would be. Sent,
+                        // it would end the connection at the far end.
+                        cur.next_seq += 1;
+                        cur.skipped += 1;
+                        core.stats.oversized += 1;
+                        continue;
+                    }
+                    core.sendData(c, cur.ch, msg);
                     cur.next_seq += 1;
                     core.stats.messages_out += 1;
                     pass_wrote = true;
