@@ -1,6 +1,7 @@
 # The junction: a public concentrator for a qnnt federation
 
-Design proposal, 2026-12-19. Status: draft for review; nothing here is implemented.
+Design proposal, 2026-12-19. Status: phase 1 built (2026-12-23), but for the run through
+NAT with the junction on the i.MX8M Plus, which waits for the board; see "Phase 1 as built".
 
 ## Summary
 
@@ -367,3 +368,101 @@ and it's the main open design question.
    should the junction tell them so and step out of the data path, saving its bandwidth?
    That's the NAT traversal declared a non-goal above, and the first thing users will ask for.
 6. **Junction to junction:** a full mesh, a tree, or gossip like federation?
+
+## Phase 1 as built
+
+Built 2026-12-23: `lib/proto/junction.zig` (the wire), `lib/junction/` (the sans-I/O core,
+the key file), `tools/qnnt_junction.zig` (a poll loop around the core) and
+`tools/qnnt_uplink.zig`. The library itself is unchanged but for exporting them.
+
+**The wire.** Every frame is `u32 length · u8 type · u32 channel · payload`, as proposed.
+Type 1 is a line and goes only on channel 0; type 2 is data and never on channel 0;
+an unknown type is skipped, so later phases can add some. Channels the junction opens
+(match, call) have bit 31 set, the uplink's have it clear, so neither can collide with the
+other's. Before authentication frames are capped at 1024 bytes, so an unauthenticated
+peer cannot make the junction buffer a megabyte.
+
+**The handshake differs from the proposal** in two ways, both for safety:
+
+```
+J: jct-hello 1 nonce=<nonce_J>
+U: jct-auth node=<id> key=<key-id> mac=<HMAC(K, "qnnt-jct-auth-v1"‖nonce_J‖id)> nonce=<nonce_U> max_frame=<n>
+J: jct-ok mac=<HMAC(K, "qnnt-jct-ok-v1"‖nonce_J‖nonce_U‖id)> max_frame=<n> time=<µs>
+```
+
+The two MACs carry different domain labels, so neither can be replayed as the other, and
+the junction's binds both nonces, so a recorded `jct-ok` proves nothing in another session.
+MACs are compared in constant time. A wrong key gets no reason and is closed after a second.
+
+**Lines as built**, beyond the proposal's table:
+
+| Line | From | Meaning |
+|---|---|---|
+| `sub <ch> <glob> lazy=1` | U | As `sub`, but nothing is sent until the uplink says `want <match-ch>` |
+| `serve <ch> <procedure> share=1` | U | Identical requests in flight may share one call of this procedure |
+| `req <ch> <target> mode=first\|gather timeout=<ms>` | U | A request; its payload is the next data frame on `<ch>` |
+| `procs <ch> <glob>` | U | Tell me what is served elsewhere that matches |
+| `match <sub-ch> <ch> <topic> framing=…` | J | A topic matching subscription `<sub-ch>`; its messages come on `<ch>` |
+| `offer <ch> <procedure>` / `withdraw …` | J | A procedure matching `procs <ch>` is served, or no longer is |
+| `call <serve-ch> <call-ch>` | J | A request for that procedure; payload on `<call-ch>`, the reply goes back on it |
+| `from <ch> <node> <procedure>` | J | The next data frame on request `<ch>` is that responder's reply |
+| `end <ch> <answered>/<asked>` | J | The request is over |
+
+Data frames carry no topic, so a glob subscription gets one `match` and one channel per
+topic it matches. `want`/`quiet` also go from a lazy subscriber to the junction, per match
+channel, and the junction folds them into the publisher's `want`. `procs`, `offer` and
+`withdraw` are new: without them an uplink cannot learn which remote procedures to serve
+locally. A responder refuses with `close <call-ch> refused`.
+
+**No loops.** The junction never matches a party with its own topics, never offers it its
+own procedures and never calls it for its own requests; a gather over a glob that covers a
+party's own procedures asks only the others. The uplink never exports what it republished.
+
+**Rings and slow readers** as proposed: each topic is copied once into a ring bounded by
+`--ring-bytes` and `--ring-messages`, trimmed to the slowest active cursor. Under `latest`,
+a cursor the ring is about to overrun skips to now, and its subscriber is told `skipped`;
+under `strict`, it is closed with `close <ch> slow` and matched again from now, so the
+uplink sees the gap. Mutations removing either rule, the self-loop rules or the MAC check
+each fail a test.
+
+**The uplink** departs from the proposal in what it learns from the site:
+
+- Imports are explicit: `--import <glob>` is a lazy `sub` and a `procs` for that glob. The
+  registry knows which topics have subscribers, not which globs local subscribers would
+  like, so "the site's glob interest" was not available on the public API. A remote topic
+  is republished locally once matched, and the uplink says `want` only while it has local
+  subscribers (`subscriberCount`).
+- Exports are what the directory lists and `--export` matches (all of it by default),
+  rescanned each second. A topic is subscribed to locally only while the junction says
+  `want`. A topic's kind comes from `rpc-find`/`sub`.
+- The directory does not record framing, so topics are TOLD unless `--lines` matches them,
+  and `latest` unless `--strict` matches them; `--share` marks procedures shareable.
+- One writer thread drains a 4 MiB queue: a `latest` topic's messages are dropped, and
+  counted, when the link cannot keep up; a `strict` one waits.
+- It reconnects after 1 s, doubling to 30 s, and redeclares everything.
+- The junction port and keys come from `--junction`, `--key-id`, `--key`/`--key-file` or
+  `QNNT_JUNCTION`, `QNNT_JUNCTION_KEY_ID`, `QNNT_JUNCTION_KEY`.
+
+**Messages lost on a restart.** Nothing is retransmitted across a reconnect: what was
+published while a link was down, or before the uplink's next directory scan noticed a
+restarted publisher (up to a second), does not arrive. What arrives is in order and never
+twice. That is the pub/sub contract, and the end-to-end check holds it to that.
+
+**Confidentiality.** None in phase 1: lines and data cross in clear, authenticated but not
+encrypted. Run the junction behind a TLS terminator or a WireGuard endpoint on an open
+network (SECURITY.txt).
+
+**Tests.**
+
+- The core alone (`lib/junction/core.test.zig`, 13 tests): fan-out, globs, no self-match,
+  want/quiet with lazy subscriptions, latest skip counts, strict closes, conflicts,
+  gather/first/timeouts, shared calls and latecomers, every verb denied, narrowing, reload,
+  pings, procs, connections dropping mid-call. The wire has its own tests and a PRNG fuzz
+  of 20 000 frames and lines.
+- `examples/junction/check.py`, on one host: two sites on separate registries with
+  federation off, joined only through a junction. TOLD and text topics cross, procedures
+  are called both ways through the local API, a raw client checks gather, sharing and the
+  rules, and junction, both uplinks and the publisher are restarted in turn, each followed
+  by delivery resuming within two seconds; 18 checks.
+- Not run: the NAT run with the junction on the i.MX8M Plus, which waits for the board.
+

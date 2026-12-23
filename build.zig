@@ -1418,6 +1418,9 @@ pub fn build(b: *Build) void {
         .{ .name = "qnnt-cat", .src = "src/cat.zig", .step = "cat" },
         // And one measures it: rates, sizes, bandwidth and misses per topic.
         .{ .name = "qnnt-perf", .src = "src/perf.zig", .step = "perf" },
+        // The junction (proposals/junction.md), and the site bridge that dials it.
+        .{ .name = "qnnt-junction", .src = "tools/qnnt_junction.zig", .step = "junction" },
+        .{ .name = "qnnt-uplink", .src = "tools/qnnt_uplink.zig", .step = "uplink" },
     };
 
 

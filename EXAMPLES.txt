@@ -2682,3 +2682,90 @@ be reported, two ends blocked on each other is the worst.
 
 Older peers federate fine: the kind is a field appended to `fed-entry`, and a build that
 predates it reads the six fields it knows and ignores the rest.
+
+
+--------------------------------------------------------------------------------
+ 24. Sites that cannot reach each other: the junction
+--------------------------------------------------------------------------------
+
+Federation needs every site to reach the others. Behind NAT, on a cellular link or behind a
+firewall that admits nothing inbound, a site can only dial out. The junction is the one node
+they all dial: it sits at a public address on port 2224, and replicates what each site
+offers to the others that are allowed to have it (proposals/junction.md).
+
+    qnnt-junction   the public node: a key file, a port, nothing else to configure
+    qnnt-uplink     on each site: an ordinary qnnt node that joins the site's
+                    federation to the junction
+
+On the public host:
+
+    qnnt-junction --keys junction.keys
+
+The key file gives each site, or each node, its own key and what it may do:
+
+    # id     key (hex, 16+ bytes)              publish   subscribe       serve     request
+    site-a   a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0  site-a/*  *               site-a/*  *
+    site-b   b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0  site-b/*  *               site-b/*  *
+    dash     d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0  -         site-a/counter  -         */status
+
+Fields are comma-separated globs, `-` for nothing; two more columns, transmit and receive,
+are read and kept for phase 5. SIGHUP rereads the file, and what a change no longer allows
+is closed.
+
+On each site:
+
+    qnnt-uplink --junction j.example.org:2224 --key-id site-a --key-file a.key \
+                --import 'site-b/*' --export 'site-a/*' --lines 'site-a/log'
+
+Applications on the site change nothing. A topic from site B appears in site A's directory
+as an ordinary publisher, and a procedure site B serves is an ordinary responder; qnnt-ls
+shows both, qnnt-cat reads them.
+
+WHAT CROSSES, AND WHEN
+
+Nothing, until someone wants it. An exported topic is declared to the junction, and the
+uplink subscribes to it locally only when the junction says a subscriber somewhere matches.
+An imported topic is republished at once, but the uplink asks for its messages only while
+the republished topic has local subscribers. A site publishing forty topics, of which one is
+watched elsewhere, sends one.
+
+Framing is not in the directory, so the uplink assumes TOLD unless --lines matches the topic.
+
+SLOW LINKS
+
+The junction keeps one ring per topic, and the slowest reader never holds up the publisher
+or the others. A `latest` topic (the default) skips the slow reader to now and tells it how
+many it missed; a `strict` one (--strict) closes the slow reader's subscription, says so,
+and starts it again from now. The uplink's own queue to the junction drops `latest`
+messages when the link cannot keep up, and says how many.
+
+REQUESTS
+
+A request for a name goes to one responder (`first`), round robin. A request for a glob,
+`*/status`, goes to every responder that matches, in every site (`gather`), and every reply
+comes back with who sent it and, at the end, how many answered of how many asked. The local
+API only makes `first` requests; gather is for clients speaking the uplink protocol, as the
+harness does.
+
+A procedure marked --share may answer identical requests in flight with one call: five
+dashboards asking the same question at once cost the responder one call.
+
+TRY IT
+
+    zig build
+    python3 examples/junction/check.py
+
+Two sites on one machine, on separate registry ports with federation off, so the junction
+is their only way to each other. It checks interest, pub/sub both framings, requests both
+ways through the local API, gather, sharing and the rules through a raw protocol client,
+and then restarts the junction, each uplink and the publisher in turn: delivery resumes
+within two seconds of each, never twice, never out of order. About a minute.
+
+WHAT IT DOES NOT DO YET
+
+It does not encrypt. Every party authenticates with its own key, and each side proves it
+holds the key, but lines and messages cross in clear: on an open network put the junction
+behind TLS termination or a WireGuard endpoint (SECURITY.txt §6). Nothing is retransmitted
+across a reconnect: what is published while a link is down is gone, as it would be for a
+subscriber that restarted. Encryption, an uplink inside the library, one on the
+microcontroller, and transmit/receive through the junction are its later phases.

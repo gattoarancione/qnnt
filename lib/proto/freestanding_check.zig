@@ -43,3 +43,12 @@ export fn qnnt_proto_check_stream(line: [*]const u8, len: usize, header: *const 
     const answer = (proto.stream.Answer{ .welcome = .{ .delivery = hello.delivery } }).format(&buf);
     return h.seq + answer.len;
 }
+
+export fn qnnt_proto_check_junction(bytes: [*]const u8, len: usize, out: *[256]u8) usize {
+    const frame = (proto.junction.decode(bytes[0..len], proto.junction.preauth_max_frame) catch return 0) orelse return 0;
+    if (frame.type != .line) return 0;
+    const line = proto.junction.Line.parse(frame.payload) orelse return 0;
+    const mac = proto.junction.authMac("a key of sixteen", @splat(0), "node");
+    const again = proto.junction.encodeLine(out, line) orelse return 0;
+    return again.len + mac[0];
+}

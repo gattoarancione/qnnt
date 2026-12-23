@@ -138,6 +138,7 @@ zig build cat -- test/topic-a   # read it
 - **Receive/transmit** — `addReceiver` + `openTransmitter` (C, Qt and Python too; `qnnt-ls --rx`, `qnnt-cat --transmit`/`--receive`, `qnnt-perf --transmit`): many transmitters push TOLD frames to one receiver, paced by the credit it grants, served in turn; or `exclusive`: one holder at a time, higher priority takes over, and silence past a lease raises `lease_expired`; `keep_last` receivers never make a transmitter wait and get the newest values, with skips counted on both sides
 - **Events**: subscriber connected/disconnected, publisher connected/disconnected/stale/resumed, transmitter and receiver attached/detached
 - **Federation** across hosts, any topology, with observed-address substitution
+- **Junction** (`qnnt-junction`, `qnnt-uplink`): sites that cannot reach each other — behind NAT, on cellular, behind a firewall — each dial one public node, which replicates topics and requests between them under per-site keys and access rules; `gather` over a glob of procedures, identical requests answered by one call, slow readers dropped by policy rather than holding anyone up (proposals/junction.md)
 - **Registry failover** with a warm directory mirror
 - **Forwardable publisher ports** (`QNNT_PUBLISHER_PORTS`) for firewall and WireGuard setups
 - Realtime options on Linux: `SCHED_FIFO` priority, `mlockall`
@@ -233,6 +234,10 @@ seq 10 | qnnt-cat --transmit arm/rx         # push to one, a TOLD string per lin
 qnnt-perf --transmit arm/rx   # throughput, and how long credit kept it waiting
 
 qnnt-ls 'test/*' | xargs qnnt-cat --text     # they compose
+
+qnnt-junction --keys junction.keys            # on a public host, port 2224
+qnnt-uplink --junction j.example.org:2224 --key-id site-a --key-file a.key \
+            --import 'site-b/*' --export 'site-a/*'   # on each site
 ```
 
 Data goes to stdout and notices to stderr, so a redirect carries only payload.
@@ -319,6 +324,7 @@ inside of a tunnel, or a segment you already trust — `SECURITY.txt`.
 | `examples/zed/` | A depth camera: shared memory, a bridge, a QML viewer |
 | `examples/lidar/` | Two LiDAR protocols behind one topic shape |
 | `examples/federation/` | Every topology, on loopback, with receivers and a cross-site takeover |
+| `examples/junction/` | Two sites joined only through a junction: pub/sub, requests both ways, gather, sharing, rules, restarts |
 | `examples/registry/` | Registry failover, measured |
 | `examples/cpp_logic_test.cpp` | The Qt-free C++ logic, 165 checks |
 
@@ -339,6 +345,7 @@ Full walkthroughs, with the reasoning behind each decision: **`EXAMPLES.txt`**.
 zig build test                      # unit tests, incl. federation merge logic
 zig build cpp-logic                 # C++ logic and cross-language golden frames
 zig build python-demo               # the Python package against the built library
+python3 examples/junction/check.py  # two sites through a junction, after `zig build`
 
 docker/colima.sh                    # a Linux VM (Docker Desktop's kernel lacks CAN)
 docker/federation.sh                # topologies, partition, across six real hosts
@@ -355,7 +362,9 @@ docker/can.sh                       # the CAN gateway mesh on real vcan interfac
 ```
 lib/          the library: qnnt.zig, federation.zig, topics.zig, env.zig, ring.zig (the
               shared-memory ring large local messages move to)
-lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids, signed time, the stream handshake), free of the OS
+lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids, signed time, the stream handshake,
+              the junction's frames and lines), free of the OS
+lib/junction/ the junction's sans-I/O core and its key file
 lib/mcu/      the microcontroller core: a main-loop leaf node, no threads or heap (mcu.zig),
               qnnet, its Zig TCP/IP stack (lib/mcu/net), and live update (lib/mcu/update)
 boards/       firmware board support: MPS2 AN386/AN500 under QEMU, Teensy 4.1
@@ -363,7 +372,8 @@ deps/told/    the TOLD codec, a git submodule
 deps/lwip/    lwIP, a git submodule: the comparison stack for the microcontroller firmware
 src/          the tools: qnnt-ls, qnnt-cat
 tools/        live-update tools: qnnt-image (make and sign slot images), qnnt-flash (send
-              one to a node over the bus); `zig build mcu-tools`
+              one to a node over the bus); `zig build mcu-tools`. qnnt-junction and
+              qnnt-uplink (proposals/junction.md)
 include/      qnnt.h, qnnt_qt.hpp, qnnt_mcu.h (told.h and told.hpp come from deps/told/include)
 python/       the Python package
 examples/     see the table above

@@ -5,6 +5,9 @@ const std = @import("std");
 pub const topics = @import("topics.zig");
 /// The shared-memory ring a local topic of large messages moves to.
 pub const ring = @import("ring.zig");
+/// The junction (proposals/junction.md): its wire, its core and its key file, for
+/// tools/qnnt_junction.zig and tools/qnnt_uplink.zig.
+pub const junction = @import("junction/junction.zig");
 const Io = std.Io;
 const net = std.Io.net;
 const Stream = net.Stream;
@@ -25,7 +28,8 @@ pub const Atomic64 = @import("atomic64.zig");
 // listener, separate workers. What it reaches back into here is marked below under
 // "internal surface"; what this file uses from it is only the four calls named there.
 const federation = @import("federation.zig");
-const resolve = @import("resolve.zig");
+/// Host names to addresses, through libc: for tools that dial a peer by name.
+pub const resolve = @import("resolve.zig");
 // The wire vocabulary shared with the planned microcontroller core: fed-entry lines,
 // endpoint URIs, node ids and the line conventions. Pure text, no I/O.
 const proto = @import("proto/proto.zig");
@@ -8484,6 +8488,7 @@ test {
     _ = @import("./mcu.zig");
     _ = @import("./mcu.test.zig");
     _ = @import("./mcu_update.test.zig");
+    _ = @import("./junction/junction.zig");
 }
 
 test "the directory epoch counts material changes and ignores refresh heartbeats" {

@@ -185,6 +185,18 @@ Why the tunnel and not encryption in the library:
     and any plane added later.
   * A handshake designed here is a handshake maintained here, and its failures are silent.
 
+The junction (proposals/junction.md, qnnt-junction and qnnt-uplink) is the one part of
+qnnt meant to face the internet, and it is a partial exception. It authenticates every
+party with its own key, not a shared one, both ways (each side proves it holds the key,
+bound to both sides' nonces), and its access rules are per key and per verb: what a key may
+publish, subscribe to, serve and request. It caps frames at 1024 bytes until a party has
+authenticated, closes a wrong key with no reason after a delay, and bounds every topic's
+ring, so a slow or hostile reader costs only itself. A party's node id is still asserted,
+but its rules come from its key, not from the id. What it does not do yet is encrypt:
+phase 1 carries lines and messages in clear. On an open network put it behind a TLS
+terminator or a WireGuard endpoint, which is the same requirement as above. Encryption in
+the junction itself, with node identities as keys, is its phase 2.
+
 What a tunnel does not fix, and no tunnel can:
 
   * topic-level authorisation (4) -- host-level access is all a tunnel has to give;
