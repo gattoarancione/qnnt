@@ -2775,11 +2775,35 @@ recording proxy, which shows that nothing readable crosses the wire, and flips a
 show the link drops and comes back. examples/junction/noise.py is a second Noise
 implementation, in Python, that the harness's raw client uses. About a minute.
 
+A NODE ON ITS OWN
+
+A node with no site around it, such as a laptop on hotel wifi or a box on a cellular
+modem, needs no qnnt-uplink. Three variables make any qnnt process use the junction for
+whatever its own directory lacks:
+
+    qnnt-uplink keygen laptop.id          # its public key goes in the junction's key file
+    export QNNT_JUNCTION=j.example.org:2224
+    export QNNT_JUNCTION_KEY=781faab9…
+    export QNNT_JUNCTION_IDENTITY=$HOME/laptop.id
+
+    qnnt-cat --text site-a/log            # A's topic, through the junction
+    qnnt-cat --text --publish laptop/notes    # offered to whoever's key may have it
+    qnnt-ls --routes                      # each name: local, remote, junction-in, junction-out
+    qnnt-ls --junction                    # also what the junction offers
+
+Python reads the environment when a Node starts. C, C++ and Qt programs read it when they
+call qnnt_configure_from_environment() (configureFromEnvironment() in Qt), before run.
+The process offers only its own publishers and responders, and brings in everything its key
+may have that the directory does not have already (QNNT_JUNCTION_IMPORT narrows that).
+A local publisher or responder always wins over a remote one of the same name. If it goes,
+the remote one takes over within a second of the registry calling it stale. A request made
+as the process starts waits for the junction's first answer rather than failing.
+
 WHAT IT DOES NOT DO YET
 
 The junction reads what it carries: it is trusted with the payloads, as a broker would be.
 An observer of the wire learns that a site talks to it, when and how much, but not which
 site, which topics or what they carry. Nothing is retransmitted across a reconnect: what is
 published while a link is down is gone, as it would be for a subscriber that restarted. An
-uplink inside the library, one on the microcontroller, and transmit/receive through the
-junction are its later phases.
+uplink on the microcontroller, and transmit/receive through the junction, are its later
+phases.

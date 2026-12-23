@@ -7,6 +7,9 @@
 //!   qnnt-ls --subs lidar/helios32    who is subscribed to one topic
 //!   qnnt-ls --subs 3                 the same, by its number from -n
 //!   qnnt-ls --rx                     receivers only, each with its contract
+//!   qnnt-ls --routes                 each name with where it comes from: local, remote,
+//!                                    or in/out through a junction
+//!   qnnt-ls --junction               also what the junction in QNNT_JUNCTION offers
 //!
 //! Bare output is one name per line and nothing else, because the common use is a pipe:
 //! `qnnt-ls | xargs qnnt-cat` should work without flags. `--tree` is for eyes. Both are
@@ -42,6 +45,12 @@ fn usage() void {
         \\                    mode, delivery, schema. Push to one with qnnt-cat --transmit.
         \\                    One on another host shows as remote and its address; its
         \\                    contract is listed on its own host.
+        \\  --routes          each name and its route: local (this host), remote (another
+        \\                    host, through federation), junction-in <junction> (relayed
+        \\                    here from one) or junction-out <junction> (offered to one)
+        \\  --junction        list what the junction in QNNT_JUNCTION offers too, by
+        \\                    joining it for the listing. Without it qnnt-ls never joins
+        \\                    one: a listing must not bring remote names to this site.
         \\
         \\Bare output is one name per line, for a pipe. Quote globs.
         \\
@@ -58,6 +67,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var want_numbers = false;
     var subs_of: ?[]const u8 = null;
     var want_rx = false;
+    var want_routes = false;
+    var want_junction = false;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--tree")) {
@@ -66,6 +77,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             want_numbers = true;
         } else if (std.mem.eql(u8, arg, "--rx")) {
             want_rx = true;
+        } else if (std.mem.eql(u8, arg, "--routes")) {
+            want_routes = true;
+        } else if (std.mem.eql(u8, arg, "--junction")) {
+            want_junction = true;
         } else if (std.mem.eql(u8, arg, "--subs")) {
             subs_of = args.next() orelse return usage();
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -85,12 +100,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // Every QNNT_* variable, handled by the library so all four languages agree.
     qnnt.configureFromEnvironment();
+    if (!want_junction) qnnt.setJunction(null);
 
     if (!qnnt.run()) {
         std.debug.print("qnnt-ls: failed to start\n", .{});
         return;
     }
     defer qnnt.deinit();
+
+    if (want_junction) {
+        if (!qnnt.awaitJunction(5000)) {
+            std.debug.print("qnnt-ls: no answer from a junction (is QNNT_JUNCTION set, with its key and an identity?)\n", .{});
+        } else {
+            // Relays reach the directory a moment after the junction offers them.
+            qnnt.sleepMs(300);
+        }
+    }
 
     defer stdout.flush();
 
@@ -166,6 +191,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
+    if (want_routes) {
+        listRoutes(shown);
+        return;
+    }
+
     if (want_tree) {
         var prefix: std.ArrayList(u8) = .empty;
         defer prefix.deinit(allocator);
@@ -184,6 +214,50 @@ pub fn main(init: std.process.Init.Minimal) !void {
             print("{s}\n", .{name});
         }
     }
+}
+
+/// Each name with where it comes from. Junction routes are the registry's route notes,
+/// written by whichever uplink on this host carries them; the rest is local when the
+/// registry has a unix:// path for it, which it gives only for this host's endpoints.
+fn listRoutes(shown: []const []const u8) void {
+    const notes = allocator.alloc(u8, 256 * 1024) catch return;
+    defer allocator.free(notes);
+    const routes = qnnt.registryCommand("routes", notes) catch "";
+    var reply: [4096]u8 = undefined;
+    var width: usize = 0;
+    for (shown) |name| width = @max(width, name.len);
+    for (shown) |name| {
+        print("{s}", .{name});
+        for (name.len..width + 2) |_| print(" ", .{});
+        if (routeNote(routes, name)) |note| {
+            print("junction-{s} {s}\n", .{ note.dir, note.via });
+            continue;
+        }
+        var cmd_buf: [300]u8 = undefined;
+        var local = false;
+        for ([_][]const u8{ "sub", "rpc-find", "rx-find" }) |verb| {
+            const cmd = std.fmt.bufPrint(&cmd_buf, "{s} {s}", .{ verb, name }) catch break;
+            const text = qnnt.registryCommand(cmd, &reply) catch continue;
+            if (std.mem.startsWith(u8, text, "error")) continue;
+            local = std.mem.indexOf(u8, text, "unix://") != null;
+            break;
+        }
+        print("{s}\n", .{if (local) "local" else "remote"});
+    }
+}
+
+const RouteNote = struct { dir: []const u8, via: []const u8 };
+
+fn routeNote(routes: []const u8, name: []const u8) ?RouteNote {
+    var lines = std.mem.tokenizeAny(u8, routes, "\r\n");
+    while (lines.next()) |line| {
+        if (line[0] == '#') continue;
+        var f = std.mem.tokenizeScalar(u8, line, ' ');
+        if (!std.mem.eql(u8, f.next() orelse continue, name)) continue;
+        const dir = f.next() orelse continue;
+        return .{ .dir = dir, .via = f.next() orelse "" };
+    }
+    return null;
 }
 
 /// A receiver's contract from an `rx-find` reply, its tokens on one line: null for an

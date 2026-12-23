@@ -8,6 +8,7 @@ pub const ring = @import("ring.zig");
 /// The junction (proposals/junction.md): its wire, its core and its key file, for
 /// tools/qnnt_junction.zig and tools/qnnt_uplink.zig.
 pub const junction = @import("junction/junction.zig");
+const junction_uplink = junction.uplink;
 const Io = std.Io;
 const net = std.Io.net;
 const Stream = net.Stream;
@@ -232,6 +233,20 @@ pub const TopicEntry = struct {
 
 pub var directory: std.StringHashMap(TopicEntry) = .init(allocator);
 
+/// Route notes: which names a junction uplink on this host relays (`in`) or offers
+/// (`out`), and through which junction. Kept beside the directory rather than in it --
+/// they are not federated, and an entry's refresh must not wipe them -- and under its
+/// mutex. An uplink refreshes its notes every second; one older than `route_note_ttl_us`
+/// is gone, so a stopped uplink's routes vanish without anyone removing them.
+const RouteNote = struct {
+    in: bool,
+    via: [96]u8 = undefined,
+    via_len: u8 = 0,
+    last_us: u64,
+};
+var route_notes: std.StringHashMap(RouteNote) = .init(allocator);
+const route_note_ttl_us = 5 * std.time.us_per_s;
+
 /// Bumped whenever the directory MATERIALLY changes -- a topic appears, its endpoint moves,
 /// or it is removed. Deliberately not bumped by a refresh, which is why this can stand in
 /// for a content digest: `version` is set to `now_us` on every refresh, so anything derived
@@ -384,6 +399,28 @@ fn createTopicToken(topic: []const u8, kind: TopicKind) ?*TopicToken {
     };
     topic_tokens.appendAssumeCapacity(token);
     return token;
+}
+
+/// One of this node's own publishers or responders, for the junction uplink's exports.
+pub const OwnedName = struct { name: []const u8, procedure: bool };
+
+/// This node's publishers and responders -- not the directory's, which on a shared host
+/// holds every node's -- with the names copied into `buf`. Stops at whichever fills first.
+pub fn ownedNamesFn(out: []OwnedName, buf: []u8) usize {
+    topic_tokens_mutex.lockUncancelable(io);
+    defer topic_tokens_mutex.unlock(io);
+    var n: usize = 0;
+    var used: usize = 0;
+    for (topic_tokens.items) |token| {
+        if (token.kind != .publisher and token.kind != .responder) continue;
+        if (token.cancelled.load(.monotonic)) continue;
+        if (n == out.len or used + token.topic.len > buf.len) break;
+        @memcpy(buf[used..][0..token.topic.len], token.topic);
+        out[n] = .{ .name = buf[used..][0..token.topic.len], .procedure = token.kind == .responder };
+        used += token.topic.len;
+        n += 1;
+    }
+    return n;
 }
 
 /// Free a token and everything it owns. The caller must already have detached it and
@@ -1679,6 +1716,14 @@ pub const Qnnt = struct {
     /// shared by every language binding. Explicit rather than automatic — see lib/env.zig.
     pub const configureFromEnvironment = &@import("env.zig").configureFromEnvironment;
 
+    /// Use a junction (proposals/junction.md) for what this node's directory does not
+    /// have: `QNNT_JUNCTION` and friends set it from the environment. Before `run()`;
+    /// null turns it off, as `qnnt-ls` does unless asked.
+    pub const JunctionConfig = junction.uplink.Config;
+    pub const setJunction = &junction.uplink.configure;
+    /// Wait for the uplink's first answer from the junction; false without one.
+    pub const awaitJunction = &junction.uplink.awaitSync;
+
     /// Federation. All must be set before `run()`. Federation stays off unless a port
     /// AND a cluster key are given.
     pub const setFederationPort = &federation.setPort;
@@ -2002,6 +2047,48 @@ fn clientCommand(command: []const u8) !Reply {
         const assigned = assignPublisherPort(want, avoid) catch
             return errorReply(&buffer, "publisher port range is full");
         try buffer.print(allocator, "{d}\n", .{assigned});
+    } else if (eqlAny(verb, &.{"route"})) {
+        // "route in|out <junction> <name>..." -- a junction uplink on this host saying
+        // which names it relays or offers. Refreshed each second; see `route_notes`.
+        const dir = it.next() orelse return usageReply(&buffer, "route in|out <junction> <name>...");
+        const in = std.mem.eql(u8, dir, "in");
+        if (!in and !std.mem.eql(u8, dir, "out")) return usageReply(&buffer, "route in|out <junction> <name>...");
+        const via_text = it.next() orelse return usageReply(&buffer, "route in|out <junction> <name>...");
+        const now_us: u64 = @intCast(nowMicrosFn());
+        var note: RouteNote = .{ .in = in, .last_us = now_us };
+        note.via_len = @intCast(@min(via_text.len, note.via.len));
+        @memcpy(note.via[0..note.via_len], via_text[0..note.via_len]);
+        directory_mutex.lockUncancelable(io);
+        defer directory_mutex.unlock(io);
+        pruneRouteNotes(now_us);
+        while (it.next()) |name| {
+            if (name.len > 255) continue;
+            if (route_notes.getPtr(name)) |existing| {
+                existing.* = note;
+            } else {
+                const key = try allocator.dupe(u8, name);
+                route_notes.put(key, note) catch {
+                    allocator.free(key);
+                    continue;
+                };
+            }
+        }
+        try buffer.print(allocator, "ok\n", .{});
+    } else if (eqlAny(verb, &.{"routes"})) {
+        // "<name> in|out <junction>" for every name a junction uplink on this host relays
+        // or offers and the directory still has.
+        directory_mutex.lockUncancelable(io);
+        defer directory_mutex.unlock(io);
+        pruneRouteNotes(@intCast(nowMicrosFn()));
+        var notes = route_notes.iterator();
+        var count: usize = 0;
+        while (notes.next()) |kv| {
+            if (!directory.contains(kv.key_ptr.*)) continue;
+            const n = kv.value_ptr;
+            try buffer.print(allocator, "{s} {s} {s}\n", .{ kv.key_ptr.*, if (n.in) "in" else "out", n.via[0..n.via_len] });
+            count += 1;
+        }
+        if (count == 0) try buffer.print(allocator, "# no routes through a junction\n", .{});
     } else if (eqlAny(verb, &.{"epoch"})) {
         // Deliberately tiny, because it is polled. A pattern subscriber asks this a few
         // times a second and only pays for `list` when the answer has moved.
@@ -2044,6 +2131,9 @@ fn writeHelp(buffer: *std.ArrayList(u8)) !void {
         \\#   rx <name> <uri> [unix://path] [v=2] [key=value...]
         \\#                        register or refresh a receiver and its accept contract
         \\#   rx-find <name>       resolve a receiver: its URI, unix:// path, v=2, contract
+        \\#   route in|out <junction> <name>...
+        \\#                        a junction uplink noting what it relays or offers
+        \\#   routes               names that go through a junction: name, in|out, junction
         \\#   epoch                who holds the directory, and its version
         \\#   port <topic> [skip n] the port that topic should listen on, 0 for 'any'
         \\#   mirror [id epoch]    the directory, or 'unchanged' if you are current
@@ -2327,6 +2417,26 @@ fn writeStatus(buffer: *std.ArrayList(u8)) !void {
 // The topic key arrives in a transient network buffer, so it is heap-owned on
 // first insert and left untouched on refresh.
 /// Set a receiver entry's contract, after `registerTopic` has made or refreshed it.
+/// Under `directory_mutex`.
+fn pruneRouteNotes(now_us: u64) void {
+    var stale: [64][]const u8 = undefined;
+    while (true) {
+        var n: usize = 0;
+        var it = route_notes.iterator();
+        while (it.next()) |kv| {
+            if (now_us -| kv.value_ptr.last_us <= route_note_ttl_us) continue;
+            stale[n] = kv.key_ptr.*;
+            n += 1;
+            if (n == stale.len) break;
+        }
+        for (stale[0..n]) |key| {
+            _ = route_notes.remove(key);
+            allocator.free(key);
+        }
+        if (n < stale.len) return;
+    }
+}
+
 fn setContract(name: []const u8, contract: Contract) void {
     directory_mutex.lockUncancelable(io);
     defer directory_mutex.unlock(io);
@@ -3585,11 +3695,49 @@ pub fn publishAll(topic: []const u8, data: []const u8) !void {
     return deliver(topic, data, 1);
 }
 
+/// A function handed every message this process publishes on one topic, before any
+/// subscriber gets it: how a junction uplink offers this node's own topics without
+/// subscribing to them over a socket, and so without having to know their framing.
+/// Internal; one per topic.
+pub const PublishTap = struct {
+    call: *const fn (ctx: ?*anyopaque, data: []const u8) void,
+    ctx: ?*anyopaque,
+};
+var publish_taps: std.StringHashMap(PublishTap) = .init(allocator);
+var publish_taps_mutex: Io.Mutex = .init;
+/// Checked on every publish, so a process with no tap pays one load for the feature.
+var publish_taps_count = std.atomic.Value(u32).init(0);
+
+/// Set or (null) clear the tap on `topic`. A clear returns once no call to it is running.
+pub fn setPublishTap(topic: []const u8, tap: ?PublishTap) void {
+    publish_taps_mutex.lockUncancelable(io);
+    defer publish_taps_mutex.unlock(io);
+    if (tap) |t| {
+        if (publish_taps.getPtr(topic)) |existing| {
+            existing.* = t;
+            return;
+        }
+        const key = allocator.dupe(u8, topic) catch return;
+        publish_taps.put(key, t) catch return allocator.free(key);
+        _ = publish_taps_count.fetchAdd(1, .monotonic);
+    } else if (publish_taps.fetchRemove(topic)) |kv| {
+        allocator.free(kv.key);
+        _ = publish_taps_count.fetchSub(1, .monotonic);
+    }
+}
+
+fn callPublishTap(topic: []const u8, data: []const u8) void {
+    publish_taps_mutex.lockUncancelable(io);
+    defer publish_taps_mutex.unlock(io);
+    if (publish_taps.get(topic)) |t| t.call(t.ctx, data);
+}
+
 /// Write `data` -- `count` whole messages, back to back -- to every subscriber of `topic`.
 /// One write per subscriber however many messages it holds, which is what coalescing buys:
 /// a stream is self-delimiting (lines, or TOLD frames carrying their own length), so the
 /// subscriber splits it exactly as if each had arrived alone.
 fn deliver(topic: []const u8, data: []const u8, count: u64) !void {
+    if (publish_taps_count.load(.monotonic) != 0) callPublishTap(topic, data);
     // Peers whose write failed, reported after the lock is released.
     var lost: Lost = .{};
     var remaining: usize = 0;
@@ -6253,6 +6401,9 @@ pub fn nodeRun() bool {
 
     federation.start();
 
+    // After the registry, whose directory it reads and writes.
+    if (!junction_uplink.start()) std.debug.print("error spawning the junction uplink\n", .{});
+
     sleepMsFn(5);
     return true;
 }
@@ -6664,7 +6815,18 @@ pub fn requestRun(
     if (payload.len > maxFrameBytes()) return .too_large;
 
     const deadline = deadlineFrom(timeout_ms);
-    const resolved = resolveProcedure(procedure) orelse return .no_procedure;
+    const resolved = resolveProcedure(procedure) orelse resolved: {
+        // A node whose junction uplink is still being told what the junction serves would
+        // report no_procedure for a name about to be relayed here. Wait for that answer,
+        // then for the relay to reach the directory.
+        if (!junction_uplink.awaitProcedure(procedure, @min(timeout_ms, 3000))) return .no_procedure;
+        var tries: usize = 0;
+        while (tries < 50) : (tries += 1) {
+            if (resolveProcedure(procedure)) |r| break :resolved r;
+            sleepMsFn(20);
+        }
+        return .no_procedure;
+    };
 
     const dialed = dial(&resolved) catch return .unreachable_host;
     var stream = dialed.stream;
@@ -8404,6 +8566,7 @@ pub fn nodeDeinit() void {
     // After `joinWorkers`, because a publisher's accept loop can still be spawning its
     // register loop while the global workers are winding down.
     joinTopicTokens();
+    junction_uplink.stopped();
 
     // Past this point no worker exists, so the locks below are uncontended and only
     // taken to keep the access pattern honest.
@@ -8418,6 +8581,13 @@ pub fn nodeDeinit() void {
             entry.value_ptr.pending.deinit(allocator);
         }
         directory.clearAndFree();
+        var taps = publish_taps.keyIterator();
+        while (taps.next()) |key| allocator.free(key.*);
+        publish_taps.clearAndFree();
+        publish_taps_count.store(0, .monotonic);
+        var notes = route_notes.keyIterator();
+        while (notes.next()) |key| allocator.free(key.*);
+        route_notes.clearAndFree();
     }
     {
         subscribers_mutex.lockUncancelable(io);
@@ -8529,6 +8699,72 @@ test "the directory epoch counts material changes and ignores refresh heartbeats
     // And so is going away.
     try testing.expect(unregisterTopic("epoch/one"));
     try testing.expect(directory_epoch.load(.monotonic) > after_move);
+}
+
+test "route notes: listed while fresh and while the directory has the name, then gone" {
+    const testing = std.testing;
+    const ep = try net.IpAddress.parse("127.0.0.1", 40123);
+    try registerTopic("route/a", ep, node_id, .topic, .{}, 1, false);
+    try registerTopic("route/b", ep, node_id, .responder, .{}, 1, false);
+    defer _ = unregisterTopic("route/a");
+    defer _ = unregisterTopic("route/b");
+
+    const ok = try clientCommand("route in jct.example:2224 route/a route/missing");
+    defer allocator.free(ok.text);
+    try testing.expectEqualStrings("ok\n", ok.text);
+    const out = try clientCommand("route out jct.example:2224 route/b");
+    allocator.free(out.text);
+
+    const listed = try clientCommand("routes");
+    defer allocator.free(listed.text);
+    try testing.expect(std.mem.indexOf(u8, listed.text, "route/a in jct.example:2224\n") != null);
+    try testing.expect(std.mem.indexOf(u8, listed.text, "route/b out jct.example:2224\n") != null);
+    // Noted, but not in the directory: not a route to anything.
+    try testing.expect(std.mem.indexOf(u8, listed.text, "route/missing") == null);
+
+    // A note its uplink stopped refreshing is gone, without anyone removing it.
+    {
+        directory_mutex.lockUncancelable(io);
+        defer directory_mutex.unlock(io);
+        route_notes.getPtr("route/a").?.last_us -= route_note_ttl_us + 1;
+    }
+    const later = try clientCommand("routes");
+    defer allocator.free(later.text);
+    try testing.expect(std.mem.indexOf(u8, later.text, "route/a") == null);
+    try testing.expect(std.mem.indexOf(u8, later.text, "route/b out") != null);
+
+    const bad = try clientCommand("route sideways j route/a");
+    defer allocator.free(bad.text);
+    try testing.expect(std.mem.startsWith(u8, bad.text, "error: usage"));
+
+    {
+        directory_mutex.lockUncancelable(io);
+        defer directory_mutex.unlock(io);
+        var keys = route_notes.keyIterator();
+        while (keys.next()) |key| allocator.free(key.*);
+        route_notes.clearAndFree();
+    }
+}
+
+test "a publish tap gets each message this process publishes on its topic, and only while set" {
+    const testing = std.testing;
+    const Seen = struct {
+        var bytes: usize = 0;
+        var calls: usize = 0;
+        fn tap(_: ?*anyopaque, data: []const u8) void {
+            bytes += data.len;
+            calls += 1;
+        }
+    };
+    setPublishTap("tap/a", .{ .call = Seen.tap, .ctx = null });
+    try publishAll("tap/a", "hello");
+    try publishAll("tap/other", "not this");
+    try testing.expectEqual(@as(usize, 1), Seen.calls);
+    try testing.expectEqual(@as(usize, 5), Seen.bytes);
+    setPublishTap("tap/a", null);
+    try testing.expectEqual(@as(u32, 0), publish_taps_count.load(.monotonic));
+    try publishAll("tap/a", "after");
+    try testing.expectEqual(@as(usize, 1), Seen.calls);
 }
 
 test "a finished worker is joined when the next one spawns, not kept until shutdown" {

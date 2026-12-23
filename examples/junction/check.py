@@ -17,6 +17,10 @@ What it checks, in order:
   * `gather` over a glob reaches both sites, and counts;
   * identical requests in flight cost the responder one call;
   * the rules: an unknown key gets nothing, a denied verb is refused, a glob is narrowed;
+  * a lone node (phase 3): site C has no uplink, only QNNT_JUNCTION in its applications'
+    environment, and through it subscribes to A, calls B, publishes to B with qnnt-cat,
+    lets a local procedure win over a remote one of the same name until it goes, and
+    shows all of it in `qnnt-ls --routes`;
   * encryption (phase 2): through a recording proxy in front of site B's uplink, no topic
     name, payload or protocol word is visible on the wire; an uplink pinned to another
     junction key refuses to go on; a phase-1 client gets nothing; a bit flipped in
@@ -33,7 +37,7 @@ import noise
 REPO = os.getcwd()
 BIN = os.path.join(REPO, "zig-out/bin")
 SITE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "site.py")
-JPORT, PPORT, RA, RB = 23624, 23625, 23610, 23620
+JPORT, PPORT, RA, RB, RC = 23624, 23625, 23610, 23620, 23630
 PROLOGUE = b"qnnt-jct-2"
 
 # Made fresh each run: identity files by the tools' own `keygen`, and the raw clients'
@@ -69,11 +73,21 @@ def env_for(registry_port):
     return env
 
 
-def start(name, args, registry_port=None, capture=False):
+def junction_env(registry_port):
+    """A lone node's environment: its applications use the junction themselves."""
+    env = env_for(registry_port)
+    env["QNNT_JUNCTION"] = f"127.0.0.1:{JPORT}"
+    env["QNNT_JUNCTION_KEY"] = PUB["junction"]
+    env["QNNT_JUNCTION_IDENTITY"] = os.path.join(tmp, "site-c.id")
+    return env
+
+
+def start(name, args, registry_port=None, capture=False, env=None, stdin=None):
     log = open(os.path.join(tmp, f"{name}.log"), "a")
-    env = env_for(registry_port) if registry_port else dict(os.environ)
+    if env is None:
+        env = env_for(registry_port) if registry_port else dict(os.environ)
     p = subprocess.Popen(args, cwd=REPO, env=env, stdout=subprocess.PIPE if capture else log,
-                         stderr=log, text=True)
+                         stderr=log, text=True, stdin=stdin)
     procs[name] = p
     return p
 
@@ -110,7 +124,7 @@ def start_uplink(site, junction_key=None, name=None):
     return start(name or f"uplink-{site}", [
         os.path.join(BIN, "qnnt-uplink"), "--junction", f"127.0.0.1:{port}",
         "--junction-key", junction_key or PUB["junction"], "--identity", os.path.join(tmp, f"site-{site}.id"),
-        "--export", f"site-{site}/*", "--import", f"site-{other}/*",
+        "--export", f"site-{site}/*", "--import", f"site-{other}/*", "--import", "site-c/*",
         "--lines", "site-a/log", "--share", "site-a/config", "--timeout", "2000",
     ], RA if site == "a" else RB)
 
@@ -303,6 +317,119 @@ class Raw:
         self.s.close()
 
 
+# ---------------------------------------------------------------- a lone node
+
+class Lines:
+    """Collects a process's stdout lines as they come."""
+
+    def __init__(self, proc):
+        self.lines = []
+        self.lock = threading.Lock()
+        threading.Thread(target=self.run, args=(proc,), daemon=True).start()
+
+    def run(self, proc):
+        for line in proc.stdout:
+            with self.lock:
+                self.lines.append(line.rstrip("\n"))
+
+    def wait_for(self, pred, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            with self.lock:
+                if any(pred(l) for l in self.lines):
+                    return True
+            time.sleep(0.1)
+        return False
+
+
+def ls_routes(env):
+    out = subprocess.run([os.path.join(BIN, "qnnt-ls"), "--routes"], cwd=REPO, env=env,
+                         capture_output=True, text=True, timeout=20).stdout
+    return dict((l.split(None, 1) + [""])[:2] for l in out.splitlines() if l and not l.startswith("#"))
+
+
+def lone_node():
+    print("\n--- a lone node: QNNT_JUNCTION and nothing else")
+    env_c = junction_env(RC)
+    # A plain local application first, serving a name the junction also offers (B's): the
+    # directory comes first, so C's requests stay local while it runs.
+    start("local-c", [sys.executable, SITE, "serve", "site-b/status", "--tag", "local:"], RC)
+    time.sleep(1)
+
+    sub_c = Reader(start("sub-c", [sys.executable, SITE, "subscribe", "site-a/counter"], capture=True, env=env_c))
+    check("a node at C subscribes to A's topic as if it were local", sub_c.wait_more(30, 15), f"{sub_c.count()} received")
+
+    def request_c(payload):
+        t0 = time.time()
+        out = subprocess.run([sys.executable, SITE, "request", "site-b/status", payload], cwd=REPO,
+                             env=env_c, capture_output=True, text=True, timeout=20).stdout.strip()
+        return out, time.time() - t0
+
+    out, _ = request_c("from C")
+    check("a local procedure wins over the junction's of the same name", out.startswith("reply local:site-b/status #"), out)
+    stop("local-c")
+    # Killed, so it never unregistered: the name stays in the directory until the registry
+    # finds it stale (6 s), and the relay takes it within a second of that.
+    t0 = time.time()
+    while time.time() - t0 < 15:
+        out, took = request_c("from C")
+        if out.startswith("reply site-b/status #"):
+            break
+        time.sleep(0.5)
+    check(f"once it goes, the same call reaches B through the junction ({time.time() - t0:.1f} s after; "
+          f"{took:.1f} s for the call, from a fresh process)",
+          out.startswith("reply site-b/status #") and out.endswith("from C"), out)
+
+    # qnnt-cat both ways: published at C, read at B (whose uplink imports site-c/*), and
+    # read at C from A.
+    cat_b = Lines(start("cat-b", [os.path.join(BIN, "qnnt-cat"), "--text", "site-c/notes"], RB, capture=True))
+    pub_c = start("cat-pub-c", [os.path.join(BIN, "qnnt-cat"), "--text", "--publish", "site-c/notes"],
+                  env=env_c, stdin=subprocess.PIPE)
+    got = False
+    end = time.time() + 20
+    while time.time() < end and not got:
+        try:
+            pub_c.stdin.write("hello from C\n")
+            pub_c.stdin.flush()
+        except OSError:
+            break
+        got = cat_b.wait_for(lambda l: "hello from C" in l, 0.5)
+    check("qnnt-cat --publish at C reaches qnnt-cat at B", got, str(cat_b.lines[-3:]))
+    cat_c = Lines(start("cat-c", [os.path.join(BIN, "qnnt-cat"), "--text", "site-a/log"], capture=True, env=env_c))
+    check("qnnt-cat at C reads A's text topic", cat_c.wait_for(lambda l: l.split()[-1:] and l.split()[-1].isdigit(), 15),
+          str(cat_c.lines[-3:]))
+
+    routes_c = ls_routes(env_c)
+    want_c = {"site-a/counter": "junction-in", "site-b/status": "junction-in", "site-c/notes": "junction-out"}
+    check("qnnt-ls --routes at C: what comes in and what goes out, and through which junction",
+          all(routes_c.get(k, "").startswith(v + f" 127.0.0.1:{JPORT}") for k, v in want_c.items()), str(routes_c))
+    routes_a = ls_routes(env_for(RA))
+    check("and at A, behind a site uplink: its own topics out, B's procedure in",
+          routes_a.get("site-a/counter", "").startswith("junction-out") and routes_a.get("site-b/status", "").startswith("junction-in")
+          and routes_a.get("site-a/log", "").startswith("junction-out"), str(routes_a))
+    # A name nobody routes: an application on A's own host that its uplink does not export.
+    start("plain-a", [sys.executable, SITE, "publish", "plain/a"], RA)
+    time.sleep(1.5)
+    check("a name no junction carries is plain local", ls_routes(env_for(RA)).get("plain/a") == "local",
+          str(ls_routes(env_for(RA)).get("plain/a")))
+    stop("plain-a")
+
+    # Without --junction, qnnt-ls on an empty lone node joins nothing; with it, it lists
+    # what the junction offers.
+    for name in ("sub-c", "cat-pub-c", "cat-c"):
+        stop(name)
+    time.sleep(6)  # route notes expire, the registry holder goes with the last process
+    bare = subprocess.run([os.path.join(BIN, "qnnt-ls")], cwd=REPO, env=env_c, capture_output=True, text=True, timeout=20).stdout
+    joined = subprocess.run([os.path.join(BIN, "qnnt-ls"), "--junction"], cwd=REPO, env=env_c, capture_output=True, text=True, timeout=20).stdout
+    check("qnnt-ls alone at C joins no junction", "site-a/counter" not in bare, bare)
+    check("qnnt-ls --junction at C lists what the junction offers", "site-a/counter" in joined and "site-b/status" in joined, joined)
+    # Nothing at C relays B's procedure now, so this one call needs its own uplink to have
+    # heard from the junction first: request waits for that rather than failing at once.
+    out, took = request_c("alone")
+    check(f"a process alone at C calls B straight away: request waits for its uplink's first sync ({took:.1f} s)",
+          out.startswith("reply site-b/status #") and out.endswith("alone"), out)
+
+
 # ---------------------------------------------------------------- the run
 
 def main():
@@ -314,10 +441,12 @@ def main():
     keygen("qnnt-junction", "junction")
     keygen("qnnt-uplink", "site-a")
     keygen("qnnt-uplink", "site-b")
+    keygen("qnnt-uplink", "site-c")
     with open(os.path.join(tmp, "keys"), "w") as f:
         f.write(f"""# name   public key                                                        publish   subscribe       serve     request
 site-a   {PUB['site-a']}  site-a/*  *               site-a/*  *
 site-b   {PUB['site-b']}  site-b/*  *               site-b/*  *
+site-c   {PUB['site-c']}  site-c/*  *               site-c/*  *
 dash     {noise.public_of(DASH_SECRET).hex()}  -         site-a/counter  -         */status,site-a/config
 """)
     proxy = Proxy()
@@ -387,6 +516,8 @@ dash     {noise.public_of(DASH_SECRET).hex()}  -         site-a/counter  -      
         check("a key not in the key file gets no jct-ok", False)
     except (ConnectionError, OSError):
         check(f"a key not in the key file gets no jct-ok, only a close ({time.time() - t0:.1f} s)", True)
+
+    lone_node()
 
     print("\n--- encryption")
     with proxy.lock:

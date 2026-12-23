@@ -201,6 +201,11 @@ vectors) followed by encrypted, authenticated records:
     that fails to open ends the connection.
   * Every topic's ring is bounded, so a slow or hostile reader costs only itself.
 
+  * A node can join a junction by itself (QNNT_JUNCTION, QNNT_JUNCTION_KEY,
+    QNNT_JUNCTION_IDENTITY). Its identity file is its key: anyone who can read it is that
+    node to the junction, so it is written mode 0600 and a looser mode is warned about.
+    Processes sharing one identity are one party to the junction's rules.
+
 What it does not hide: that a site talks to the junction, when, and how much. The junction
 itself reads every payload it carries -- it is trusted, as a broker would be. Direct
 connections between nodes, and federation, are exactly as described above.

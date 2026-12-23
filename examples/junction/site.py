@@ -3,7 +3,8 @@ QNNT_REGISTRY_PORT says; the application knows nothing of the junction.
 
     site.py publish <topic> [--lines]            a counter at 100 Hz
     site.py subscribe <topic> [--lines]          prints `seq N` for each message, as it comes
-    site.py serve <procedure> [--slow MS]        answers `<procedure> #<calls> <request>`
+    site.py serve <procedure> [--slow MS] [--tag T]
+                                                 answers `[T]<procedure> #<calls> <request>`
     site.py request <procedure> <payload>        prints `reply ...` or `error ...`
 """
 import sys, time
@@ -37,12 +38,13 @@ def main() -> int:
             slow = 0.0
             if "--slow" in sys.argv:
                 slow = float(sys.argv[sys.argv.index("--slow") + 1]) / 1000
+            tag = sys.argv[sys.argv.index("--tag") + 1] if "--tag" in sys.argv else ""
             calls = [0]
 
             def handler(procedure, request):
                 calls[0] += 1
                 time.sleep(slow)
-                return f"{procedure} #{calls[0]} {request.decode()}".encode()
+                return f"{tag}{procedure} #{calls[0]} {request.decode()}".encode()
 
             node.add_responder(name, handler)
             print("ready", flush=True)

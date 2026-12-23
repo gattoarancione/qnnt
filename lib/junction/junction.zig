@@ -9,6 +9,9 @@
 pub const proto = @import("../proto/junction.zig");
 pub const noise = @import("../proto/noise.zig");
 pub const identity = @import("identity.zig");
+/// A node's link to a junction, and `qnnt-uplink`'s engine. Not in the test block below:
+/// it is the library's (it imports qnnt.zig), and qnnt.zig's tests reach it.
+pub const uplink = @import("uplink.zig");
 pub const core = @import("core.zig");
 pub const rules = @import("rules.zig");
 

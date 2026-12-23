@@ -1,8 +1,8 @@
 # The junction: a public concentrator for a qnnt federation
 
-Design proposal, 2026-12-19. Status: phases 1 and 2 built (2026-12-23), but for the run
+Design proposal, 2026-12-19. Status: phases 1 to 3 built (2026-12-23), but for the run
 through NAT with the junction on the i.MX8M Plus, which waits for the board; see "Phase 1
-as built" and "Phase 2 as built".
+as built", "Phase 2 as built" and "Phase 3 as built".
 
 ## Summary
 
@@ -541,3 +541,102 @@ payload, as proposed under Confidentiality.
   nothing; one bit flipped in transit drops the link, which comes back by itself and
   delivery resumes. 23 checks.
 
+## Phase 3 as built
+
+Built 2026-12-23. The uplink's engine moved out of `tools/qnnt_uplink.zig` into the
+library, `lib/junction/uplink.zig`, and runs in one of two scopes:
+
+- **node:** set from the environment by `configureFromEnvironment`, so every tool and every
+  binding has it without a line of code:
+
+  ```
+  QNNT_JUNCTION=j.example.org:2224        host[:port]
+  QNNT_JUNCTION_KEY=781faab9…             the junction's public key
+  QNNT_JUNCTION_IDENTITY=node.id          this node's key pair (qnnt-uplink keygen)
+  QNNT_JUNCTION_IMPORT / _EXPORT / _LINES / _STRICT / _SHARE    globs, space-separated
+  ```
+
+  It offers only this process's own publishers and responders, and imports everything its
+  key may have (`*`) that the directory does not already have from someone else.
+- **site:** `qnnt-uplink`, now a thin `main` that sets this scope over whatever the
+  environment said. It offers the whole directory, as before.
+
+The node starts the engine in `run()` and joins it in `deinit()`, like its other workers.
+
+**The directory comes first.** A remote name that is live in the directory, offered by
+anyone here, is not relayed. The uplink keeps it in mind, and relays it within a second of
+that offer going away. "Live" matters: the registry never removes an entry whose process
+was killed. It lists it as `stale` and goes on resolving it, so `rpc-find` hands out a
+dead address indefinitely. The uplink reads `list` once a second and treats a stale entry
+as absent; its relay then re-registers the name over the dead one. Measured in the
+harness: 5.7 s from killing a local responder to its name answering through the junction,
+6 s of which is the registry's stale threshold. Other clients are still sent to the dead
+address in the meantime; that is the registry's behaviour, older than the junction, and
+recorded here rather than changed.
+
+**Own topics are tapped, not subscribed to.** In node scope, the publisher of an exported
+topic is in the same process. The library gained an internal publish tap (`setPublishTap`):
+while the junction wants a topic, each `publish` hands its message to the uplink before any
+subscriber gets it. That costs one atomic load per publish in a process with no tap. No
+socket is needed, and neither is a guess at the framing. `--lines` is still needed in
+site scope, which subscribes.
+
+**Requests wait for the first sync.** A process that asks for a remote procedure as soon as
+it starts would otherwise get `no_procedure`: its uplink has not heard the offer yet. On a
+miss, `request` waits up to 3 s, bounded by its own timeout, for the uplink's first sync.
+That is marked by the `pong` to a `ping` sent after the first `sub`, `procs` and
+declarations, so every offer for them has arrived. It then resolves again. Without an
+uplink, a miss is still immediate.
+
+**Calls from the junction** are served by two worker threads making blocking requests,
+not `requestBegin`. That one's replies come through `pollReplies`, which belongs to the
+application.
+
+**Connects have a deadline.** A non-blocking connect polled for up to 5 s. Reads time out
+each second, so a link with nothing to say still notices a stop. A stopping node does not
+tear its relays down itself: `deinit` removes them with everything else, and doing it from
+both sides raced.
+
+**Route notes.** Two registry verbs:
+
+- `route in|out <junction> <name>...` is an uplink saying what it relays or offers,
+  refreshed each second.
+- `routes` lists the notes younger than 5 s whose name the directory still has.
+
+Notes are not federated, and a stopped uplink's notes expire by themselves. A site uplink
+also skips any name another uplink on its host has a note for. Relaying a relay back would
+loop, and offering what a node already offers would be refused as a conflict.
+
+`qnnt-ls --routes` shows each name as `local`, `remote` (another host, through federation),
+`junction-in <junction>` or `junction-out <junction>`. `qnnt-ls` never joins a junction
+itself, since a listing must not bring remote names onto the site. `qnnt-ls --junction`
+does join one, for the listing, to show what the junction offers.
+
+**One host, several processes.** Each process with `QNNT_JUNCTION` set has its own link.
+Sharing one identity file is allowed: the junction tells connections apart, and the
+directory-first rule leaves one relay per name on the host. The first process to import a
+name relays it, and the others see it in the directory.
+
+**Tests.**
+
+- Unit: route notes (listed while fresh and present, expired when old, bad direction
+  refused); the publish tap (gets its topic's messages, nothing after it is cleared).
+- `examples/junction/check.py` gains a lone-node section. Site C has no uplink and no
+  federation, only the environment above in its applications. It checks:
+  - a subscriber at C receives A's topic;
+  - a local responder at C wins over B's procedure of the same name;
+  - when that responder is killed, the same call reaches B;
+  - `qnnt-cat --publish` at C reaches `qnnt-cat` at B, and `qnnt-cat` at C reads A's text
+    topic;
+  - `qnnt-ls --routes` at C and at A shows the routes, and a name no junction carries shows
+    as local;
+  - bare `qnnt-ls` joins nothing, while `qnnt-ls --junction` lists the junction's offers;
+  - a process alone at C calls B at once.
+
+  34 checks.
+- Mutations that each fail a check: no first-sync wait in `request`; stale entries
+  counted as present; nothing offered in node scope; the publish tap never called.
+
+**Not done.** The C and Python bindings get the node uplink through the environment only;
+there is no call to configure it in code outside Zig (`Qnnt.setJunction`). Nothing is
+retransmitted across a reconnect, as before.

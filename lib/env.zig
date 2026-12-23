@@ -37,11 +37,21 @@
 //!   QNNT_RING              1 (default) or 0: this node's subscriptions accept a ring
 //!   QNNT_RING_QUIET_MS     no large message for this long hands a ring back (default 60000)
 //!   QNNT_RING_MAX_BYTES    the largest ring one topic may have (default 64 MiB)
+//!   QNNT_JUNCTION          host[:port] of a junction to use for what the directory lacks
+//!                          (proposals/junction.md); needs the two below
+//!   QNNT_JUNCTION_KEY      the junction's public key, 64 hex digits
+//!   QNNT_JUNCTION_IDENTITY this node's identity file (`qnnt-uplink keygen` makes one)
+//!   QNNT_JUNCTION_IMPORT   "glob ...": remote names to bring here (default *)
+//!   QNNT_JUNCTION_EXPORT   "glob ...": own names to offer (default all of them)
+//!   QNNT_JUNCTION_LINES    "glob ...": topics that are text lines, not TOLD
+//!   QNNT_JUNCTION_STRICT   "glob ...": topics never dropped for a slow link
+//!   QNNT_JUNCTION_SHARE    "glob ...": procedures the junction may share between callers
 
 const std = @import("std");
 const builtin = @import("builtin");
 const qnnt = @import("qnnt.zig");
 const federation = @import("federation.zig");
+const junction = @import("junction/junction.zig");
 
 /// Look up a variable, treating an empty value as absent.
 ///
@@ -277,6 +287,57 @@ pub fn configureFromEnvironment() void {
             if (!federation.addPeer(split.host, split.port)) reject("QNNT_PEERS", trimmed);
         }
     }
+
+    if (get("QNNT_JUNCTION")) |spec| configureJunction(spec);
+}
+
+/// Glob lists from the environment, kept here: the variables' text lives as long as the
+/// process, and these slices into it as long as the node's configuration.
+const max_env_globs = 32;
+var junction_globs: [5][max_env_globs][]const u8 = undefined;
+
+fn globList(slot: usize, name: [*:0]const u8, default: []const []const u8) []const []const u8 {
+    const text = get(name) orelse return default;
+    var n: usize = 0;
+    var it = std.mem.tokenizeAny(u8, text, " \t,");
+    while (it.next()) |g| {
+        if (n == max_env_globs) {
+            reject(std.mem.span(name), "more than 32 globs");
+            break;
+        }
+        junction_globs[slot][n] = g;
+        n += 1;
+    }
+    return junction_globs[slot][0..n];
+}
+
+fn configureJunction(spec: []const u8) void {
+    const split = splitHostPort(spec);
+    const key_text = get("QNNT_JUNCTION_KEY") orelse {
+        std.debug.print("ignoring QNNT_JUNCTION: QNNT_JUNCTION_KEY (the junction's public key) is not set\n", .{});
+        return;
+    };
+    const key = junction.noise.parseKey(key_text) orelse return reject("QNNT_JUNCTION_KEY", key_text);
+    const id_path = get("QNNT_JUNCTION_IDENTITY") orelse {
+        std.debug.print("ignoring QNNT_JUNCTION: QNNT_JUNCTION_IDENTITY (this node's key pair) is not set\n", .{});
+        return;
+    };
+    const me = junction.identity.load(id_path, "qnnt") catch |err| {
+        std.debug.print("ignoring QNNT_JUNCTION: {s}: {s}\n", .{ id_path, if (err == error.Malformed) "not an identity file (qnnt-uplink keygen makes one)" else "cannot read it" });
+        return;
+    };
+    junction.uplink.configure(.{
+        .host = split.host,
+        .port = if (split.port != 0) split.port else junction.proto.default_port,
+        .junction_key = key,
+        .me = me,
+        .scope = .node,
+        .imports = globList(0, "QNNT_JUNCTION_IMPORT", &.{"*"}),
+        .exports = globList(1, "QNNT_JUNCTION_EXPORT", &.{}),
+        .lines = globList(2, "QNNT_JUNCTION_LINES", &.{}),
+        .strict = globList(3, "QNNT_JUNCTION_STRICT", &.{}),
+        .share = globList(4, "QNNT_JUNCTION_SHARE", &.{}),
+    });
 }
 
 // -- tests ------------------------------------------------------------------------------
