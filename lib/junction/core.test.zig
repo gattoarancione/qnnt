@@ -4,47 +4,81 @@
 
 const std = @import("std");
 const proto = @import("../proto/junction.zig");
+const noise = @import("../proto/noise.zig");
 const rules = @import("rules.zig");
 const core_mod = @import("core.zig");
 const Core = core_mod.Core;
 const testing = std.testing;
 
+// Static key pairs from fixed secrets (0x0a.. for site-a, and so on); the file names only
+// the public halves, as a real one does.
+const junction_secret: [32]u8 = @splat(0x10);
+
 const keys_text =
-    \\# id     key                               publish  subscribe     serve   request
-    \\site-a   000102030405060708090a0b0c0d0e0f  site-a/* *             site-a/* *
-    \\site-b   101112131415161718191a1b1c1d1e1f  site-b/* *             site-b/* *
-    \\dash     202122232425262728292a2b2c2d2e2f  -        site-a/pos    -        */status
-    \\open     303132333435363738393a3b3c3d3e3f  *        *             *        *
+    \\# id     public key                                                        publish  subscribe     serve   request
+    \\site-a   f77ff4b10788bfdca62ca0bb160d427cf5762d85f2b5cad6807ec9c3febbde09  site-a/* *             site-a/* *
+    \\site-b   73b2d8b76aa9b53660032bc8f5d8bee3a3ae4e3b3a7fd49ade81f7347a34aa68  site-b/* *             site-b/* *
+    \\dash     b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28  -        site-a/pos    -        */status
+    \\open     5855784cb3c8c796d84ac93e8f4a53dab0bb31e80960042cfa87f03a4293b308  *        *             *        *
 ;
+const pub_a = "f77ff4b10788bfdca62ca0bb160d427cf5762d85f2b5cad6807ec9c3febbde09";
+const pub_d = "b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28";
+
+fn secretOf(key_id: []const u8) [32]u8 {
+    const Names = enum { @"site-a", @"site-b", dash, open, stranger };
+    return @splat(switch (std.meta.stringToEnum(Names, key_id).?) {
+        .@"site-a" => 0x0a,
+        .@"site-b" => 0x0b,
+        .dash => 0x0d,
+        .open => 0x0e,
+        .stranger => 0x5e,
+    });
+}
 
 const Frame = struct { ch: u32, line: ?[]u8, data: ?[]u8 };
 
 const Party = struct {
     core: *Core,
     id: core_mod.ConnId,
+    transport: noise.Transport = .{ .send = .{}, .recv = .{} },
+    /// Wire bytes from the junction not yet a whole record, and frame bytes not yet a frame.
+    raw: std.ArrayList(u8) = .empty,
+    plain: std.ArrayList(u8) = .empty,
+    /// The last record `takeRecord` returned.
+    rec: std.ArrayList(u8) = .empty,
     got: std.ArrayList(Frame) = .empty,
     /// How far `next` has read into `got`.
     read: usize = 0,
 
-    fn keyOf(id: []const u8) []const u8 {
-        const k = std.mem.indexOf(u8, keys_text, id).?;
-        var it = std.mem.tokenizeAny(u8, keys_text[k..], " \n");
-        _ = it.next();
-        return it.next().?;
-    }
+    var eph_counter: u8 = 0x40;
 
+    /// The uplink's side of the handshake, as `qnnt-uplink` runs it. Refused: an error.
     fn open(core: *Core, key_id: []const u8, node: []const u8) !Party {
         var p: Party = .{ .core = core, .id = try core.accept() };
-        p.drain();
-        const hello = p.nextLine().?.hello;
-        var key_buf: [64]u8 = undefined;
-        const key = proto.parseKey(keyOf(key_id), &key_buf).?;
-        const nonce: proto.Nonce = @splat(0x42);
-        p.line(.{ .auth = .{ .node = node, .key_id = key_id, .mac = proto.authMac(key, hello.nonce, node), .nonce = nonce, .max_frame = 1 << 16 } });
+        errdefer p.deinit();
+        try p.handshake(secretOf(key_id), node);
         p.drain();
         const ok = p.nextLine() orelse return error.Refused;
-        try testing.expect(proto.macEql(ok.ok.mac, proto.okMac(key, hello.nonce, nonce, node)));
+        try testing.expect(ok == .ok);
         return p;
+    }
+
+    /// The three handshake messages; the junction's answer, if any, is left to `drain`.
+    fn handshake(p: *Party, secret: [32]u8, node: []const u8) !void {
+        eph_counter +%= 1;
+        var hs = noise.Handshake.init(.initiator, proto.prologue, try .fromSecret(secret), try .fromSecret(@splat(eph_counter)));
+        var buf: [1024]u8 = undefined;
+        p.record(try hs.writeMessage("", &buf));
+        const m2 = p.takeRecord() orelse return error.NoAnswer;
+        var payload: [64]u8 = undefined;
+        _ = try hs.readMessage(m2, &payload);
+        const junction_pub = (try noise.KeyPair.fromSecret(junction_secret)).public;
+        try testing.expectEqualSlices(u8, &junction_pub, &hs.remoteStatic().?);
+        var auth_buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&auth_buf);
+        try (proto.Line{ .auth = .{ .node = node, .max_frame = 1 << 20 } }).format(&w);
+        p.record(try hs.writeMessage(w.buffered(), &buf));
+        p.transport = hs.split();
     }
 
     fn deinit(p: *Party) void {
@@ -53,25 +87,64 @@ const Party = struct {
             if (f.data) |d| testing.allocator.free(d);
         }
         p.got.deinit(testing.allocator);
+        p.raw.deinit(testing.allocator);
+        p.plain.deinit(testing.allocator);
+        p.rec.deinit(testing.allocator);
+    }
+
+    /// Send one record as it is (a handshake message, or a forged one).
+    fn record(p: *Party, body: []const u8) void {
+        p.core.receive(p.id, &proto.recordHeader(body.len));
+        p.core.receive(p.id, body);
+    }
+
+    /// The next whole record the junction wrote, valid until the next call.
+    fn takeRecord(p: *Party) ?[]const u8 {
+        const out = p.core.pending(p.id);
+        p.raw.appendSlice(testing.allocator, out) catch unreachable;
+        p.core.sent(p.id, out.len);
+        const r = (proto.decodeRecord(p.raw.items, proto.max_record) catch unreachable) orelse return null;
+        p.rec.clearRetainingCapacity();
+        p.rec.appendSlice(testing.allocator, r.body) catch unreachable;
+        std.mem.copyForwards(u8, p.raw.items, p.raw.items[r.size..]);
+        p.raw.shrinkRetainingCapacity(p.raw.items.len - r.size);
+        return p.rec.items;
+    }
+
+    /// Encrypt frame-stream bytes and hand them to the junction, cut into records.
+    fn send(p: *Party, bytes: []const u8) void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            const n = @min(rest.len, proto.max_record_plain);
+            const sealed = testing.allocator.alloc(u8, n + noise.tag_len) catch unreachable;
+            defer testing.allocator.free(sealed);
+            p.record(p.transport.send.encrypt("", rest[0..n], sealed) catch unreachable);
+            rest = rest[n..];
+        }
     }
 
     fn line(p: *Party, l: proto.Line) void {
         var buf: [600]u8 = undefined;
-        p.core.receive(p.id, proto.encodeLine(&buf, l).?);
+        p.send(proto.encodeLine(&buf, l).?);
     }
 
     fn data(p: *Party, ch: u32, bytes: []const u8) void {
-        p.core.receive(p.id, &proto.header(.data, ch, bytes.len));
-        p.core.receive(p.id, bytes);
+        const frame = testing.allocator.alloc(u8, proto.header_len + bytes.len) catch unreachable;
+        defer testing.allocator.free(frame);
+        frame[0..proto.header_len].* = proto.header(.data, ch, bytes.len);
+        @memcpy(frame[proto.header_len..], bytes);
+        p.send(frame);
     }
 
     /// Read everything the junction has for this party.
     fn drain(p: *Party) void {
-        while (true) {
-            const out = p.core.pending(p.id);
-            if (out.len == 0) return;
+        while (p.takeRecord()) |sealed| {
+            const at = p.plain.items.len;
+            p.plain.resize(testing.allocator, at + sealed.len) catch unreachable;
+            const opened = p.transport.recv.decrypt("", sealed, p.plain.items[at..]) catch unreachable;
+            p.plain.shrinkRetainingCapacity(at + opened.len);
             var off: usize = 0;
-            while ((proto.decode(out[off..], 1 << 20) catch unreachable)) |f| {
+            while ((proto.decode(p.plain.items[off..], 1 << 20) catch unreachable)) |f| {
                 const copy = testing.allocator.dupe(u8, f.payload) catch unreachable;
                 p.got.append(testing.allocator, if (f.type == .line)
                     .{ .ch = 0, .line = copy, .data = null }
@@ -79,7 +152,8 @@ const Party = struct {
                     .{ .ch = f.channel, .line = null, .data = copy }) catch unreachable;
                 off += f.size;
             }
-            p.core.sent(p.id, off);
+            std.mem.copyForwards(u8, p.plain.items, p.plain.items[off..]);
+            p.plain.shrinkRetainingCapacity(p.plain.items.len - off);
         }
     }
 
@@ -148,7 +222,7 @@ var prng = std.Random.DefaultPrng.init(7);
 fn newCore(opts: core_mod.Options) !Core {
     var bad: usize = 0;
     const table = try rules.parse(testing.allocator, keys_text, &bad);
-    var c = Core.init(testing.allocator, opts, table, prng.random());
+    var c = Core.init(testing.allocator, opts, table, try .fromSecret(junction_secret), prng.random());
     c.now_us = 1_000_000;
     return c;
 }
@@ -157,39 +231,76 @@ const node_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const node_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const node_d = "dddddddddddddddddddddddddddddddd";
 
-test "the handshake proves both sides, and a wrong key gets silence and a delayed close" {
+test "the handshake proves both sides; an unknown key, old bytes or a replay get silence" {
     var core = try newCore(.{});
     defer core.deinit();
     var a = try Party.open(&core, "site-a", node_a);
     defer a.deinit();
+    try testing.expectEqualStrings("site-a", core.conns.get(a.id).?.keyId());
 
-    // A wrong MAC: nothing back, closed only after the delay.
-    var m: Party = .{ .core = &core, .id = try core.accept() };
-    defer m.deinit();
-    m.drain();
-    const hello = m.nextLine().?.hello;
-    m.line(.{ .auth = .{ .node = node_d, .key_id = "site-a", .mac = proto.authMac("not the key, but long enough", hello.nonce, node_d), .nonce = @splat(0), .max_frame = 4096 } });
-    m.drain();
-    try testing.expect(m.nextLine() == null);
-    try testing.expect(!core.shouldDrop(m.id));
-    core.now_us += core.opts.auth_fail_delay_us;
-    try testing.expect(core.shouldDrop(m.id));
-    core.disconnected(m.id);
-
-    // An unknown key id, and anything but jct-auth first, the same.
+    // A key the file does not list: the handshake itself completes (Noise cannot tell
+    // before the third message), and then nothing -- no jct-ok, closed after the delay.
     var u: Party = .{ .core = &core, .id = try core.accept() };
     defer u.deinit();
-    u.line(.{ .sub = .{ .ch = 1, .glob = "*" } });
+    try u.handshake(secretOf("stranger"), node_d);
     u.drain();
-    try testing.expectEqual(@as(usize, 1), u.got.items.len); // the hello, nothing more
-    try testing.expectEqual(@as(u64, 2), core.stats.auth_failures);
+    try testing.expectEqual(@as(usize, 0), u.got.items.len);
+    try testing.expect(!core.shouldDrop(u.id));
+    core.now_us += core.opts.auth_fail_delay_us;
+    try testing.expect(core.shouldDrop(u.id));
+    core.disconnected(u.id);
+
+    // A phase-1 uplink's first frame: not a record, refused the same way.
+    const old = try core.accept();
+    var buf: [128]u8 = undefined;
+    core.receive(old, proto.encodeLine(&buf, .{ .ping = {} }).?);
+    try testing.expectEqual(@as(usize, 0), core.pending(old).len);
+    try testing.expect(core.conns.get(old).?.state == .failed);
+
+    // A recorded third message, replayed into a new connection: its ephemeral is
+    // different, so the replay fails to decrypt.
+    var r: Party = .{ .core = &core, .id = try core.accept() };
+    defer r.deinit();
+    {
+        var hs = noise.Handshake.init(.initiator, proto.prologue, try .fromSecret(secretOf("site-a")), try .fromSecret(@splat(0x77)));
+        var m: [1024]u8 = undefined;
+        var rec: [1024]u8 = undefined;
+        r.record(try hs.writeMessage("", &m));
+        _ = r.takeRecord().?;
+        // The real third message went to another connection, whose answer was different.
+        var other: Party = .{ .core = &core, .id = try core.accept() };
+        defer other.deinit();
+        var hs2 = noise.Handshake.init(.initiator, proto.prologue, try .fromSecret(secretOf("site-a")), try .fromSecret(@splat(0x78)));
+        other.record(try hs2.writeMessage("", &m));
+        var pl: [64]u8 = undefined;
+        _ = try hs2.readMessage(other.takeRecord().?, &pl);
+        const m3 = try hs2.writeMessage("jct-auth node=x max_frame=4096", &rec);
+        r.record(m3);
+        try testing.expect(core.conns.get(r.id).?.state == .failed);
+    }
+
+    // After the handshake, one flipped bit in a record drops the connection at once.
+    var t = try Party.open(&core, "site-b", node_b);
+    defer t.deinit();
+    var frame_buf: [128]u8 = undefined;
+    const ping = proto.encodeLine(&frame_buf, .ping).?;
+    var sealed: [256]u8 = undefined;
+    const rec = try t.transport.send.encrypt("", ping, &sealed);
+    rec[3] ^= 0x20;
+    t.record(rec);
+    try testing.expect(core.shouldDrop(t.id));
+
+    // Before authenticating, a record above 1024 bytes is refused, not buffered.
+    const big = try core.accept();
+    core.receive(big, &proto.recordHeader(2000));
+    try testing.expect(core.conns.get(big).?.state == .failed);
 
     // Silent before authenticating: dropped at the handshake timeout.
     const s = try core.accept();
     core.now_us += core.opts.handshake_timeout_us;
     core.tick();
     try testing.expect(core.shouldDrop(s));
-    core.disconnected(s);
+    try testing.expectEqual(@as(u64, 4), core.stats.auth_failures);
 }
 
 test "one copy in, every subscriber out; globs match as topics.zig does; nobody hears itself" {
@@ -556,8 +667,8 @@ test "every verb is denied outside its rules, a glob is narrowed, and a reload c
 
     // Reload: site-a may no longer publish site-a/pos; dash may now read secrets.
     const narrowed =
-        \\site-a   000102030405060708090a0b0c0d0e0f  site-a/secret  *  site-a/*  *
-        \\dash     202122232425262728292a2b2c2d2e2f  -  site-a/*  -  */status
+        \\site-a   f77ff4b10788bfdca62ca0bb160d427cf5762d85f2b5cad6807ec9c3febbde09  site-a/secret  *  site-a/*  *
+        \\dash     b307ae8660efaed4d6a65f6640896892ea4a1f0075555c489d1312a2e1677c28  -  site-a/*  -  */status
     ;
     var bad: usize = 0;
     core.reload(try rules.parse(testing.allocator, narrowed, &bad));
@@ -578,7 +689,7 @@ test "a key removed on reload drops its connections" {
     var b = try Party.open(&core, "site-b", node_b);
     defer b.deinit();
     var bad: usize = 0;
-    core.reload(try rules.parse(testing.allocator, "site-a 000102030405060708090a0b0c0d0e0f *", &bad));
+    core.reload(try rules.parse(testing.allocator, "site-a " ++ pub_a ++ " *", &bad));
     try testing.expect(core.shouldDrop(b.id));
     core.disconnected(b.id);
 }
@@ -659,4 +770,29 @@ test "a connection dropping mid-call fails its legs, and a requester dropping en
     };
     try testing.expect(over);
     try testing.expectEqual(@as(usize, 0), core.calls.items.len);
+}
+
+test "a message larger than a record crosses in pieces, both ways, intact" {
+    var core = try newCore(.{ .max_frame = 1 << 20, .ring_bytes = 4 << 20 });
+    defer core.deinit();
+    var a = try Party.open(&core, "open", node_a);
+    defer a.deinit();
+    var b = try Party.open(&core, "open", node_b);
+    defer b.deinit();
+    a.line(.{ .@"pub" = .{ .ch = 1, .topic = "big/blob" } });
+    b.line(.{ .sub = .{ .ch = 1, .glob = "big/*" } });
+    a.drain();
+    b.drain();
+    // Three records' worth and a bit: 200 000 bytes, a pattern that shows any misplaced piece.
+    const blob = try testing.allocator.alloc(u8, 200_000);
+    defer testing.allocator.free(blob);
+    for (blob, 0..) |*x, i| x.* = @truncate(i *% 31 +% i / 251);
+    a.data(1, blob);
+    b.drain();
+    const ch = b.matchOf("big/blob").?;
+    var got: ?[]const u8 = null;
+    for (b.got.items) |f| if (f.data) |d| if (f.ch == ch) {
+        got = d;
+    };
+    try testing.expectEqualSlices(u8, blob, got.?);
 }

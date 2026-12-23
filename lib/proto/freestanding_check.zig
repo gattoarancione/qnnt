@@ -45,10 +45,26 @@ export fn qnnt_proto_check_stream(line: [*]const u8, len: usize, header: *const 
 }
 
 export fn qnnt_proto_check_junction(bytes: [*]const u8, len: usize, out: *[256]u8) usize {
-    const frame = (proto.junction.decode(bytes[0..len], proto.junction.preauth_max_frame) catch return 0) orelse return 0;
+    const frame = (proto.junction.decode(bytes[0..len], proto.junction.min_max_frame) catch return 0) orelse return 0;
     if (frame.type != .line) return 0;
     const line = proto.junction.Line.parse(frame.payload) orelse return 0;
-    const mac = proto.junction.authMac("a key of sixteen", @splat(0), "node");
     const again = proto.junction.encodeLine(out, line) orelse return 0;
-    return again.len + mac[0];
+    return again.len;
+}
+
+/// The uplink's side of the Noise handshake, as an MCU would run it (phase 4): the whole
+/// of X25519, ChaCha20-Poly1305 and BLAKE2s must build without an OS.
+export fn qnnt_proto_check_noise(secret: *const [32]u8, eph: *const [32]u8, reply: [*]const u8, reply_len: usize, out: *[256]u8) usize {
+    const noise = proto.noise;
+    const s = noise.KeyPair.fromSecret(secret.*) catch return 0;
+    const e = noise.KeyPair.fromSecret(eph.*) catch return 0;
+    var hs = noise.Handshake.init(.initiator, proto.junction.prologue, s, e);
+    const m1 = hs.writeMessage("", out) catch return 0;
+    var payload: [64]u8 = undefined;
+    _ = hs.readMessage(reply[0..reply_len], &payload) catch return m1.len;
+    const m3 = hs.writeMessage("jct-auth node=0 max_frame=1024", out) catch return 0;
+    var t = hs.split();
+    var sealed: [64]u8 = undefined;
+    _ = t.send.encrypt("", "ping", &sealed) catch return 0;
+    return m3.len + sealed[0];
 }

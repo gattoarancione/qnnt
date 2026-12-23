@@ -2,20 +2,24 @@
 //! (proposals/junction.md). Everything it decides is in lib/junction/core.zig; this is the
 //! poll loop that moves bytes between the core and its sockets.
 //!
-//!     qnnt-junction --keys junction.keys [--port 2224] [--bind 0.0.0.0]
+//!     qnnt-junction keygen junction.id          once: the junction's key pair
+//!     qnnt-junction --identity junction.id --keys junction.keys [--port 2224] [--bind 0.0.0.0]
 //!
-//! One thread, non-blocking sockets. SIGHUP rereads the key file; a rule change closes
-//! what it no longer allows. Authentication is required, but nothing is encrypted yet:
-//! on an open network, put it behind TLS termination or a WireGuard endpoint.
+//! One thread, non-blocking sockets. Every connection is a Noise_XX handshake: the uplink
+//! proves its key, which the key file names and gives rules to, and the junction proves
+//! its own, which every uplink pins. Everything after is encrypted. SIGHUP rereads the key
+//! file; a rule change closes what it no longer allows.
 
 const std = @import("std");
 const qnnt = @import("qnnt");
 const junction = qnnt.junction;
 
 const usage =
-    \\usage: qnnt-junction --keys <file> [options]
+    \\usage: qnnt-junction --identity <file> --keys <file> [options]
+    \\       qnnt-junction keygen <file>
     \\
-    \\  --keys <file>          key ids, keys and access rules (see proposals/junction.md)
+    \\  --identity <file>      the junction's key pair (`keygen` makes one)
+    \\  --keys <file>          each party's name, public key and access rules (proposals/junction.md)
     \\  --port <n>             listening port (default QNNT_JUNCTION_PORT, else 2224)
     \\  --bind <ipv4>          listening address (default 0.0.0.0)
     \\  --max-frame <bytes>    largest message (default 1048576)
@@ -56,9 +60,28 @@ fn readKeys(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !junction.rule
     defer gpa.free(text);
     var bad: usize = 0;
     return junction.rules.parse(gpa, text, &bad) catch |err| {
-        std.debug.print("junction: {s}: line {d} is not `id key [publish subscribe serve request transmit receive]`\n", .{ path, bad });
+        std.debug.print("junction: {s}: line {d} is not `name public-key [publish subscribe serve request transmit receive]`\n", .{ path, bad });
         return err;
     };
+}
+
+/// `keygen`: shared with qnnt-uplink, which has the same subcommand.
+pub fn keygen(io: std.Io, path: []const u8, who: []const u8) void {
+    var secret: [32]u8 = undefined;
+    io.random(&secret);
+    defer std.crypto.secureZero(u8, &secret);
+    const kp = junction.identity.generate(path, secret) catch |err| {
+        std.debug.print("{s}: cannot write {s}: {s}\n", .{ who, path, switch (err) {
+            error.Exists => "it exists already, and is not overwritten",
+            else => "error",
+        } });
+        std.process.exit(1);
+    };
+    // The public half on stdout alone, so it can be piped into a key file or a config.
+    var out: [80]u8 = undefined;
+    const line = std.fmt.bufPrint(&out, "{x}\n", .{&kp.public}) catch unreachable;
+    _ = std.c.write(1, line.ptr, line.len);
+    std.debug.print("{s}: wrote {s} (mode 0600); its public key is above\n", .{ who, path });
 }
 
 fn setNonBlocking(fd: std.c.fd_t) void {
@@ -92,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     var keys_path: ?[]const u8 = null;
+    var identity_path: ?[]const u8 = null;
     var port: u16 = junction.proto.default_port;
     if (init.environ_map.get("QNNT_JUNCTION_PORT")) |p| port = std.fmt.parseInt(u16, p, 10) catch port;
     var bind_text: []const u8 = "0.0.0.0";
@@ -100,8 +124,18 @@ pub fn main(init: std.process.Init) !void {
 
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
+    var first = true;
     while (args.next()) |arg| {
-        const Opt = enum { @"--keys", @"--port", @"--bind", @"--max-frame", @"--ring-bytes", @"--ring-messages", @"--status", @"--help", @"-h" };
+        defer first = false;
+        if (first and std.mem.eql(u8, arg, "keygen")) {
+            const out = args.next() orelse {
+                std.debug.print("usage: qnnt-junction keygen <file>\n", .{});
+                std.process.exit(2);
+            };
+            keygen(io, out, "junction");
+            return;
+        }
+        const Opt = enum { @"--identity", @"--keys", @"--port", @"--bind", @"--max-frame", @"--ring-bytes", @"--ring-messages", @"--status", @"--help", @"-h" };
         const opt = std.meta.stringToEnum(Opt, arg) orelse {
             std.debug.print("junction: unknown argument '{s}'\n\n{s}", .{ arg, usage });
             std.process.exit(2);
@@ -116,6 +150,7 @@ pub fn main(init: std.process.Init) !void {
         };
         switch (opt) {
             .@"--keys" => keys_path = v,
+            .@"--identity" => identity_path = v,
             .@"--port" => port = try std.fmt.parseInt(u16, v, 10),
             .@"--bind" => bind_text = v,
             .@"--max-frame" => opts.max_frame = try std.fmt.parseInt(u32, v, 10),
@@ -129,13 +164,21 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("junction: --keys is required: nobody connects without a key\n\n{s}", .{usage});
         std.process.exit(2);
     };
+    const id_path = identity_path orelse {
+        std.debug.print("junction: --identity is required: the uplinks check the junction's key\n\n{s}", .{usage});
+        std.process.exit(2);
+    };
+    const me = junction.identity.load(id_path, "junction") catch |err| {
+        std.debug.print("junction: {s}: {s}\n", .{ id_path, if (err == error.Malformed) "not an identity file (qnnt-junction keygen makes one)" else "cannot read it" });
+        std.process.exit(1);
+    };
     const table = readKeys(gpa, io, path) catch std.process.exit(1);
     const key_count = table.keys.len;
 
     var seed: [32]u8 = undefined;
     io.random(&seed);
     var csprng = std.Random.DefaultCsprng.init(seed);
-    var core = junction.Core.init(gpa, opts, table, csprng.random());
+    var core = junction.Core.init(gpa, opts, table, me, csprng.random());
     defer core.deinit();
     core.log_fn = logLine;
 
@@ -150,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
     std.posix.sigaction(.INT, &stop, null);
     std.posix.sigaction(.TERM, &stop, null);
 
-    std.debug.print("junction: listening on {s}:{d}, {d} key(s) from {s}; not encrypted -- keep it behind TLS or WireGuard on an open network\n", .{ bind_text, port, key_count, path });
+    std.debug.print("junction: listening on {s}:{d}, {d} key(s) from {s}; its public key, for the uplinks: {x}\n", .{ bind_text, port, key_count, path, &me.public });
 
     var peers: std.ArrayList(Peer) = .empty;
     defer {

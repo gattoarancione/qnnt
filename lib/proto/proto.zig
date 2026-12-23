@@ -13,6 +13,7 @@ pub const fed_entry = @import("fed_entry.zig");
 pub const fed_time = @import("fed_time.zig");
 pub const stream = @import("stream.zig");
 pub const junction = @import("junction.zig");
+pub const noise = @import("noise.zig");
 
 pub const NodeId = node_id.NodeId;
 pub const EntryKind = fed_entry.EntryKind;
@@ -32,4 +33,5 @@ test {
     _ = fed_time;
     _ = stream;
     _ = junction;
+    _ = noise;
 }

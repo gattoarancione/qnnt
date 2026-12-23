@@ -4,7 +4,7 @@
 //! topic rings and their cursors, request calls, access rules and keepalives. The caller
 //! owns the sockets and the clock, and moves bytes:
 //!
-//!     id = core.accept()            a connection arrived; the hello is queued for it
+//!     id = core.accept()            a connection arrived; its Noise handshake begins
 //!     core.receive(id, bytes)       bytes read from it
 //!     core.pending(id)              bytes to write to it; core.sent(id, n) after writing
 //!     core.tick()                   now and then, after setting core.now_us
@@ -12,6 +12,12 @@
 //!
 //! so the tests drive it with byte streams and no network, and the program around it
 //! (tools/qnnt_junction.zig) is a poll loop and nothing else.
+//!
+//! Every connection is a Noise_XX responder (`proto/noise.zig`) with the junction's static
+//! key. The static key the uplink proves is looked up in the key file, and that entry's
+//! name and rules are the connection's from then on. Below the records, everything is the
+//! plain frame stream of `proto/junction.zig`: the core decrypts as bytes arrive and
+//! encrypts as `pending` hands them out.
 //!
 //! The rules that make it a junction rather than a broker:
 //!
@@ -30,6 +36,7 @@
 
 const std = @import("std");
 const proto = @import("../proto/junction.zig");
+const noise = @import("../proto/noise.zig");
 const rules = @import("rules.zig");
 const topics = @import("../topics.zig");
 
@@ -147,14 +154,22 @@ const Chan = union(enum) {
 
 const Conn = struct {
     id: ConnId,
-    state: enum { hello, ready, failed } = .hello,
-    nonce: proto.Nonce,
+    state: enum { handshake, ready, failed } = .handshake,
+    hs: noise.Handshake,
+    transport: noise.Transport = .{ .send = .{}, .recv = .{} },
+    /// The static key the handshake proved.
+    static_key: [noise.key_len]u8 = @splat(0),
+    /// Bytes as read, records not yet whole.
+    raw: std.ArrayList(u8) = .empty,
+    /// Bytes to write, sealed: `out` is moved here by `pending`.
+    wire: std.ArrayList(u8) = .empty,
+    wire_start: usize = 0,
     node_buf: [64]u8 = undefined,
     node_len: usize = 0,
     key_id_buf: [64]u8 = undefined,
     key_id_len: usize = 0,
     key: ?*const rules.Key = null,
-    max_frame: u32 = proto.preauth_max_frame,
+    max_frame: u32 = proto.min_max_frame,
     in: std.ArrayList(u8) = .empty,
     out: std.ArrayList(u8) = .empty,
     out_start: usize = 0,
@@ -172,12 +187,12 @@ const Conn = struct {
         return c.node_buf[0..c.node_len];
     }
 
-    fn keyId(c: *const Conn) []const u8 {
+    pub fn keyId(c: *const Conn) []const u8 {
         return c.key_id_buf[0..c.key_id_len];
     }
 
     fn outLen(c: *const Conn) usize {
-        return c.out.items.len - c.out_start;
+        return c.out.items.len - c.out_start + c.wire.items.len - c.wire_start;
     }
 };
 
@@ -185,6 +200,8 @@ pub const Core = struct {
     gpa: std.mem.Allocator,
     opts: Options,
     table: rules.Table,
+    /// The junction's own static key pair: uplinks pin its public half.
+    identity: noise.KeyPair,
     rng: std.Random,
     now_us: u64 = 0,
     log_fn: ?LogFn = null,
@@ -203,12 +220,14 @@ pub const Core = struct {
     /// Counters, for the status line and the tests.
     stats: struct { messages_in: u64 = 0, messages_out: u64 = 0, skipped: u64 = 0, slow_closes: u64 = 0, denied: u64 = 0, auth_failures: u64 = 0 } = .{},
 
-    /// Takes ownership of `table`.
-    pub fn init(gpa: std.mem.Allocator, opts: Options, table: rules.Table, rng: std.Random) Core {
+    /// Takes ownership of `table`. `rng` must be a CSPRNG: it makes every handshake's
+    /// ephemeral key.
+    pub fn init(gpa: std.mem.Allocator, opts: Options, table: rules.Table, identity: noise.KeyPair, rng: std.Random) Core {
         return .{
             .gpa = gpa,
             .opts = opts,
             .table = table,
+            .identity = identity,
             .rng = rng,
             .conns = .init(gpa),
             .topics = .init(gpa),
@@ -239,23 +258,24 @@ pub const Core = struct {
 
     // ------------------------------------------------------------ the I/O side's calls
 
-    /// A connection arrived. Its hello is queued at once.
+    /// A connection arrived. The uplink speaks first.
     pub fn accept(core: *Core) !ConnId {
         const c = try core.gpa.create(Conn);
         errdefer core.gpa.destroy(c);
+        var eph: [noise.key_len]u8 = undefined;
+        core.rng.bytes(&eph);
         c.* = .{
             .id = core.next_conn,
-            .nonce = undefined,
+            .hs = .init(.responder, proto.prologue, core.identity, try noise.KeyPair.fromSecret(eph)),
             .channels = .init(core.gpa),
             .opened_us = core.now_us,
             .last_rx_us = core.now_us,
             .last_ping_us = core.now_us,
         };
-        core.rng.bytes(&c.nonce);
+        std.crypto.secureZero(u8, &eph);
         core.next_conn +%= 1;
         if (core.next_conn == 0) core.next_conn = 1;
         try core.conns.put(c.id, c);
-        core.sendLine(c, .{ .hello = .{ .version = proto.version, .nonce = c.nonce } });
         return c.id;
     }
 
@@ -264,12 +284,44 @@ pub const Core = struct {
         const c = core.conns.get(id) orelse return;
         if (c.dead or c.state == .failed) return;
         c.last_rx_us = core.now_us;
-        c.in.appendSlice(core.gpa, bytes) catch {
+        c.raw.appendSlice(core.gpa, bytes) catch {
             c.dead = true;
             return;
         };
         var off: usize = 0;
         while (!c.dead and c.state != .failed) {
+            const cap = if (c.state == .ready) proto.max_record else proto.preauth_max_record;
+            const rec = proto.decodeRecord(c.raw.items[off..], cap) catch {
+                if (c.state == .ready) {
+                    core.log("{s}: a malformed record; dropping the connection", .{core.who(c)});
+                    c.dead = true;
+                } else core.failAuth(c, "not a version-2 handshake");
+                break;
+            } orelse break;
+            off += rec.size;
+            if (c.state == .handshake) core.handshake(c, rec.body) else core.record(c, rec.body);
+        }
+        const rest = c.raw.items.len - off;
+        std.mem.copyForwards(u8, c.raw.items[0..rest], c.raw.items[off..]);
+        c.raw.shrinkRetainingCapacity(rest);
+    }
+
+    /// One transport record: open it, and read the frames it completes.
+    fn record(core: *Core, c: *Conn, body: []const u8) void {
+        const at = c.in.items.len;
+        c.in.resize(core.gpa, at + body.len) catch {
+            c.dead = true;
+            return;
+        };
+        const plain = c.transport.recv.decrypt("", body, c.in.items[at..]) catch {
+            // Tampered, replayed or out of step: nothing more from it can be trusted.
+            core.log("{s}: a record failed to authenticate; dropping the connection", .{core.who(c)});
+            c.dead = true;
+            return;
+        };
+        c.in.shrinkRetainingCapacity(at + plain.len);
+        var off: usize = 0;
+        while (!c.dead) {
             const f = proto.decode(c.in.items[off..], c.max_frame) catch {
                 core.log("{s}: a malformed frame; dropping the connection", .{core.who(c)});
                 c.dead = true;
@@ -284,26 +336,50 @@ pub const Core = struct {
         c.in.shrinkRetainingCapacity(rest);
     }
 
-    /// What to write to `id` now. Tops the buffer up from the connection's cursors first.
+    /// What to write to `id` now. Tops the buffer up from the connection's cursors, then
+    /// seals what is new into records.
     pub fn pending(core: *Core, id: ConnId) []const u8 {
         const c = core.conns.get(id) orelse return &.{};
         core.fill(c);
-        return c.out.items[c.out_start..];
+        core.seal(c);
+        return c.wire.items[c.wire_start..];
     }
 
     /// `n` bytes of what `pending` returned were written.
     pub fn sent(core: *Core, id: ConnId, n: usize) void {
         const c = core.conns.get(id) orelse return;
-        c.out_start += n;
-        if (c.out_start == c.out.items.len) {
-            c.out.clearRetainingCapacity();
-            c.out_start = 0;
-        } else if (c.out_start > 64 * 1024 and c.out_start * 2 > c.out.items.len) {
-            const rest = c.out.items.len - c.out_start;
-            std.mem.copyForwards(u8, c.out.items[0..rest], c.out.items[c.out_start..]);
-            c.out.shrinkRetainingCapacity(rest);
-            c.out_start = 0;
+        c.wire_start += n;
+        if (c.wire_start == c.wire.items.len) {
+            c.wire.clearRetainingCapacity();
+            c.wire_start = 0;
+        } else if (c.wire_start > 64 * 1024 and c.wire_start * 2 > c.wire.items.len) {
+            const rest = c.wire.items.len - c.wire_start;
+            std.mem.copyForwards(u8, c.wire.items[0..rest], c.wire.items[c.wire_start..]);
+            c.wire.shrinkRetainingCapacity(rest);
+            c.wire_start = 0;
         }
+    }
+
+    /// The frame stream waiting in `out`, cut into records and encrypted onto `wire`.
+    fn seal(core: *Core, c: *Conn) void {
+        if (c.state != .ready) return;
+        var plain = c.out.items[c.out_start..];
+        while (plain.len != 0) {
+            const n = @min(plain.len, proto.max_record_plain);
+            const at = c.wire.items.len;
+            c.wire.resize(core.gpa, at + proto.record_header + n + noise.tag_len) catch {
+                c.dead = true;
+                return;
+            };
+            c.wire.items[at..][0..proto.record_header].* = proto.recordHeader(n + noise.tag_len);
+            _ = c.transport.send.encrypt("", plain[0..n], c.wire.items[at + proto.record_header ..]) catch {
+                c.dead = true;
+                return;
+            };
+            plain = plain[n..];
+        }
+        c.out.clearRetainingCapacity();
+        c.out_start = 0;
     }
 
     /// Whether the I/O side should close `id` now (and then call `disconnected`).
@@ -337,6 +413,8 @@ pub const Core = struct {
         c.cursors.deinit(core.gpa);
         c.in.deinit(core.gpa);
         c.out.deinit(core.gpa);
+        c.raw.deinit(core.gpa);
+        c.wire.deinit(core.gpa);
         if (c.state == .ready) core.log("{s}: disconnected", .{core.who(c)});
         core.gpa.destroy(c);
     }
@@ -346,7 +424,7 @@ pub const Core = struct {
         var it = core.conns.valueIterator();
         while (it.next()) |cp| {
             const c = cp.*;
-            if (c.state == .hello and core.now_us -| c.opened_us >= core.opts.handshake_timeout_us) c.dead = true;
+            if (c.state == .handshake and core.now_us -| c.opened_us >= core.opts.handshake_timeout_us) c.dead = true;
             if (c.state != .ready) continue;
             if (core.now_us -| c.last_rx_us >= core.opts.dead_after_us) {
                 core.log("{s}: silent for {d} s; dropping it", .{ core.who(c), core.opts.dead_after_us / std.time.us_per_s });
@@ -384,8 +462,12 @@ pub const Core = struct {
         while (conns.next()) |cp| {
             const c = cp.*;
             if (c.state != .ready) continue;
-            c.key = core.table.find(c.keyId());
-            if (c.key == null) {
+            c.key = core.table.findByPublic(c.static_key);
+            if (c.key) |k| {
+                // Renamed in the file: the same party under its new name.
+                c.key_id_len = @min(k.id.len, c.key_id_buf.len);
+                @memcpy(c.key_id_buf[0..c.key_id_len], k.id[0..c.key_id_len]);
+            } else {
                 core.log("{s}: its key is no longer in the key file; dropping it", .{core.who(c)});
                 c.dead = true;
             }
@@ -435,39 +517,61 @@ pub const Core = struct {
     }
 
     fn frame(core: *Core, c: *Conn, f: proto.Frame) void {
-        switch (c.state) {
-            .hello => {
-                const line = if (f.type == .line) proto.Line.parse(f.payload) else null;
-                if (line != null and line.? == .auth) core.authenticate(c, line.?.auth) else core.failAuth(c, "no jct-auth");
+        if (c.state != .ready) return;
+        switch (f.type) {
+            .line => if (proto.Line.parse(f.payload)) |line| core.handleLine(c, line) else {
+                core.log("{s}: unreadable line '{s}', ignored", .{ core.who(c), f.payload[0..@min(f.payload.len, 80)] });
             },
-            .ready => switch (f.type) {
-                .line => if (proto.Line.parse(f.payload)) |line| core.handleLine(c, line) else {
-                    core.log("{s}: unreadable line '{s}', ignored", .{ core.who(c), f.payload[0..@min(f.payload.len, 80)] });
-                },
-                .data => core.handleData(c, f.channel, f.payload),
-                _ => {}, // a later version's
-            },
-            .failed => {},
+            .data => core.handleData(c, f.channel, f.payload),
+            _ => {}, // a later version's
         }
     }
 
-    fn authenticate(core: *Core, c: *Conn, a: proto.Auth) void {
-        const key = core.table.find(a.key_id) orelse return core.failAuth(c, "unknown key id");
-        if (!proto.macEql(a.mac, proto.authMac(key.key, c.nonce, a.node))) return core.failAuth(c, "wrong mac");
+    /// A handshake message from the uplink: the first gets the junction's answer, the
+    /// third names the party.
+    fn handshake(core: *Core, c: *Conn, msg: []const u8) void {
+        var payload_buf: [proto.preauth_max_record]u8 = undefined;
+        const payload = c.hs.readMessage(msg, &payload_buf) catch |err| return core.failAuth(c, switch (err) {
+            error.Decrypt => "a handshake message failed to authenticate",
+            error.WeakKey => "a low-order public key",
+            else => "a malformed handshake message",
+        });
+        if (!c.hs.finished()) {
+            var reply: [proto.record_header + 128]u8 = undefined;
+            const m2 = c.hs.writeMessage("", reply[proto.record_header..]) catch return core.failAuth(c, "a low-order public key");
+            reply[0..proto.record_header].* = proto.recordHeader(m2.len);
+            c.wire.appendSlice(core.gpa, reply[0 .. proto.record_header + m2.len]) catch {
+                c.dead = true;
+            };
+            return;
+        }
+        const rs = c.hs.remoteStatic().?;
+        const line = proto.Line.parse(payload) orelse return core.failAuth(c, "no jct-auth in the handshake");
+        if (line != .auth) return core.failAuth(c, "no jct-auth in the handshake");
+        const key = core.table.findByPublic(rs) orelse {
+            var hex_buf: [16]u8 = undefined;
+            const short = std.fmt.bufPrint(&hex_buf, "{x}", .{rs[0..8]}) catch "?";
+            core.log("refused a connection: key {s}… is not in the key file", .{short});
+            return core.failAuth(c, null);
+        };
+        const a = line.auth;
+        c.transport = c.hs.split();
+        c.static_key = rs;
         c.key = key;
         c.node_len = a.node.len;
         @memcpy(c.node_buf[0..a.node.len], a.node);
-        c.key_id_len = a.key_id.len;
-        @memcpy(c.key_id_buf[0..a.key_id.len], a.key_id);
-        c.max_frame = @max(proto.preauth_max_frame, @min(a.max_frame, core.opts.max_frame));
+        c.key_id_len = @min(key.id.len, c.key_id_buf.len);
+        @memcpy(c.key_id_buf[0..c.key_id_len], key.id[0..c.key_id_len]);
+        c.max_frame = @max(proto.min_max_frame, @min(a.max_frame, core.opts.max_frame));
         c.state = .ready;
-        core.sendLine(c, .{ .ok = .{ .mac = proto.okMac(key.key, c.nonce, a.nonce, a.node), .max_frame = c.max_frame, .time_us = core.now_us } });
+        core.sendLine(c, .{ .ok = .{ .max_frame = c.max_frame, .time_us = core.now_us, .name = c.keyId() } });
         core.log("{s}: connected, node {s}, max_frame {d}", .{ c.keyId(), c.node(), c.max_frame });
     }
 
-    fn failAuth(core: *Core, c: *Conn, why: []const u8) void {
+    /// Refused: no answer, and the connection closed after a delay, so probing is slow.
+    fn failAuth(core: *Core, c: *Conn, why: ?[]const u8) void {
         core.stats.auth_failures += 1;
-        core.log("refused a connection: {s}", .{why});
+        if (why) |w| core.log("refused a connection: {s}", .{w});
         c.state = .failed;
         c.close_at_us = core.now_us + core.opts.auth_fail_delay_us;
     }

@@ -1,11 +1,13 @@
 //! The junction's key file: who may connect, and what each may do (proposals/junction.md,
 //! "Access").
 //!
-//!     # key id     key (hex)       publish      subscribe       serve       request    transmit  receive
-//!     site-a       9f3c…           site-a/*     *               site-a/*    *          -         -
-//!     lte-17       41ab…           vehicle/17/* vehicle/17/cmd  -           -          -         vehicle/17/setpoint
+//!     # id         public key (64 hex)   publish      subscribe       serve       request    transmit  receive
+//!     site-a       f77ff4b1…             site-a/*     *               site-a/*    *          -         -
+//!     lte-17       73b2d8b7…             vehicle/17/* vehicle/17/cmd  -           -          -         vehicle/17/setpoint
 //!
-//! One key per line: an id, the key in hex (at least 16 bytes), then one field per verb, each
+//! One party per line: a name, its X25519 public key in hex -- the one its Noise handshake
+//! proves it holds, so the key is the identity and nothing secret is in this file -- then
+//! one field per verb, each
 //! a comma-separated list of globs or `-` for none. Globs are the library's (`lib/topics.zig`):
 //! `*` crosses `/`. Missing trailing fields mean none. `transmit` and `receive` are read and
 //! kept for when the junction carries receive/transmit (phase 5).
@@ -13,13 +15,14 @@
 const std = @import("std");
 const topics = @import("../topics.zig");
 const proto = @import("../proto/junction.zig");
+const noise = @import("../proto/noise.zig");
 
 pub const Verb = enum { publish, subscribe, serve, request, transmit, receive };
 const verb_count = @typeInfo(Verb).@"enum".fields.len;
 
 pub const Key = struct {
     id: []const u8,
-    key: []const u8,
+    public: [noise.key_len]u8,
     globs: [verb_count][]const []const u8,
 
     /// Whether `name` is allowed for `verb`.
@@ -53,6 +56,12 @@ pub const Table = struct {
         for (t.keys) |*k| if (std.mem.eql(u8, k.id, id)) return k;
         return null;
     }
+
+    /// The entry for the static key a handshake proved.
+    pub fn findByPublic(t: *const Table, public: [noise.key_len]u8) ?*const Key {
+        for (t.keys) |*k| if (std.crypto.timing_safe.eql([noise.key_len]u8, k.public, public)) return k;
+        return null;
+    }
 };
 
 pub const ParseError = error{ OutOfMemory, BadKeyFile };
@@ -75,9 +84,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8, bad_line: *usize) ParseEr
         const id = it.next() orelse continue;
         if (id.len > 64) return error.BadKeyFile;
         for (id) |c| if (c < 0x21 or c == 0x7f) return error.BadKeyFile;
-        var key_buf: [256]u8 = undefined;
-        const key = proto.parseKey(it.next() orelse return error.BadKeyFile, &key_buf) orelse return error.BadKeyFile;
-        var k: Key = .{ .id = try a.dupe(u8, id), .key = try a.dupe(u8, key), .globs = @splat(&.{}) };
+        const public = noise.parseKey(it.next() orelse return error.BadKeyFile) orelse return error.BadKeyFile;
+        var k: Key = .{ .id = try a.dupe(u8, id), .public = public, .globs = @splat(&.{}) };
         for (0..verb_count) |v| {
             const field = it.next() orelse break;
             if (std.mem.eql(u8, field, "-")) continue;
@@ -90,7 +98,9 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8, bad_line: *usize) ParseEr
             k.globs[v] = try globs.toOwnedSlice(a);
         }
         if (it.next() != null) return error.BadKeyFile;
-        for (keys.items) |other| if (std.mem.eql(u8, other.id, k.id)) return error.BadKeyFile;
+        // One name per key and one key per name: a key listed twice would make its rules
+        // depend on the order of the file.
+        for (keys.items) |other| if (std.mem.eql(u8, other.id, k.id) or std.mem.eql(u8, &other.public, &k.public)) return error.BadKeyFile;
         try keys.append(a, k);
     }
     bad_line.* = 0;
@@ -102,9 +112,9 @@ const testing = std.testing;
 test "a key file is read field by field, and `-` and missing fields allow nothing" {
     const text =
         \\# id   key                               publish   subscribe       serve     request
-        \\site-a 000102030405060708090a0b0c0d0e0f  site-a/*  *               site-a/*  *
-        \\lte-17 101112131415161718191a1b1c1d1e1f  vehicle/17/* vehicle/17/cmd - - - vehicle/17/setpoint
-        \\dash   202122232425262728292a2b2c2d2e2f  -  vehicle/*/pos,site-a/imu
+        \\site-a a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0  site-a/*  *               site-a/*  *
+        \\lte-17 b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0  vehicle/17/* vehicle/17/cmd - - - vehicle/17/setpoint
+        \\dash   c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0  -  vehicle/*/pos,site-a/imu
     ;
     var bad: usize = 0;
     var t = try parse(testing.allocator, text, &bad);
@@ -124,7 +134,9 @@ test "a key file is read field by field, and `-` and missing fields allow nothin
     try testing.expect(d.allows(.subscribe, "site-a/imu"));
     try testing.expect(!d.allows(.subscribe, "vehicle/9/cmd"));
     try testing.expect(!d.any(.request));
-    try testing.expectEqual(@as([]const u8, &.{ 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f }).len, d.key.len);
+    try testing.expectEqual(@as(u8, 0xc0), d.public[31]);
+    try testing.expect(t.findByPublic(@splat(0xb0)) == l);
+    try testing.expect(t.findByPublic(@splat(0x99)) == null);
     try testing.expect(t.find("nobody") == null);
     // Narrowing is judged on the pattern's text.
     try testing.expect(a.covers(.subscribe, "site-b/*"));
@@ -133,11 +145,12 @@ test "a key file is read field by field, and `-` and missing fields allow nothin
 
 test "a malformed key file is refused whole, with the line that broke it" {
     const cases = [_]struct { text: []const u8, line: usize }{
-        .{ .text = "a 0011", .line = 1 }, // key too short
-        .{ .text = "a zz0102030405060708090a0b0c0d0e0f", .line = 1 }, // not hex
+        .{ .text = "a 000102030405060708090a0b0c0d0e0f", .line = 1 }, // a phase-1 secret, not a public key
+        .{ .text = "a zz0102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f", .line = 1 }, // not hex
         .{ .text = "\n\na", .line = 3 }, // no key
-        .{ .text = "a 000102030405060708090a0b0c0d0e0f - - - - - - extra", .line = 1 },
-        .{ .text = "a 000102030405060708090a0b0c0d0e0f\na 000102030405060708090a0b0c0d0e0f", .line = 2 },
+        .{ .text = "a 000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f - - - - - - extra", .line = 1 },
+        .{ .text = "a 000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f\na 101112131415161718191a1b1c1d1e1f101112131415161718191a1b1c1d1e1f", .line = 2 }, // a name twice
+        .{ .text = "a 000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f\nb 000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f", .line = 2 }, // a key twice
     };
     for (cases) |c| {
         var bad: usize = 0;

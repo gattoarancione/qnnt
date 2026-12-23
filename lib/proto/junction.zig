@@ -1,5 +1,6 @@
 //! The uplink protocol between a junction and the parties that dial it
-//! (proposals/junction.md): framing, the lines on channel 0, and the handshake's MACs.
+//! (proposals/junction.md): records, framing and the lines on channel 0. The handshake's
+//! cryptography is `noise.zig`.
 //! Pure, with no allocator and no I/O, so the junction, `qnnt-uplink`, and later the
 //! library and the MCU core all parse the same bytes the same way.
 //!
@@ -14,17 +15,20 @@
 //! junction sets the top bit on the ones it opens (`match`, `call`), so the two never
 //! collide and neither has to ask.
 //!
-//! The handshake, before anything else, as lines:
+//! Underneath, everything travels in **records**, `u16 length (big-endian) · bytes`. The
+//! first three are a Noise_XX handshake (`noise.zig`), prologue `qnnt-jct-2`:
 //!
-//!     J: jct-hello 1 nonce=<32 hex>
-//!     U: jct-auth node=<node id> key=<key id> mac=<64 hex> nonce=<32 hex> max_frame=<n>
-//!     J: jct-ok mac=<64 hex> max_frame=<n> time=<µs>
+//!     U → J   e                                   (32 bytes)
+//!     J → U   e, ee, s, es                        the junction's static key, encrypted
+//!     U → J   s, se, payload "jct-auth node=<node id> max_frame=<n>"
 //!
-//! where the uplink's mac is HMAC-SHA256(K, "qnnt-jct-auth-v1" ‖ nonce_J ‖ node) and the
-//! junction's HMAC-SHA256(K, "qnnt-jct-ok-v1" ‖ nonce_J ‖ nonce_U ‖ node). The labels keep
-//! one side's MAC from ever being usable as the other's, and binding both nonces keeps a
-//! junction's answer from being replayed into another connection. A wrong MAC is answered
-//! by closing, after a delay, with no reason given.
+//! The uplink checks the junction's static key against the one it was given before it
+//! sends its own; the junction looks the uplink's static key up in its key file, which
+//! names it and says what it may do. An unknown key gets no answer and a delayed close.
+//! Then every record is a transport message: the frame stream below, cut into pieces of
+//! at most `max_record_plain` bytes and sealed with ChaCha20-Poly1305, one nonce per
+//! record in each direction. A record that fails to open ends the connection. The first
+//! frame from the junction is the line `jct-ok max_frame=<n> time=<µs>`.
 //!
 //! Then declarations, both ways (see `Line`). Data for a topic flows only after the
 //! junction says `want`: a publisher declares, then stays silent until someone somewhere
@@ -32,17 +36,29 @@
 
 const std = @import("std");
 
-pub const version: u8 = 1;
+pub const version: u8 = 2;
+
+/// Bound into the handshake: a party speaking another version fails it.
+pub const prologue = "qnnt-jct-2";
+
+/// A record's length field.
+pub const record_header = 2;
+pub const max_record: usize = 65535;
+/// The most frame-stream bytes one transport record carries: the record less its tag.
+pub const max_record_plain: usize = max_record - 16;
 
 /// The well-known port, after the registry's 2222 and federation's 2223.
 pub const default_port: u16 = 2224;
 
 pub const header_len = 9;
 
-/// The largest frame either side accepts before `jct-ok` has settled the real limit:
-/// enough for the handshake lines, small enough that an unauthenticated peer cannot make
-/// the junction buffer much.
-pub const preauth_max_frame: u32 = 1024;
+/// The largest record either side accepts before the handshake is over: enough for its
+/// messages, small enough that an unauthenticated peer cannot make the junction buffer much.
+pub const preauth_max_record: usize = 1024;
+
+/// Frames are at least this large whatever was negotiated, so `jct-ok` and the
+/// declarations always fit.
+pub const min_max_frame: u32 = 1024;
 
 /// The bit the junction sets on the channels it opens.
 pub const junction_channel_bit: u32 = 0x8000_0000;
@@ -99,54 +115,29 @@ pub fn decode(buf: []const u8, max_payload: u32) DecodeError!?Frame {
     return .{ .type = frame_type, .channel = channel, .payload = buf[9 .. 4 + @as(usize, len)], .size = 4 + @as(usize, len) };
 }
 
-// ---------------------------------------------------------------- handshake
+// ---------------------------------------------------------------- records
 
-pub const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
-pub const Nonce = [16]u8;
-pub const Mac = [Hmac.mac_length]u8;
+pub const Record = struct {
+    body: []const u8,
+    /// Bytes the record took in the buffer, header included.
+    size: usize,
+};
 
-const auth_label = "qnnt-jct-auth-v1";
-const ok_label = "qnnt-jct-ok-v1";
-
-/// The uplink's proof that it holds `key`, for the junction's nonce.
-pub fn authMac(key: []const u8, junction_nonce: Nonce, node: []const u8) Mac {
-    var h = Hmac.init(key);
-    h.update(auth_label);
-    h.update(&junction_nonce);
-    h.update(node);
-    var out: Mac = undefined;
-    h.final(&out);
-    return out;
+/// The next whole record at the start of `buf`, or null when more bytes are needed. An
+/// empty record, or one above `max_body`, ends the connection: nothing after it can be
+/// trusted to be in step. (A version-1 junction's first bytes read as an empty record.)
+pub fn decodeRecord(buf: []const u8, max_body: usize) error{BadLength}!?Record {
+    if (buf.len < record_header) return null;
+    const len = std.mem.readInt(u16, buf[0..2], .big);
+    if (len == 0 or len > max_body) return error.BadLength;
+    if (buf.len < record_header + @as(usize, len)) return null;
+    return .{ .body = buf[record_header..][0..len], .size = record_header + @as(usize, len) };
 }
 
-/// The junction's proof that it holds `key` too, bound to both nonces.
-pub fn okMac(key: []const u8, junction_nonce: Nonce, uplink_nonce: Nonce, node: []const u8) Mac {
-    var h = Hmac.init(key);
-    h.update(ok_label);
-    h.update(&junction_nonce);
-    h.update(&uplink_nonce);
-    h.update(node);
-    var out: Mac = undefined;
-    h.final(&out);
-    return out;
-}
-
-/// Constant-time, so a wrong MAC takes as long to refuse wherever it differs.
-pub fn macEql(a: Mac, b: Mac) bool {
-    return std.crypto.timing_safe.eql(Mac, a, b);
-}
-
-fn parseHex(comptime T: type, text: []const u8) ?T {
-    var out: T = undefined;
-    if (text.len != out.len * 2) return null;
-    _ = std.fmt.hexToBytes(&out, text) catch return null;
-    return out;
-}
-
-/// A key as the key file and the uplink's configuration write it: hex, at least 16 bytes.
-pub fn parseKey(text: []const u8, out: []u8) ?[]const u8 {
-    if (text.len % 2 != 0 or text.len / 2 > out.len or text.len < 32) return null;
-    return std.fmt.hexToBytes(out, text) catch null;
+pub fn recordHeader(body_len: usize) [record_header]u8 {
+    var h: [record_header]u8 = undefined;
+    std.mem.writeInt(u16, &h, @intCast(body_len), .big);
+    return h;
 }
 
 // ---------------------------------------------------------------- lines
@@ -167,14 +158,15 @@ pub const From = struct { ch: u32, node: []const u8, procedure: []const u8 };
 pub const End = struct { ch: u32, answered: u32, asked: u32 };
 pub const Count = struct { ch: u32, n: u64 };
 pub const Close = struct { ch: u32, reason: []const u8 = "" };
-pub const Hello = struct { version: u8, nonce: Nonce };
-pub const Auth = struct { node: []const u8, key_id: []const u8, mac: Mac, nonce: Nonce, max_frame: u32 };
-pub const Ok = struct { mac: Mac, max_frame: u32, time_us: u64 };
+pub const Auth = struct { node: []const u8, max_frame: u32 };
+/// `name` is the key file's name for the party, so it can say who it was taken for.
+pub const Ok = struct { max_frame: u32, time_us: u64, name: []const u8 = "" };
 
 /// One line on channel 0. `parse` borrows from the text it was given.
 pub const Line = union(enum) {
-    hello: Hello,
+    /// U → J, inside the handshake's third message.
     auth: Auth,
+    /// J → U, the first frame after the handshake.
     ok: Ok,
     /// U → J: I publish this topic on `ch`.
     @"pub": Pub,
@@ -210,56 +202,38 @@ pub const Line = union(enum) {
     pub fn parse(text: []const u8) ?Line {
         var it = std.mem.tokenizeScalar(u8, text, ' ');
         const verb = it.next() orelse return null;
-        const V = enum { @"jct-hello", @"jct-auth", @"jct-ok", @"pub", sub, serve, req, procs, match, offer, withdraw, call, from, end, want, quiet, skipped, close, ping, pong };
+        const V = enum { @"jct-auth", @"jct-ok", @"pub", sub, serve, req, procs, match, offer, withdraw, call, from, end, want, quiet, skipped, close, ping, pong };
         const v = std.meta.stringToEnum(V, verb) orelse return null;
         switch (v) {
-            .@"jct-hello" => {
-                const ver = std.fmt.parseInt(u8, it.next() orelse return null, 10) catch return null;
-                var nonce: ?Nonce = null;
-                while (it.next()) |t| if (value(t, "nonce")) |x| {
-                    nonce = parseHex(Nonce, x) orelse return null;
-                };
-                return .{ .hello = .{ .version = ver, .nonce = nonce orelse return null } };
-            },
             .@"jct-auth" => {
-                var a: Auth = .{ .node = "", .key_id = "", .mac = undefined, .nonce = undefined, .max_frame = 0 };
+                var a: Auth = .{ .node = "", .max_frame = 0 };
                 var seen: u8 = 0;
                 while (it.next()) |t| {
                     if (value(t, "node")) |x| {
                         a.node = x;
                         seen |= 1;
-                    } else if (value(t, "key")) |x| {
-                        a.key_id = x;
-                        seen |= 2;
-                    } else if (value(t, "mac")) |x| {
-                        a.mac = parseHex(Mac, x) orelse return null;
-                        seen |= 4;
-                    } else if (value(t, "nonce")) |x| {
-                        a.nonce = parseHex(Nonce, x) orelse return null;
-                        seen |= 8;
                     } else if (value(t, "max_frame")) |x| {
                         a.max_frame = std.fmt.parseInt(u32, x, 10) catch return null;
-                        seen |= 16;
+                        seen |= 2;
                     }
                 }
-                if (seen != 31 or a.node.len == 0 or a.key_id.len == 0 or a.node.len > 64) return null;
+                if (seen != 3 or a.node.len == 0 or a.node.len > 64) return null;
                 return .{ .auth = a };
             },
             .@"jct-ok" => {
-                var o: Ok = .{ .mac = undefined, .max_frame = 0, .time_us = 0 };
-                var seen: u8 = 0;
+                var o: Ok = .{ .max_frame = 0, .time_us = 0 };
+                var seen = false;
                 while (it.next()) |t| {
-                    if (value(t, "mac")) |x| {
-                        o.mac = parseHex(Mac, x) orelse return null;
-                        seen |= 1;
-                    } else if (value(t, "max_frame")) |x| {
+                    if (value(t, "max_frame")) |x| {
                         o.max_frame = std.fmt.parseInt(u32, x, 10) catch return null;
-                        seen |= 2;
+                        seen = true;
                     } else if (value(t, "time")) |x| {
                         o.time_us = std.fmt.parseInt(u64, x, 10) catch return null;
+                    } else if (value(t, "name")) |x| {
+                        o.name = x;
                     }
                 }
-                if (seen != 3) return null;
+                if (!seen) return null;
                 return .{ .ok = o };
             },
             .@"pub" => {
@@ -342,9 +316,11 @@ pub const Line = union(enum) {
 
     pub fn format(line: Line, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (line) {
-            .hello => |h| try w.print("jct-hello {d} nonce={x}", .{ h.version, &h.nonce }),
-            .auth => |a| try w.print("jct-auth node={s} key={s} mac={x} nonce={x} max_frame={d}", .{ a.node, a.key_id, &a.mac, &a.nonce, a.max_frame }),
-            .ok => |o| try w.print("jct-ok mac={x} max_frame={d} time={d}", .{ &o.mac, o.max_frame, o.time_us }),
+            .auth => |a| try w.print("jct-auth node={s} max_frame={d}", .{ a.node, a.max_frame }),
+            .ok => |o| {
+                try w.print("jct-ok max_frame={d} time={d}", .{ o.max_frame, o.time_us });
+                if (o.name.len != 0) try w.print(" name={s}", .{o.name});
+            },
             .@"pub" => |p| try w.print("pub {d} {s} framing={t} policy={t}", .{ p.ch, p.topic, p.framing, p.policy }),
             .sub => |s| try w.print("sub {d} {s}{s}", .{ s.ch, s.glob, if (s.lazy) " lazy=1" else "" }),
             .serve => |s| try w.print("serve {d} {s}{s}", .{ s.ch, s.procedure, if (s.share) " share=1" else "" }),
@@ -413,12 +389,10 @@ fn roundTrip(line: Line) !void {
 }
 
 test "every line survives its own framing and parse" {
-    const nonce: Nonce = @splat(0xab);
-    const mac: Mac = @splat(0x5c);
     const lines = [_]Line{
-        .{ .hello = .{ .version = 1, .nonce = nonce } },
-        .{ .auth = .{ .node = "00112233445566778899aabbccddeeff", .key_id = "site-a", .mac = mac, .nonce = nonce, .max_frame = 65536 } },
-        .{ .ok = .{ .mac = mac, .max_frame = 4096, .time_us = 1734000000000000 } },
+        .{ .auth = .{ .node = "00112233445566778899aabbccddeeff", .max_frame = 65536 } },
+        .{ .ok = .{ .max_frame = 4096, .time_us = 1734000000000000 } },
+        .{ .ok = .{ .max_frame = 4096, .time_us = 1, .name = "site-a" } },
         .{ .@"pub" = .{ .ch = 1, .topic = "site-a/imu", .framing = .lines, .policy = .strict } },
         .{ .sub = .{ .ch = 2, .glob = "site-b/*", .lazy = true } },
         .{ .serve = .{ .ch = 3, .procedure = "site-a/status", .share = true } },
@@ -474,28 +448,27 @@ test "malformed lines are refused, not half-read" {
         "sub x glob",
         "req 1 t mode=all",
         "end 4 2",
-        "jct-hello 1",
-        "jct-hello 1 nonce=abcd",
-        "jct-auth node=a key=b mac=00 nonce=00 max_frame=1",
-        "jct-ok max_frame=5",
+        "jct-hello 1 nonce=00", // version 1's
+        "jct-auth node=a",
+        "jct-auth max_frame=1",
+        "jct-ok time=5",
         "pub 1 " ++ "x" ** 256,
         "unknown 1 2",
     };
     for (bad) |text| try testing.expect(Line.parse(text) == null);
 }
 
-test "the two MACs differ for the same inputs, and each checks only its own" {
-    const key = "0123456789abcdef0123456789abcdef";
-    const jn: Nonce = @splat(1);
-    const un: Nonce = @splat(2);
-    const node = "00112233445566778899aabbccddeeff";
-    const a = authMac(key, jn, node);
-    const o = okMac(key, jn, un, node);
-    try testing.expect(!macEql(a, o));
-    try testing.expect(macEql(a, authMac(key, jn, node)));
-    try testing.expect(!macEql(a, authMac(key, un, node)));
-    try testing.expect(!macEql(o, okMac(key, jn, jn, node)));
-    try testing.expect(!macEql(a, authMac("another key, just as long as it", jn, node)));
+test "a record is waited for until whole; empty or oversized ends the stream" {
+    var buf: [7]u8 = undefined;
+    buf[0..2].* = recordHeader(5);
+    @memcpy(buf[2..], "hello");
+    for (0..buf.len) |n| try testing.expect(try decodeRecord(buf[0..n], 64) == null);
+    const r = (try decodeRecord(&buf, 64)).?;
+    try testing.expectEqualStrings("hello", r.body);
+    try testing.expectEqual(@as(usize, 7), r.size);
+    try testing.expectError(error.BadLength, decodeRecord(&buf, 4));
+    // A version-1 junction's hello starts with a u32 length: two zero bytes here.
+    try testing.expectError(error.BadLength, decodeRecord(&.{ 0, 0, 0, 40 }, 64));
 }
 
 test "fuzz: random bytes never crash the frame decoder or the line parser" {
@@ -516,8 +489,13 @@ test "fuzz: random bytes never crash the frame decoder or the line parser" {
             if (f.type == .line) _ = Line.parse(f.payload);
             off += f.size;
         }
+        off = 0;
+        while (off < n) {
+            const rec = (decodeRecord(buf[off..n], preauth_max_record) catch break) orelse break;
+            off += rec.size;
+        }
         // And lines made of plausible tokens.
-        const words = [_][]const u8{ "pub", "sub", "req", "end", "match", "close", "1", "0", "4294967295", "4294967296", "a/b", "mode=first", "framing=told", "lazy=1", "3/", "/4", "nonce=", "jct-auth", "mac=" };
+        const words = [_][]const u8{ "pub", "sub", "req", "end", "match", "close", "1", "0", "4294967295", "4294967296", "a/b", "mode=first", "framing=told", "lazy=1", "3/", "/4", "node=", "jct-auth", "jct-ok", "max_frame=", "time=" };
         var lw: std.Io.Writer = .fixed(&buf);
         for (0..r.uintLessThan(usize, 6)) |_| lw.print("{s} ", .{words[r.uintLessThan(usize, words.len)]}) catch break;
         _ = Line.parse(lw.buffered());

@@ -16,27 +16,31 @@ What it checks, in order:
   * request/reply both ways, through the local API on each side;
   * `gather` over a glob reaches both sites, and counts;
   * identical requests in flight cost the responder one call;
-  * the rules: a wrong key gets nothing, a denied verb is refused, a glob is narrowed;
+  * the rules: an unknown key gets nothing, a denied verb is refused, a glob is narrowed;
+  * encryption (phase 2): through a recording proxy in front of site B's uplink, no topic
+    name, payload or protocol word is visible on the wire; an uplink pinned to another
+    junction key refuses to go on; a phase-1 client gets nothing; a bit flipped in
+    transit drops the link, which comes back by itself;
   * restarts of every party in turn -- junction, uplink A, uplink B, the publisher -- each
     followed by delivery resuming, and across all of it no message twice or out of order.
 """
-import glob, hashlib, hmac, os, socket, struct, subprocess, sys, tempfile, threading, time
+import glob, os, socket, struct, subprocess, sys, tempfile, threading, time
+
+sys.dont_write_bytecode = True  # no __pycache__ in the repository
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import noise
 
 REPO = os.getcwd()
 BIN = os.path.join(REPO, "zig-out/bin")
 SITE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "site.py")
-JPORT, RA, RB = 23624, 23610, 23620
+JPORT, PPORT, RA, RB = 23624, 23625, 23610, 23620
+PROLOGUE = b"qnnt-jct-2"
 
-KEYS = {
-    "site-a": "a0" * 16,
-    "site-b": "b0" * 16,
-    "dash": "d0" * 16,
-}
-KEYFILE = f"""# id     key                       publish   subscribe       serve     request
-site-a   {KEYS['site-a']}  site-a/*  *               site-a/*  *
-site-b   {KEYS['site-b']}  site-b/*  *               site-b/*  *
-dash     {KEYS['dash']}    -         site-a/counter  -         */status,site-a/config
-"""
+# Made fresh each run: identity files by the tools' own `keygen`, and the raw clients'
+# secrets here. PUB holds the public halves.
+PUB = {}
+DASH_SECRET = os.urandom(32)
+STRANGER_SECRET = os.urandom(32)
 
 pass_count = fail_count = 0
 procs = {}
@@ -86,19 +90,78 @@ def stop(name):
         p.wait()
 
 
+def keygen(tool, name):
+    out = subprocess.run([os.path.join(BIN, tool), "keygen", os.path.join(tmp, f"{name}.id")],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    PUB[name] = out
+    return out
+
+
 def start_junction():
     return start("junction", [os.path.join(BIN, "qnnt-junction"), "--keys", os.path.join(tmp, "keys"),
+                              "--identity", os.path.join(tmp, "junction.id"),
                               "--port", str(JPORT), "--bind", "127.0.0.1", "--status", "1"])
 
 
-def start_uplink(site):
+def start_uplink(site, junction_key=None, name=None):
     other = "b" if site == "a" else "a"
-    return start(f"uplink-{site}", [
-        os.path.join(BIN, "qnnt-uplink"), "--junction", f"127.0.0.1:{JPORT}",
-        "--key-id", f"site-{site}", "--key", KEYS[f"site-{site}"],
+    # Site B goes through the recording proxy; site A straight to the junction.
+    port = PPORT if site == "b" else JPORT
+    return start(name or f"uplink-{site}", [
+        os.path.join(BIN, "qnnt-uplink"), "--junction", f"127.0.0.1:{port}",
+        "--junction-key", junction_key or PUB["junction"], "--identity", os.path.join(tmp, f"site-{site}.id"),
         "--export", f"site-{site}/*", "--import", f"site-{other}/*",
         "--lines", "site-a/log", "--share", "site-a/config", "--timeout", "2000",
     ], RA if site == "a" else RB)
+
+
+class Proxy:
+    """A TCP relay in front of the junction that keeps what crosses it (both ways, up to
+    4 MB) and can flip one bit in the next record the junction sends."""
+
+    def __init__(self):
+        self.captured = bytearray()
+        self.lock = threading.Lock()
+        self.corrupt_next = False
+        self.ls = socket.socket()
+        self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ls.bind(("127.0.0.1", PPORT))
+        self.ls.listen(8)
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            down, _ = self.ls.accept()
+            try:
+                up = socket.create_connection(("127.0.0.1", JPORT))
+            except OSError:
+                down.close()
+                continue
+            threading.Thread(target=self.pump, args=(down, up, False), daemon=True).start()
+            threading.Thread(target=self.pump, args=(up, down, True), daemon=True).start()
+
+    def pump(self, src, dst, from_junction):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                with self.lock:
+                    if len(self.captured) < 4 << 20:
+                        self.captured += data
+                    if from_junction and self.corrupt_next and len(data) > 40:
+                        self.corrupt_next = False
+                        data = bytearray(data)
+                        data[30] ^= 0x01
+                        data = bytes(data)
+                dst.sendall(data)
+        except OSError:
+            pass
+        for sock in (src, dst):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
 
 def junction_stats():
@@ -143,24 +206,49 @@ class Reader:
 # ---------------------------------------------------------------- a raw client
 
 class Raw:
-    """The uplink protocol by hand, as any party could speak it."""
+    """The uplink protocol by hand, as any party could speak it: Noise_XX (noise.py),
+    then frames inside encrypted records."""
 
-    def __init__(self, key_id, key_hex, node="ee" * 16):
+    def __init__(self, secret, node="ee" * 16, junction_key=None):
         self.s = socket.create_connection(("127.0.0.1", JPORT), timeout=5)
+        self.raw = b""
         self.buf = b""
-        hello = self.line()
-        jn = bytes.fromhex(hello.split("nonce=")[1])
-        key = bytes.fromhex(key_hex)
-        un = os.urandom(16)
-        mac = hmac.new(key, b"qnnt-jct-auth-v1" + jn + node.encode(), hashlib.sha256).hexdigest()
-        self.send_line(f"jct-auth node={node} key={key_id} mac={mac} nonce={un.hex()} max_frame=65536")
+        hs = noise.Initiator(PROLOGUE, secret, os.urandom(32))
+        self.send_record(hs.write1())
+        m2 = self.record()
+        if m2 is None:
+            raise ConnectionError("no answer to the first handshake message")
+        hs.read2(m2)
+        if hs.rs != bytes.fromhex(junction_key or PUB["junction"]):
+            raise ConnectionError("the junction proved another key")
+        self.send_record(hs.write3(f"jct-auth node={node} max_frame=65536".encode()))
+        self.tx, self.rx = hs.send, hs.recv
         self.ok = self.line()
-        want = hmac.new(key, b"qnnt-jct-ok-v1" + jn + un + node.encode(), hashlib.sha256).hexdigest()
-        if self.ok is None or f"mac={want}" not in self.ok:
-            raise ConnectionError("no valid jct-ok")
+        if self.ok is None or not self.ok.startswith("jct-ok "):
+            raise ConnectionError("no jct-ok")
+
+    def send_record(self, body):
+        self.s.sendall(struct.pack(">H", len(body)) + body)
+
+    def record(self):
+        while True:
+            if len(self.raw) >= 2:
+                n = struct.unpack(">H", self.raw[:2])[0]
+                if len(self.raw) >= 2 + n:
+                    body, self.raw = self.raw[2:2 + n], self.raw[2 + n:]
+                    return body
+            try:
+                chunk = self.s.recv(65536)
+            except (socket.timeout, OSError):
+                return None
+            if not chunk:
+                return None
+            self.raw += chunk
 
     def send(self, ftype, ch, payload):
-        self.s.sendall(struct.pack(">IBI", len(payload) + 5, ftype, ch) + payload)
+        stream = struct.pack(">IBI", len(payload) + 5, ftype, ch) + payload
+        for i in range(0, len(stream), 65519):
+            self.send_record(self.tx.encrypt(b"", stream[i:i + 65519]))
 
     def send_line(self, text):
         self.send(1, 0, text.encode())
@@ -174,13 +262,10 @@ class Raw:
                     payload = self.buf[9:4 + n]
                     self.buf = self.buf[4 + n:]
                     return ftype, ch, payload
-            try:
-                chunk = self.s.recv(65536)
-            except socket.timeout:
+            body = self.record()
+            if body is None:
                 return None
-            if not chunk:
-                return None
-            self.buf += chunk
+            self.buf += self.rx.decrypt(b"", body)
 
     def line(self):
         while True:
@@ -224,9 +309,18 @@ def main():
     if not os.path.exists(os.path.join(BIN, "qnnt-junction")):
         print("build first: zig build")
         return 2
-    with open(os.path.join(tmp, "keys"), "w") as f:
-        f.write(KEYFILE)
     print(f"logs in {tmp}")
+    noise.check_vector()
+    keygen("qnnt-junction", "junction")
+    keygen("qnnt-uplink", "site-a")
+    keygen("qnnt-uplink", "site-b")
+    with open(os.path.join(tmp, "keys"), "w") as f:
+        f.write(f"""# name   public key                                                        publish   subscribe       serve     request
+site-a   {PUB['site-a']}  site-a/*  *               site-a/*  *
+site-b   {PUB['site-b']}  site-b/*  *               site-b/*  *
+dash     {noise.public_of(DASH_SECRET).hex()}  -         site-a/counter  -         */status,site-a/config
+""")
+    proxy = Proxy()
 
     start_junction()
     time.sleep(0.5)
@@ -257,14 +351,14 @@ def main():
         check(f"{site} calls {proc} like a local procedure", out.startswith(f"reply {proc} #") and out.endswith(f"from {site}"), out)
 
     print("\n--- a raw client: gather, sharing, rules")
-    dash = Raw("dash", KEYS["dash"])
+    dash = Raw(DASH_SECRET)
     replies, end = dash.request(1, "*/status", b"roll call")
     who = sorted(r[1].split()[0] for r in replies)
     check("gather over */status reaches both sites and counts", who == ["site-a/status", "site-b/status"] and end == "end 1 2/2", f"{who} {end}")
 
     results = []
     def ask(i):
-        c = Raw("dash", KEYS["dash"])
+        c = Raw(DASH_SECRET)
         results.append(c.request(1, "site-a/config", b"same question")[0])
         c.close()
     threads = [threading.Thread(target=ask, args=(i,)) for i in range(5)]
@@ -287,11 +381,45 @@ def main():
         if f[0] == 1 and f[2].startswith(b"match 8 "): matches.append(f[2].decode().split()[3])
     check("a glob is narrowed to what the rules allow", matches == ["site-a/counter"], str(matches))
     dash.close()
+    t0 = time.time()
     try:
-        Raw("dash", KEYS["site-a"])
-        check("a wrong key gets no jct-ok", False)
+        Raw(STRANGER_SECRET)
+        check("a key not in the key file gets no jct-ok", False)
     except (ConnectionError, OSError):
-        check("a wrong key gets no jct-ok", True)
+        check(f"a key not in the key file gets no jct-ok, only a close ({time.time() - t0:.1f} s)", True)
+
+    print("\n--- encryption")
+    with proxy.lock:
+        wire = bytes(proxy.captured)
+    visible = [w for w in (b"site-a/counter", b"site-a/log", b"site-b/status", b"jct-", b"match ", b"want", b"seq", b"from B")
+               if w in wire]
+    check(f"site B's link, {len(wire) // 1024} KiB of it recorded, shows no topic, payload or protocol word",
+          len(wire) > 10_000 and not visible, f"{len(wire)} bytes, visible: {visible}")
+
+    wrong = noise.public_of(os.urandom(32)).hex()
+    start_uplink("a", junction_key=wrong, name="uplink-impostor")
+    time.sleep(2)
+    stop("uplink-impostor")
+    log = open(os.path.join(tmp, "uplink-impostor.log")).read()
+    check("an uplink pinned to another junction key refuses to go on", "not trusting it" in log and "joined" not in log,
+          log[-300:])
+
+    old = socket.create_connection(("127.0.0.1", JPORT), timeout=3)
+    old.sendall(struct.pack(">IBI", 5 + 9, 1, 0) + b"jct-auth ")
+    try:
+        got = old.recv(100)
+    except socket.timeout:
+        got = b"(timeout)"
+    old.close()
+    check("a phase-1 client is answered with nothing", got in (b"", b"(timeout)"), repr(got))
+
+    before = sub_b.count()
+    with proxy.lock:
+        proxy.corrupt_next = True
+    time.sleep(3)
+    log = open(os.path.join(tmp, "uplink-b.log")).read()
+    check("one bit flipped in transit drops site B's link", "failed to authenticate" in log, log[-300:])
+    check("and it comes back by itself, delivery resuming", sub_b.wait_more(before + 20, 20), f"{sub_b.count() - before} new")
 
     print("\n--- restarts, each party in turn")
     for party in ("junction", "uplink-a", "uplink-b", "pub-a"):

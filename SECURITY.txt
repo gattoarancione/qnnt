@@ -186,16 +186,24 @@ Why the tunnel and not encryption in the library:
   * A handshake designed here is a handshake maintained here, and its failures are silent.
 
 The junction (proposals/junction.md, qnnt-junction and qnnt-uplink) is the one part of
-qnnt meant to face the internet, and it is a partial exception. It authenticates every
-party with its own key, not a shared one, both ways (each side proves it holds the key,
-bound to both sides' nonces), and its access rules are per key and per verb: what a key may
-publish, subscribe to, serve and request. It caps frames at 1024 bytes until a party has
-authenticated, closes a wrong key with no reason after a delay, and bounds every topic's
-ring, so a slow or hostile reader costs only itself. A party's node id is still asserted,
-but its rules come from its key, not from the id. What it does not do yet is encrypt:
-phase 1 carries lines and messages in clear. On an open network put it behind a TLS
-terminator or a WireGuard endpoint, which is the same requirement as above. Encryption in
-the junction itself, with node identities as keys, is its phase 2.
+qnnt meant to face the internet, and the exception to the above. Every link to it is a
+Noise_XX handshake (X25519, ChaChaPoly, BLAKE2s, checked against the published test
+vectors) followed by encrypted, authenticated records:
+
+  * Identities are key pairs, one per site or node. The junction's key file holds only
+    public keys; the uplink pins the junction's public key and refuses any other before
+    it reveals its own. Both statics travel encrypted.
+  * Access rules are per key and per verb: what a key may publish, subscribe to, serve and
+    request. This is the topic-level authorisation (4) a tunnel cannot give, and the node
+    identity (5) federation lacks, for traffic through a junction.
+  * An unknown key, a replayed handshake or a phase-1 client gets no answer and a delayed
+    close. Before the handshake ends, records are capped at 1024 bytes. After it, a record
+    that fails to open ends the connection.
+  * Every topic's ring is bounded, so a slow or hostile reader costs only itself.
+
+What it does not hide: that a site talks to the junction, when, and how much. The junction
+itself reads every payload it carries -- it is trusted, as a broker would be. Direct
+connections between nodes, and federation, are exactly as described above.
 
 What a tunnel does not fix, and no tunnel can:
 

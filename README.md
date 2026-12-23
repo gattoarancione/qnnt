@@ -138,7 +138,7 @@ zig build cat -- test/topic-a   # read it
 - **Receive/transmit** — `addReceiver` + `openTransmitter` (C, Qt and Python too; `qnnt-ls --rx`, `qnnt-cat --transmit`/`--receive`, `qnnt-perf --transmit`): many transmitters push TOLD frames to one receiver, paced by the credit it grants, served in turn; or `exclusive`: one holder at a time, higher priority takes over, and silence past a lease raises `lease_expired`; `keep_last` receivers never make a transmitter wait and get the newest values, with skips counted on both sides
 - **Events**: subscriber connected/disconnected, publisher connected/disconnected/stale/resumed, transmitter and receiver attached/detached
 - **Federation** across hosts, any topology, with observed-address substitution
-- **Junction** (`qnnt-junction`, `qnnt-uplink`): sites that cannot reach each other — behind NAT, on cellular, behind a firewall — each dial one public node, which replicates topics and requests between them under per-site keys and access rules; `gather` over a glob of procedures, identical requests answered by one call, slow readers dropped by policy rather than holding anyone up (proposals/junction.md)
+- **Junction** (`qnnt-junction`, `qnnt-uplink`): sites that cannot reach each other — behind NAT, on cellular, behind a firewall — each dial one public node, which replicates topics and requests between them; every link is a Noise_XX handshake and encrypted records, each site is its key pair, and the junction's key file gives each key its access rules; `gather` over a glob of procedures, identical requests answered by one call, slow readers dropped by policy rather than holding anyone up (proposals/junction.md)
 - **Registry failover** with a warm directory mirror
 - **Forwardable publisher ports** (`QNNT_PUBLISHER_PORTS`) for firewall and WireGuard setups
 - Realtime options on Linux: `SCHED_FIFO` priority, `mlockall`
@@ -235,8 +235,10 @@ qnnt-perf --transmit arm/rx   # throughput, and how long credit kept it waiting
 
 qnnt-ls 'test/*' | xargs qnnt-cat --text     # they compose
 
-qnnt-junction --keys junction.keys            # on a public host, port 2224
-qnnt-uplink --junction j.example.org:2224 --key-id site-a --key-file a.key \
+qnnt-junction keygen junction.id              # once; prints the public key
+qnnt-junction --identity junction.id --keys junction.keys     # on a public host, port 2224
+qnnt-uplink keygen site-a.id                  # once per site; its public key goes in junction.keys
+qnnt-uplink --junction j.example.org:2224 --junction-key <hex> --identity site-a.id \
             --import 'site-b/*' --export 'site-a/*'   # on each site
 ```
 
@@ -364,7 +366,8 @@ lib/          the library: qnnt.zig, federation.zig, topics.zig, env.zig, ring.z
               shared-memory ring large local messages move to)
 lib/proto/    the wire vocabulary (fed-entry lines, URIs, node ids, signed time, the stream handshake,
               the junction's frames and lines), free of the OS
-lib/junction/ the junction's sans-I/O core and its key file
+lib/junction/ the junction's sans-I/O core, its key file and identity files
+              (lib/proto/noise.zig is the handshake, also free of the OS)
 lib/mcu/      the microcontroller core: a main-loop leaf node, no threads or heap (mcu.zig),
               qnnet, its Zig TCP/IP stack (lib/mcu/net), and live update (lib/mcu/update)
 boards/       firmware board support: MPS2 AN386/AN500 under QEMU, Teensy 4.1

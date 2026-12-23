@@ -2697,25 +2697,36 @@ offers to the others that are allowed to have it (proposals/junction.md).
     qnnt-uplink     on each site: an ordinary qnnt node that joins the site's
                     federation to the junction
 
-On the public host:
+Every party is a key pair. Make one for the junction and one per site; each `keygen`
+writes the secret half to a file only its owner can read and prints the public half:
 
-    qnnt-junction --keys junction.keys
+    qnnt-junction keygen junction.id      # → 781faab9…  (the uplinks need this one)
+    qnnt-uplink keygen site-a.id          # → f77ff4b1…  (the junction's key file needs these)
+    qnnt-uplink keygen site-b.id          # → 73b2d8b7…
 
-The key file gives each site, or each node, its own key and what it may do:
+The junction's key file names each public key and says what it may do:
 
-    # id     key (hex, 16+ bytes)              publish   subscribe       serve     request
-    site-a   a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0  site-a/*  *               site-a/*  *
-    site-b   b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0  site-b/*  *               site-b/*  *
-    dash     d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0  -         site-a/counter  -         */status
+    # name   public key (64 hex)    publish   subscribe       serve     request
+    site-a   f77ff4b1…              site-a/*  *               site-a/*  *
+    site-b   73b2d8b7…              site-b/*  *               site-b/*  *
+    dash     b307ae86…              -         site-a/counter  -         */status
 
 Fields are comma-separated globs, `-` for nothing; two more columns, transmit and receive,
-are read and kept for phase 5. SIGHUP rereads the file, and what a change no longer allows
-is closed.
+are read and kept for phase 5. There is nothing secret in it. SIGHUP rereads it, and what a
+change no longer allows is closed.
 
-On each site:
+On the public host:
 
-    qnnt-uplink --junction j.example.org:2224 --key-id site-a --key-file a.key \
+    qnnt-junction --identity junction.id --keys junction.keys
+
+On each site, with the junction's public key, which it prints at startup:
+
+    qnnt-uplink --junction j.example.org:2224 --junction-key 781faab9… --identity site-a.id \
                 --import 'site-b/*' --export 'site-a/*' --lines 'site-a/log'
+
+The link is a Noise_XX handshake and then encrypted records. The uplink checks that the
+junction proves the key it was given before it says who it is, and the junction looks the
+uplink's proven key up in its file. A key that is not there gets no answer.
 
 Applications on the site change nothing. A topic from site B appears in site A's directory
 as an ordinary publisher, and a procedure site B serves is an ordinary responder; qnnt-ls
@@ -2759,13 +2770,16 @@ Two sites on one machine, on separate registry ports with federation off, so the
 is their only way to each other. It checks interest, pub/sub both framings, requests both
 ways through the local API, gather, sharing and the rules through a raw protocol client,
 and then restarts the junction, each uplink and the publisher in turn: delivery resumes
-within two seconds of each, never twice, never out of order. About a minute.
+within seconds of each, never twice, never out of order. Site B's uplink goes through a
+recording proxy, which shows that nothing readable crosses the wire, and flips a bit to
+show the link drops and comes back. examples/junction/noise.py is a second Noise
+implementation, in Python, that the harness's raw client uses. About a minute.
 
 WHAT IT DOES NOT DO YET
 
-It does not encrypt. Every party authenticates with its own key, and each side proves it
-holds the key, but lines and messages cross in clear: on an open network put the junction
-behind TLS termination or a WireGuard endpoint (SECURITY.txt §6). Nothing is retransmitted
-across a reconnect: what is published while a link is down is gone, as it would be for a
-subscriber that restarted. Encryption, an uplink inside the library, one on the
-microcontroller, and transmit/receive through the junction are its later phases.
+The junction reads what it carries: it is trusted with the payloads, as a broker would be.
+An observer of the wire learns that a site talks to it, when and how much, but not which
+site, which topics or what they carry. Nothing is retransmitted across a reconnect: what is
+published while a link is down is gone, as it would be for a subscriber that restarted. An
+uplink inside the library, one on the microcontroller, and transmit/receive through the
+junction are its later phases.

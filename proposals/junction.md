@@ -1,7 +1,8 @@
 # The junction: a public concentrator for a qnnt federation
 
-Design proposal, 2026-12-19. Status: phase 1 built (2026-12-23), but for the run through
-NAT with the junction on the i.MX8M Plus, which waits for the board; see "Phase 1 as built".
+Design proposal, 2026-12-19. Status: phases 1 and 2 built (2026-12-23), but for the run
+through NAT with the junction on the i.MX8M Plus, which waits for the board; see "Phase 1
+as built" and "Phase 2 as built".
 
 ## Summary
 
@@ -382,7 +383,8 @@ an unknown type is skipped, so later phases can add some. Channels the junction 
 other's. Before authentication frames are capped at 1024 bytes, so an unauthenticated
 peer cannot make the junction buffer a megabyte.
 
-**The handshake differs from the proposal** in two ways, both for safety:
+**The handshake differs from the proposal** in two ways, both for safety (phase 2
+replaced it with Noise):
 
 ```
 J: jct-hello 1 nonce=<nonce_J>
@@ -441,7 +443,8 @@ each fail a test.
   counted, when the link cannot keep up; a `strict` one waits.
 - It reconnects after 1 s, doubling to 30 s, and redeclares everything.
 - The junction port and keys come from `--junction`, `--key-id`, `--key`/`--key-file` or
-  `QNNT_JUNCTION`, `QNNT_JUNCTION_KEY_ID`, `QNNT_JUNCTION_KEY`.
+  `QNNT_JUNCTION`, `QNNT_JUNCTION_KEY_ID`, `QNNT_JUNCTION_KEY` (in phase 2, `--junction-key`
+  and `--identity`; see "Phase 2 as built").
 
 **Messages lost on a restart.** Nothing is retransmitted across a reconnect: what was
 published while a link was down, or before the uplink's next directory scan noticed a
@@ -465,4 +468,76 @@ network (SECURITY.txt).
   rules, and junction, both uplinks and the publisher are restarted in turn, each followed
   by delivery resuming within two seconds; 18 checks.
 - Not run: the NAT run with the junction on the i.MX8M Plus, which waits for the board.
+
+## Phase 2 as built
+
+Built 2026-12-23: `lib/proto/noise.zig`, Noise_XX_25519_ChaChaPoly_BLAKE2s on `std.crypto`
+alone, with no allocator, no I/O and no randomness of its own, so it builds for the
+Cortex-M4 as it is (phase 4 will need it there). Every link is encrypted; there is no
+unencrypted mode left to fall back to, and the phase-1 MAC handshake is gone.
+
+**The wire, version 2.** Everything is a record, `u16 length · bytes`:
+
+```
+U → J   e                                   32 bytes
+J → U   e, ee, s, es                        the junction's static key, encrypted
+U → J   s, se, "jct-auth node=<id> max_frame=<n>"
+J → U   [jct-ok max_frame=<n> time=<µs> name=<key-file name>]   the first transport record
+```
+
+The prologue `qnnt-jct-2` is bound into the handshake, so a party of another version fails
+it rather than misreading it. After the handshake the phase-1 frame stream is unchanged,
+cut into records of at most 65 519 bytes and sealed, one nonce per record in each
+direction: a frame larger than a record spans several, a record carries several small
+frames, and a small frame costs the 16-byte tag and 2 bytes of length per write. Before
+the handshake ends, records are capped at 1024 bytes.
+
+**Identities are keys.** Each party has an X25519 key pair (`qnnt-junction keygen`,
+`qnnt-uplink keygen`, written mode 0600; the public half goes to stdout). The junction's
+key file lists names and **public** keys, so it holds no secret and can be shared, reviewed
+and kept in version control; a party is whoever proves the private half. The uplink pins
+the junction's public key (`--junction-key`, `QNNT_JUNCTION_KEY`) and checks it after the
+second message, before it sends its own identity; a junction that proves another key is
+refused with its key in the log. `jct-ok` carries the name the key file gives the party,
+so an uplink can say what it was taken for. A reload finds each connection's entry again
+by its key, so renaming an entry keeps its connections; removing it drops them.
+
+**Refusals.** An unknown key completes the handshake -- Noise cannot tell before the third
+message -- and then gets nothing, and a close after a second. So do a phase-1 client, a
+replayed third message (it fails to decrypt: the junction's ephemeral is new) and a
+low-order public key. After the handshake, a record that fails to open ends the
+connection at once: nothing after it can be trusted.
+
+**Not as proposed.** The proposal planned a crypto worker beside the I/O thread. Measured
+on the M-series Mac (ReleaseFast): a whole handshake costs 193 µs for both sides, sealing
+and opening a full 64 KiB record 195 µs, about 0.7 GB/s per direction, and a 64-byte
+record 0.7 µs. The junction opens each message once and seals it once per subscriber, so
+one thread carries several hundred MB/s of fan-out; the worker waits until a measurement
+on a real deployment asks for it.
+
+**What a passive observer still learns:** that a site talks to the junction, when, and
+how much -- record sizes follow message sizes. Not who it is (static keys travel
+encrypted), nor which topics, nor what they carry. The junction itself still sees every
+payload, as proposed under Confidentiality.
+
+**Tests.**
+
+- `lib/proto/noise.zig` against the published vector for this protocol (cacophony's,
+  which snow and noise-c are checked against): all three handshake messages, the
+  handshake hash and three transport messages, byte for byte, in both roles. Tampering,
+  a wrong prologue, a replayed record, a message out of turn and a low-order key fail.
+- `examples/junction/noise.py`, a second implementation written from the spec on Python's
+  `cryptography`, checked against the same vector; the end-to-end harness's raw client
+  uses it, so the two implementations meet on a real socket.
+- The core's handshake test: an unknown key, phase-1 bytes, a replayed third message, a
+  flipped bit after the handshake, an oversized record before it, silence. A 200 000-byte
+  message crosses in pieces both ways, intact.
+- Mutations that each fail a test: accepting any static key; no pre-authentication record
+  cap; leaving `es` out of the handshake; a transport nonce that does not advance; a
+  reload that keeps a removed key's rules.
+- `examples/junction/check.py` gains an encryption section, through a recording proxy in
+  front of site B's uplink: no topic name, payload or protocol word in the recorded bytes;
+  an uplink pinned to another junction key refuses to go on; a phase-1 client gets
+  nothing; one bit flipped in transit drops the link, which comes back by itself and
+  delivery resumes. 23 checks.
 
