@@ -6,6 +6,7 @@
 #   docker/federation.sh mesh partition   # and cut a host out of it
 #   docker/federation.sh netem            # latency and packet loss
 #   docker/federation.sh ports            # publisher ports from a forwardable range
+#   docker/federation.sh receive          # transmitters on every host to a receiver on alpha
 #
 # Six containers on a bridge network, each a host with its own address, all on the default
 # ports. What this reaches that examples/federation/topologies.py cannot:
@@ -380,6 +381,97 @@ ports_run() {
   unset PUBLISHER_PORTS
 }
 
+# -- receivers ---------------------------------------------------------------------------
+#
+# A receiver on alpha, and a transmitter on every other host pushing to it
+# (proposals/receive-transmit.md). The entry federates as kind 2, with the same empty host
+# as a topic, so what loopback could not show is the same thing as for topics: the address a
+# transmitter on another host is given is alpha's real one. The accept contract is not
+# federated; the handshake states it, so remotely `rx-find` answers with no contract lines.
+#
+# Run on the hybrid topology, so echo's transmitter finds the receiver two federation hops
+# away and still dials alpha directly.
+
+RX_NAME="fed/alpha/rx"
+RX_COUNT=300
+
+# An ordinary application on a host: no key, no federation of its own. Such a node listens
+# on loopback unless told otherwise (bindText in lib/qnnt.zig), receivers as publishers, so
+# the one other hosts must reach opts in with QNNT_BIND_ADDR -- see "receive" below.
+app_on() {
+  local host="$1"; shift
+  $COMPOSE exec -T -e QNNT_CLUSTER_KEY= -e QNNT_FEDERATION_PORT=0 ${APP_ENV:-} "$host" \
+    python3 examples/federation/node.py "$@" 2>/dev/null | tr -d '\r'
+}
+
+rx_find_at() {
+  $COMPOSE exec -T "$1" sh -c "printf 'rx-find $RX_NAME\n' | nc -q1 127.0.0.1 2222" 2>/dev/null \
+    | tr -d '\r' | sed -n '/^# end/,$p' | grep -v '^#'
+}
+
+receive_run() {
+  echo
+  echo "================================================================"
+  echo " receivers, on hybrid: transmitters on every host to $RX_NAME on alpha"
+  echo "================================================================"
+  set_topology hybrid
+  $COMPOSE down --remove-orphans >/dev/null 2>&1
+  $COMPOSE up -d --wait >/dev/null 2>&1 || $COMPOSE up -d >/dev/null 2>&1
+  sleep 12
+
+  local out; out=$(mktemp -d)
+  # Without the bind address the receiver listens on 127.0.0.1 alone: alpha's registry
+  # still federates it, every host is handed alpha's address, and every dial is refused.
+  APP_ENV="-e QNNT_BIND_ADDR=0.0.0.0" app_on alpha "$RX_NAME" --receive --seconds 40 >"$out/alpha" &
+  local rx_pid=$!
+  sleep 12   # registered on alpha, then federated out
+
+  local alpha_addr; alpha_addr=$(address_of alpha)
+  local find_ok=1 find_detail=""
+  for h in bravo charlie delta echo; do
+    local answer; answer=$(rx_find_at "$h" | tr '\n' ' ')
+    case "$answer" in
+      "tcp://$alpha_addr:"*" v=2 ") : ;;
+      *) find_ok=0; find_detail="$find_detail $h:[$answer]" ;;
+    esac
+  done
+  check "rx-find on every linked host gives alpha's real address, and no contract" \
+        "$find_ok" "$find_detail"
+  local home; home=$(rx_find_at alpha | tr '\n' ' ')
+  check "on alpha itself the contract is there" \
+        "$(echo "$home" | grep -q 'credit=8' && echo 1 || echo 0)" "[$home]"
+  local listed; listed=$($COMPOSE exec -T bravo /qnnt/bin/qnnt-ls --rx 2>/dev/null | tr -d '\r')
+  echo "  qnnt-ls --rx on bravo: $listed"
+  check "qnnt-ls --rx elsewhere lists it as remote, at alpha's address" \
+        "$(echo "$listed" | grep -q "^$RX_NAME  *remote $alpha_addr:" && echo 1 || echo 0)"
+  check "zulu, the control, cannot find it" \
+        "$(rx_find_at zulu | grep -q 'not found' && echo 1 || echo 0)"
+
+  for h in bravo charlie delta echo zulu; do
+    app_on "$h" "$RX_NAME" --transmit --from "$h" --count "$RX_COUNT" --seconds 8 \
+      >"$out/$h" &
+  done
+  wait $(jobs -p | grep -v "^$rx_pid$") 2>/dev/null
+  wait "$rx_pid"
+
+  local got; got=$(grep RESULT "$out/alpha")
+  echo "  receiver: ${got:-no result}"
+  local all=1 detail=""
+  for h in bravo charlie delta echo; do
+    local r; r=$(grep RESULT "$out/$h")
+    echo "  $h: $r"
+    echo "$r" | grep -q "connected=1 .* sent=$RX_COUNT error=-" || { all=0; detail="$detail $h:sent"; }
+    echo "$got" | grep -q "$h:$RX_COUNT" || { all=0; detail="$detail $h:received"; }
+  done
+  check "every linked host transmitted $RX_COUNT, and alpha received them all" "$all" "$detail"
+  check "in order" "$(echo "$got" | grep -q 'disorder=0' && echo 1 || echo 0)"
+  local z; z=$(grep RESULT "$out/zulu")
+  echo "  zulu: $z"
+  check "zulu never connected" "$(echo "$z" | grep -q 'connected=0' && echo 1 || echo 0)"
+  rm -rf "$out"
+  $COMPOSE down --remove-orphans >/dev/null 2>&1
+}
+
 run_topology() {
   local name="$1"
   echo
@@ -432,6 +524,8 @@ if [ "$WHAT" = "netem" ]; then
   netem_run
 elif [ "$WHAT" = "ports" ]; then
   ports_run
+elif [ "$WHAT" = "receive" ]; then
+  receive_run
 else
   for t in $WHAT; do run_topology "$t" "$EXTRA"; done
 fi

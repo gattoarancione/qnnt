@@ -187,6 +187,8 @@ Same core, same wire, same `QNNT_*` variables.
 | subscribe (frames) | `subscribeFrames` | `qnnt_subscribe_frames` | `addSubscriber(…, Frames)` | `subscribe(…, frames=True)` |
 | subscribe (glob) | `subscribePattern` | `qnnt_subscribe_pattern` | `addSubscriberPattern` | `subscribe_pattern` |
 | receive | handler callback | callback or `qnnt_poll` | `messageAvailable` signal | `poll()` / `stream()` |
+| be a receiver | `addReceiver` / `addReceiverQueue` | `qnnt_add_receiver` / `qnnt_add_receiver_queue` | `addReceiver`, `messageReceived` | `receiver`, then `poll()` |
+| transmit | `openTransmitter`, `transmit` | `qnnt_transmitter_open`, `qnnt_transmit` | `QnntTransmitter` | `transmitter`, `transmit` |
 | pack a struct | `told.packTo` | encoder calls | `publishPacked` | `publish_object` |
 | match a topic | `qnnt.topics.globMatch` | `qnnt_topic_matches` | `qnnt_topic_matches` | `topic_matches` |
 | config | `configureFromEnvironment` | `qnnt_configure_from_environment` | `configureFromEnvironment` | automatic |
@@ -224,6 +226,11 @@ qnnt-perf                     # every topic: rates, sizes, bandwidth, misses —
 qnnt-perf --text 'bus/*'      # text topics; framing is not recorded, so say which
 qnnt-perf --duration 10 t     # ten seconds, then the summary
 qnnt-perf 'lidar/*' | awk ... # piped: tab-separated records on stdout instead
+
+qnnt-ls --rx                  # receivers, and what each accepts
+qnnt-cat --receive arm/rx     # be a receiver; what it is sent, to stdout
+seq 10 | qnnt-cat --transmit arm/rx         # push to one, a TOLD string per line
+qnnt-perf --transmit arm/rx   # throughput, and how long credit kept it waiting
 
 qnnt-ls 'test/*' | xargs qnnt-cat --text     # they compose
 ```
@@ -285,6 +292,11 @@ and the shape is entirely `QNNT_PEERS`.
 All four are checked across six containers by `docker/federation.sh`, including a real
 partition (`docker network disconnect`) and latency/loss with `tc netem`.
 
+**Receivers federate too.** A transmitter on any host finds a receiver by name and dials
+it directly; the accept contract stays home and arrives in the handshake. The receiver's
+process must listen beyond loopback: one that does not federate itself needs
+`QNNT_BIND_ADDR`, or every remote dial is refused (EXAMPLES.txt §7).
+
 **Through a firewall or NAT.** Federation crosses one easily — one well-known port per
 host. The data plane does not, because publishers bind ephemeral ports nobody can forward.
 Set `QNNT_PUBLISHER_PORTS=2300-2399` on every node on the host and one rule covers every
@@ -306,7 +318,7 @@ inside of a tunnel, or a segment you already trust — `SECURITY.txt`.
 | `examples/ugv/` | A real robot over Socket.IO, with a QML pilot and a watchdog |
 | `examples/zed/` | A depth camera: shared memory, a bridge, a QML viewer |
 | `examples/lidar/` | Two LiDAR protocols behind one topic shape |
-| `examples/federation/` | Every topology, on loopback |
+| `examples/federation/` | Every topology, on loopback, with receivers and a cross-site takeover |
 | `examples/registry/` | Registry failover, measured |
 | `examples/cpp_logic_test.cpp` | The Qt-free C++ logic, 165 checks |
 
@@ -332,6 +344,7 @@ docker/colima.sh                    # a Linux VM (Docker Desktop's kernel lacks 
 docker/federation.sh                # topologies, partition, across six real hosts
 docker/federation.sh netem          # …with latency and packet loss
 docker/federation.sh ports          # …with a forwardable publisher port range
+docker/federation.sh receive        # …transmitters on five hosts to a receiver on one
 docker/can.sh                       # the CAN gateway mesh on real vcan interfaces
 ```
 

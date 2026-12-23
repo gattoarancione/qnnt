@@ -40,6 +40,8 @@ fn usage() void {
         \\                    N is a number from -n, resolved against the current listing.
         \\  --rx              receivers only, each with what it accepts: max, credit,
         \\                    mode, delivery, schema. Push to one with qnnt-cat --transmit.
+        \\                    One on another host shows as remote and its address; its
+        \\                    contract is listed on its own host.
         \\
         \\Bare output is one name per line, for a pipe. Quote globs.
         \\
@@ -185,15 +187,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
 }
 
 /// A receiver's contract from an `rx-find` reply, its tokens on one line: null for an
-/// error, which is what any other kind of name gets. The endpoints are left out, and `local`
-/// says whether it can be reached over a Unix socket.
+/// error, which is what any other kind of name gets. `local` says it can be reached over a
+/// Unix socket. A receiver on another host, learned through federation, has no contract
+/// here, since federation does not carry it (the handshake states it to each transmitter):
+/// it shows as `remote` and the address a transmitter would dial, and `qnnt-ls --rx` on its
+/// own host shows the rest.
 fn contractOf(reply: []const u8, out: []u8) ?[]const u8 {
     if (std.mem.startsWith(u8, reply, "error")) return null;
     var w: std.Io.Writer = .fixed(out);
     var local = false;
+    var tcp: []const u8 = "";
     var lines = std.mem.tokenizeAny(u8, reply, "\r\n");
     while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "tcp://") or std.mem.eql(u8, line, "v=2")) continue;
+        if (std.mem.eql(u8, line, "v=2")) continue;
+        if (std.mem.startsWith(u8, line, "tcp://")) {
+            tcp = line["tcp://".len..];
+            continue;
+        }
         if (std.mem.startsWith(u8, line, "unix://")) {
             local = true;
             continue;
@@ -201,7 +211,11 @@ fn contractOf(reply: []const u8, out: []u8) ?[]const u8 {
         if (w.end != 0) w.writeByte(' ') catch return null;
         w.writeAll(line) catch return null;
     }
-    if (local) w.writeAll(" local") catch return null;
+    if (local) {
+        w.writeAll(" local") catch return null;
+    } else if (w.end == 0) {
+        w.print("remote {s}", .{tcp}) catch return null;
+    }
     return w.buffered();
 }
 
@@ -281,4 +295,6 @@ test "--rx shows a receiver's contract on one line, and skips anything else" {
     );
     try testing.expectEqualStrings("framing=told", contractOf("tcp://1.2.3.4:5\nframing=told\n", &buf).?);
     try testing.expect(contractOf("error: sensors/temp is a topic, not a receiver\n", &buf) == null);
+    // Learned from a peer: an address and the version, no contract.
+    try testing.expectEqualStrings("remote 172.19.0.7:42399", contractOf("tcp://172.19.0.7:42399\nv=2\n", &buf).?);
 }

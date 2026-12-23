@@ -484,6 +484,38 @@ Notes worth having before deploying this:
 
   `docker/federation.sh ports` checks it across six real hosts -- see section 20.
 
+  RECEIVERS ACROSS HOSTS
+
+  A receiver federates as a topic does, as an entry of its own kind, so a
+  transmitter on any host in the cluster finds it by name and dials it directly:
+
+    host A:   r = node.receiver("arm/targets", mode="exclusive", lease=0.2)
+    host B:   node.transmitter("arm/targets", priority=5).transmit_object(...)
+
+  Three things differ from one host:
+
+    * The accept contract stays home. A fed-entry has no field for it, and the
+      handshake states it to each transmitter anyway, so a transmitter needs
+      nothing more. `qnnt-ls --rx` elsewhere shows the receiver as `remote` with
+      the address a transmitter would dial; the contract is listed on its own host.
+
+    * THE RECEIVER'S NODE MUST LISTEN WIDELY. A node binds 0.0.0.0 when it
+      federates itself, or when QNNT_ADVERTISE_ADDR or QNNT_BIND_ADDR is set.
+      An application that leaves federation to the host's registry holder and
+      sets none of them listens on loopback -- and the registry holder federates
+      its entry all the same, so every other host is handed its address and every
+      dial is refused. Set QNNT_BIND_ADDR=0.0.0.0 (or an interface address) on the
+      receiver's process. Publishers in such an application are in the same
+      position; this is the default that keeps an unconfigured host closed.
+
+    * Exclusive mode works across hosts exactly as on one, and is still not
+      access control: SECURITY.txt section 4.
+
+  `examples/federation/topologies.py receive takeover` checks it on loopback in
+  every topology (300 messages from each site, in order, the control site unable
+  to find it; a cross-site takeover), and `docker/federation.sh receive` across
+  six real hosts.
+
   Language support is the same everywhere -- C, C++, Python and Zig all read the
   same QNNT_* variables and expose the same setters. Python:
 
@@ -525,6 +557,13 @@ Federation does not start
 Federation says AddressInUse on 2223
     Another node on this machine already holds the default port. Give each one
     its own QNNT_FEDERATION_PORT. Across separate hosts the default is fine.
+
+A transmitter on another host never connects
+    If `qnnt-ls --rx` on the transmitter's host lists the receiver as remote, the
+    directory is fine and the dial is failing. Usually the receiver's process
+    listens on loopback: it does not federate itself and sets neither
+    QNNT_BIND_ADDR nor QNNT_ADVERTISE_ADDR. `ss -ltn` on the receiver's host
+    shows 127.0.0.1 for its port. Set QNNT_BIND_ADDR=0.0.0.0 there.
 
 Federated topics never appear
     Check 'peers' on the node that should be learning them. "down" means it
@@ -1105,6 +1144,9 @@ A receiver is the reverse of a topic: transmitters push to it, paced by the cred
 
 `qnnt-ls --rx` asks the registry about each listed name and keeps the receivers: the listing
 alone does not say what kind a name is. `local` means it can be reached over a Unix socket.
+A receiver on another host, learned through federation, shows as `remote` and the address a
+transmitter would dial: its contract is not federated, and is listed on its own host
+(section 7).
 
 `qnnt-cat --transmit` stops at the first message refused or timed out (`--timeout`, 5 s by
 default), and on the way out waits for the receiver to take what was sent. A receiver takes
@@ -1742,12 +1784,15 @@ between OpenSSL and Io:
 What a federated registry converges to when the peers are wired four different
 ways:
 
-    node.py          one site, or one app on a site
-    topologies.py    the harness: four checks across four topologies
+    node.py          one site, or one app on a site: publisher, subscriber,
+                     receiver or transmitter
+    topologies.py    the harness: four checks across four topologies, and two
+                     for receivers
 
-    python3 examples/federation/topologies.py            # all of it, ~5 min
+    python3 examples/federation/topologies.py            # all of it, ~7 min
     bash docker/federation.sh                            # the same four, on real hosts
     python3 examples/federation/topologies.py converge
+    python3 examples/federation/topologies.py receive takeover
     python3 examples/federation/topologies.py clocks --forget   # adds a 5 min wait
 
 Six sites, each a separate process with its own registry port and its own
@@ -1773,6 +1818,17 @@ RESULT: all four topologies converge to the same directory, and all four deliver
     ring               0.7s            yes              yes -- becomes a chain
     mesh               0.4s            yes              yes
     hybrid             0.4s            yes              partly -- leaf cut off
+
+RECEIVERS, the two checks added with receive/transmit. `receive`: a receiver on
+A, and an application on every other site transmitting 300 messages to it. In all
+four topologies each arrives whole and in order, including from sites two
+federation hops away, which still dial A directly; Z cannot find it; and `rx-find`
+elsewhere answers with A's address and no contract. `takeover`: an exclusive
+receiver on A, held by E at priority 1 and taken over by C at priority 5. E hears
+`lease_lost`, is refused while C holds it, and attaches again once C has closed.
+Its first run showed five attaches at the receiver where three were due: a closing
+transmitter dialled again on its way out, which at a higher priority than the
+holder's would have taken the input for an instant. Fixed, with a test.
 
 Four things this established that are not obvious from the source:
 
@@ -2077,7 +2133,7 @@ same four topologies as section 17 and then cutting a host off the network on
 each. See docker/README.md for the operator's version of this; what follows is
 what it added over the loopback harness.
 
-WHY IT WAS WORTH BUILDING. Section 16 runs the topologies as ports on one machine,
+WHY IT WAS WORTH BUILDING. Section 17 runs the topologies as ports on one machine,
 which is faster and needs no Docker, and it stays the right check for most work.
 Three things it cannot reach, all of which this does:
 
@@ -2097,6 +2153,14 @@ Three things it cannot reach, all of which this does:
 
 Peers are named rather than numbered (QNNT_PEERS=alpha,charlie), so Docker's DNS
 and the libc resolution path are exercised too -- an address literal skips both.
+
+`docker/federation.sh receive` does the same for receivers: one on alpha, a
+transmitter on every other host, 300 messages each, every one arriving in order,
+and the control unable to find it. Its first run failed with every transmitter
+refused, and the cause was not in receivers at all: the receiver ran as an
+application that does not federate itself, and such a node listens on loopback,
+while the site's registry federated its entry regardless. Section 7 has the
+remedy (QNNT_BIND_ADDR); the same holds for any publisher in such an application.
 
 RESULT, 16 checks across the four topologies:
 

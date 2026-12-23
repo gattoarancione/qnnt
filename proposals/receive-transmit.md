@@ -1,8 +1,8 @@
 # Receive/transmit: a receiver-paced counterpart to pub/sub
 
 Design proposal, 2026-11-27, revised 2026-12-22 against what adaptive-local-transport steps
-1 to 3 built. Status: phases 1 to 4 built (2026-12-22); see "Phase 1 as built" to "Phase 4 as
-built". Phase 5 is not started.
+1 to 3 built. Status: phases 1 to 4 built (2026-12-22), phase 5 built (2026-12-23) but for
+the i.MX run, which waits for the board; see "Phase 1 as built" to "Phase 5 as built".
 
 ## Changes in this revision
 
@@ -267,7 +267,8 @@ window, and a window is at most 65535 messages, so it fits; the item is then a b
   transmitter on another host reaches the receiver over TCP. Local-socket paths are never
   federated, as today. The contract is not carried: a fed-entry has no field for it, and
   adding one is a format change for every peer. A remote transmitter learns it from the
-  handshake. Phase 5 decides whether `qnnt-ls` needs it remotely enough to add the field.
+  handshake. *Decided in phase 5: no field.* `qnnt-ls --rx` lists a remote receiver as
+  `remote` and its address, and the contract on the receiver's own host.
 - **Peers that predate the kind.** `EntryKind.fromWire` makes such a peer read kind 2 as a
   `topic`, so its `sub` would hand a receiver out to its own subscribers. They dial, and:
   - a subscriber that speaks the handshake sends `hello`, because the entry says `stream` 2,
@@ -776,6 +777,77 @@ own thread. `Node.close` closes open transmitters first.
   notes); C has both.
 - `qnnt-perf` cannot watch a receiver without being one of its transmitters.
 
+## Phase 5 as built
+
+Done, Dec 23, 2026, but for the i.MX run, which waits for the board.
+
+**Federation needed no code.** Receiver entries already federated as kind 2 with `stream`
+2 (phase 1), and `rx-find` already answered for them. Phase 5 is the proof that it works end
+to end, and the two fixes that proof found.
+
+- **`examples/federation/`:** `node.py` gains receiver and transmitter roles, and
+  `topologies.py` two checks.
+  - `receive`, in all four topologies: a receiver on site A and an application on each other
+    site transmitting 300 messages. Every message arrives, in order, from sites one and two
+    federation hops away alike, since each dials A directly. Z, the control, cannot find
+    it. `rx-find` elsewhere answers with A's address and `v=2`, and no contract.
+  - `takeover`, on hybrid: an exclusive receiver on A, held by E at priority 1, taken
+    over by C at priority 5. E hears `lease_lost`, is refused while C holds the input, and
+    attaches again once C has closed; the receiver sees exactly three attaches.
+- **`docker/federation.sh receive`:** the same across six containers. Every host is
+  given alpha's real container address, not loopback; `qnnt-ls --rx` on bravo lists the
+  receiver as remote at that address; 300 from each of four hosts arrive in order; zulu
+  never connects.
+- **`qnnt-ls --rx`:** a receiver learned from a peer used to print a blank contract. It
+  now prints `remote <address>`.
+- **Open questions 5 and the `qnnt-ls` field:** decided, see above.
+
+**Found and fixed.**
+- **A closing transmitter dialled again.** `close` half-closes and waits for the receiver
+  to hang up (phase 4). The transmitter's thread took that hang-up for a lost receiver
+  and dialled again, attaching for an instant before the close finished. The cross-site
+  takeover showed it as five attaches where three were due. At a priority above the
+  holder's, that instant would preempt the holder: an actuator input taken away by a
+  transmitter on its way out. The thread now never dials once `close` has begun. New
+  test: "a closing transmitter does not dial again on its way out".
+- **A timing assumption in the phase 2 takeover test.** On a loaded machine (load 7) the
+  steps after the takeover outlasted the 5 s lease. The boss lost the input by expiry,
+  and the old holder rightly took it back, so the test failed. The boss now heartbeats
+  before that last step.
+
+**Learned, not changed.** An application that leaves federation to its host's registry
+holder, and sets neither `QNNT_BIND_ADDR` nor `QNNT_ADVERTISE_ADDR`, listens on loopback:
+the default that keeps an unconfigured host closed. Its registry holder federates its
+entries all the same, so every other host is handed its address and every dial is refused.
+The first container run failed exactly so. It holds for publishers too: the topology runs
+never showed it because there the publisher is the site process, which federates. It is
+documented (EXAMPLES.txt §7 and §8, SECURITY.txt §4, docker/README.md) rather than changed.
+Changing it would mean a registry withholding or marking entries whose node listens only
+on loopback, and that is a pub/sub decision, not this proposal's.
+
+**Documentation.** README (languages table, tools, topologies, testing), EXAMPLES.txt
+(§7 receivers across hosts and the bind address, §8 a remote transmitter that never
+connects, §17 and §20), SECURITY.txt §4 (receivers are inputs anyone who reaches them can
+write to; exclusive mode is not access control), docker/README.md.
+
+**Results.**
+- macOS: 442 tests pass, with the C and Python demos. One run under the same load also
+  missed the MCU gateway test's 100-frame deadline (`lib/mcu.test.zig`): a fixed-time
+  test unrelated to receivers, left as it is.
+- Linux, in the container: 276 tests.
+- Loopback federation: `receive` passes on star, ring, mesh and hybrid; `takeover` passes
+  (six runs in a row after the fix).
+- Containers: `docker/federation.sh receive` 7/7; `hybrid` 2/2 with the compose change
+  (`TOLD_LIBRARY`, which no earlier container check needed).
+- **Mutation:** with the closed check removed, the new test fails ("expected 3, found 6").
+
+**Not yet.**
+- The i.MX run: an exclusive setpoint receiver fed from a remote transmitter, with
+  latency and lease timing measured.
+- Who sent a message is not available to queued receivers (phase 4's note stands).
+- Whether a non-federating application's loopback-only entries should be federated at
+  all (above).
+
 ## Open questions
 
 Questions 1, 3, 4 and 7, which phase 1 needs, were decided on 2026-12-22, each as proposed.
@@ -793,7 +865,9 @@ The rest can wait for the phase that needs them.
    credit, for receivers whose cost is per byte, can be added later as a second window.
 5. **Old peers.** Withhold receiver entries from federation peers that do not know the kind,
    or rely on the refusal? The refusal is now by name and costs one connection per retry,
-   so relying on it is proposed. (Phase 5.)
+   so relying on it is proposed. *Decided in phase 5: rely on the refusal,* as proposed.
+   Withholding would need a peer to advertise which kinds it knows, a federation change
+   for every peer, to save one refused connection per retry.
 6. **Text framing.** Needed in the first version, or later? Later is proposed.
 7. **One receiver per name, or several.** *Decided: one per name,* keeping the directory's
    first-wins rule and a single credit window per transmitter on the direct path. Several

@@ -8237,11 +8237,16 @@ fn transmitterLoop(token: *TopicToken, tx: *Transmitter) void {
     const name = token.topic;
     var reported_refusal = false;
     while (!token.stopping()) {
-        // Until the caller does something: see `dormant`.
+        // Until the caller does something: see `dormant`. A closed transmitter never dials
+        // again: `close` ends the connection by letting the receiver hang up, and redialling
+        // then would attach for an instant, and at a high priority take an exclusive input
+        // from its holder on the way out.
         while (true) {
             tx.mutex.lockUncancelable(io);
             const dormant = tx.dormant;
+            const closed = tx.closed;
             tx.mutex.unlock(io);
+            if (closed) return;
             if (!dormant) break;
             if (!sleepMsInterruptibleFor(token, 20)) return;
         }

@@ -5,6 +5,7 @@
     python3 examples/federation/topologies.py converge   # just the directory
     python3 examples/federation/topologies.py deliver resilience
     python3 examples/federation/topologies.py clocks --forget   # includes a 5 min wait
+    python3 examples/federation/topologies.py receive takeover  # receivers across sites
 
 Six sites, each a separate process with its own registry port and its own federation port,
 so a topology is nothing but a set of QNNT_PEERS lists:
@@ -34,6 +35,15 @@ FOUR CHECKS, because they fail independently:
               it by whether the dead site's topic vanished measures the wrong thing -- see
               `clocks`.
   clocks      federation's two expiry clocks, read from the registry's own answer to `sub`.
+
+and two for receivers (proposals/receive-transmit.md), whose entries federate as kind 2:
+
+  receive     do TRANSMITTERS on every other site reach a receiver on A, in order, with
+              nothing lost, while Z, the control, cannot find it? `rx-find` is asked at every
+              site too: the address must be A's, and the accept contract must stay home,
+              since federation does not carry it and the handshake states it instead.
+  takeover    an exclusive receiver on A, held by a transmitter on E and taken over by a
+              higher priority on C, two federation hops apart.
 """
 import glob, os, socket, subprocess, sys, time
 
@@ -151,6 +161,28 @@ def visible(site, pattern="fed/*"):
     except subprocess.TimeoutExpired:
         return set()
     return {l.strip() for l in out.splitlines() if l.strip().startswith("fed/")}
+
+
+def registry_ask(site, line):
+    """The registry's answer lines to one command, comments stripped."""
+    try:
+        s = socket.create_connection(("127.0.0.1", reg(site)), timeout=5)
+    except OSError as e:
+        return [f"unreachable ({e})"]
+    s.sendall(f"{line}\n".encode())
+    s.settimeout(3)
+    data = b""
+    while data.count(b"# end") < 2:    # banner, then the reply
+        try:
+            chunk = s.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    reply = data.decode(errors="replace").split("# end", 1)[-1]
+    return [l for l in reply.splitlines() if l and not l.startswith("#")]
 
 
 def registry_sub(site, name):
@@ -369,25 +401,146 @@ def check_clocks(long_run=False):
     return ok
 
 
+# -- 5. receivers: transmitters on other sites push to one --------------------------
+
+RX = "fed/a/rx"
+TRACE = ["--trace"] if "--trace" in sys.argv else []
+
+
+def app(site, *args):
+    # With --trace, each app's library log goes to $QNNT_TRACE_DIR/<site>-<role>.log.
+    err = subprocess.DEVNULL
+    if TRACE and os.environ.get("QNNT_TRACE_DIR"):
+        err = open(os.path.join(os.environ["QNNT_TRACE_DIR"], f"{site}-{args[1].strip('-')}.log"), "a")
+    return subprocess.Popen([sys.executable, NODE, *args], env=app_env(site), cwd=REPO,
+                            stdout=subprocess.PIPE, stderr=err, text=True)
+
+
+def result(proc, timeout):
+    try: out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill(); out, _ = proc.communicate()
+    line = next((l for l in out.splitlines() if l.startswith("RESULT")), "")
+    return dict(kv.split("=", 1) for kv in line.split()[1:])
+
+
+def wait_ready(proc, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        line = proc.stdout.readline()
+        if line.startswith("ready"): return True
+        if not line and proc.poll() is not None: return False
+    return False
+
+
+def check_receive(name, spec, count=300):
+    print(f"\n--- {name}: transmitters on every site to {RX} on A ---")
+    procs = [start_site(s, spec) for s in SITES]
+    time.sleep(2)
+    rx = app("A", RX, "--receive", "--seconds", "25")
+    ready = wait_ready(rx)
+    time.sleep(6)
+
+    ok = ready
+    a_tcp = registry_ask("A", f"rx-find {RX}")
+    print(f"  rx-find at A: {' '.join(a_tcp)}")
+    for site in SITES:
+        if site == "A": continue
+        answer = registry_ask(site, f"rx-find {RX}")
+        if site == "Z":
+            good = answer[:1] == [f"error: receiver {RX} not found"]
+        else:
+            # A's TCP address and the version, and nothing of the contract.
+            good = answer == [a_tcp[0], "v=2"]
+        if not good:
+            ok = False
+            print(f"  rx-find at {site}: {' '.join(answer)}   <-- MISMATCH")
+
+    txs = {s: app(s, RX, "--transmit", "--from", s, "--count", str(count), "--seconds", "8")
+           for s in SITES if s != "A"}
+    sent = {s: result(p, 60) for s, p in txs.items()}
+    got = result(rx, 40)
+    stop(procs)
+
+    counts = dict(kv.split(":") for kv in got.get("got", "-").split(",") if ":" in kv)
+    hops = hop_counts(spec, "A")
+    print(f"\n  {'site':5s} {'hops':>4s} {'conn':>6s} {'sent':>5s} {'recv':>5s}   verdict")
+    for site in "BCDEZ":
+        r = sent[site]
+        should = site != "Z"
+        conn, n = r.get("connected") == "1", int(r.get("sent", 0))
+        recv = int(counts.get(site, 0))
+        good = (conn and n == count and recv == count) if should else (not conn and recv == 0)
+        if not good: ok = False
+        h = hops.get(site)
+        print(f"  {site:5s} {('-' if h is None else h):>4} {r.get('after', '?'):>6s} {n:>5d} "
+              f"{recv:>5d}   {'ok' if good else 'MISMATCH ' + r.get('error', '?')}")
+    disorder = int(got.get("disorder", -1))
+    print(f"  out of order at the receiver: {disorder}")
+    print("  (conn is seconds from opening to connected; the transmitter finds the")
+    print("   receiver through its own site's registry, then dials A directly)")
+    return ok and disorder == 0
+
+
+def check_takeover():
+    print(f"\n--- takeover across sites (hybrid): exclusive {RX} on A ---")
+    spec = TOPOLOGIES["hybrid"]
+    procs = [start_site(s, spec) for s in SITES]
+    time.sleep(2)
+    rx = app("A", RX, "--receive", "--exclusive", "--seconds", "20", *TRACE)
+    ready = wait_ready(rx)
+    time.sleep(6)
+    # E is two federation hops from A, C one; data goes straight to A either way.
+    holder = app("E", RX, "--transmit", "--from", "E", "--count", "1", "--priority", "1",
+                 "--hold", "8", "--seconds", "8")
+    # The taker only once the holder holds: a slow start, such as the first load of a
+    # freshly built library, must not let the holder's time run out first.
+    ready = wait_ready(holder) and ready
+    time.sleep(1)
+    taker = app("C", RX, "--transmit", "--from", "C", "--count", "50", "--priority", "5",
+                "--hold", "1", "--seconds", "8")
+    e, c = result(holder, 30), result(taker, 30)
+    got = result(rx, 30)
+    stop(procs)
+
+    counts = dict(kv.split(":") for kv in got.get("got", "-").split(",") if ":" in kv)
+    e_events = e.get("events", "").split(",")
+    print(f"  holder E (priority 1): sent {e.get('sent')}, events {e.get('events')}")
+    print(f"  taker C (priority 5):  sent {c.get('sent')}, events {c.get('events')}")
+    print(f"  receiver: got {got.get('got')}, events {got.get('events')}")
+    ok = (ready and e.get("sent") == "1" and "lease_lost" in e_events
+          and c.get("sent") == "50" and counts.get("C") == "50" and counts.get("E") == "1"
+          and got.get("disorder") == "0"
+          # E, C, then E again once C has gone; a closing transmitter must not dial again.
+          and got.get("events", "").split(",").count("transmitter_attached") == 3)
+    print(f"  {'ok' if ok else 'MISMATCH'}: the holder lost the input to the higher priority")
+    return ok
+
+
 # -- main ------------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    libs = glob.glob(os.path.join(REPO, "zig-out/lib/libqnnt_c.*"))
+    # The shared library, not the static one beside it.
+    libs = [p for p in glob.glob(os.path.join(REPO, "zig-out/lib/libqnnt_c.*"))
+            if p.endswith((".dylib", ".so", ".dll"))]
     LIB = libs[0] if libs else None
     if not os.path.exists(os.path.join(REPO, "zig-out/bin/qnnt-ls")):
         print("build first: zig build"); sys.exit(2)
 
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     long_run = "--forget" in sys.argv
-    checks = args or ["converge", "deliver", "resilience", "clocks"]
+    checks = args or ["converge", "deliver", "resilience", "clocks", "receive", "takeover"]
 
     results = {}
     for check in checks:
         if check == "clocks":
             results["clocks"] = check_clocks(long_run)
             continue
+        if check == "takeover":
+            results["takeover"] = check_takeover()
+            continue
         fn = {"converge": check_converge, "deliver": check_deliver,
-              "resilience": check_resilience}[check]
+              "resilience": check_resilience, "receive": check_receive}[check]
         for name, spec in TOPOLOGIES.items():
             print(f"\n{'='*74}")
             results[f"{check}/{name}"] = fn(name, spec)

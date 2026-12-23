@@ -125,6 +125,7 @@ Narrow it down while working on something:
 bash docker/federation.sh ring                # one topology, no partition
 bash docker/federation.sh "star mesh"         # two
 bash docker/federation.sh hybrid partition    # one, with the cable pulled
+bash docker/federation.sh receive             # receivers and transmitters across hosts
 ```
 
 ## Why containers, when there is already a loopback harness
@@ -235,6 +236,42 @@ It now spreads alpha across 2301–2303, waits until bravo has *learned* those e
 only then asks bravo for a new port. Bravo should answer 2301 — its own next free, a port it
 can plainly see alpha using. With peers' entries wrongly counted it answers 2304, which is
 what the broken build produces.
+
+## Receivers
+
+```sh
+docker/federation.sh receive
+```
+
+A receiver on alpha, and a transmitter on every other host pushing 300 messages to it
+(`proposals/receive-transmit.md`), on the hybrid shape, so echo's is two federation hops
+from alpha and still dials alpha directly. Receiver entries federate as kind 2, with an
+empty host like a topic's, so the point is the same: what another host is given must be
+alpha's real container address.
+
+```
+  ok    rx-find on every linked host gives alpha's real address, and no contract
+  ok    on alpha itself the contract is there
+  qnnt-ls --rx on bravo: fed/alpha/rx        remote 172.19.0.5:34975
+  ok    qnnt-ls --rx elsewhere lists it as remote, at alpha's address
+  ok    zulu, the control, cannot find it
+  ok    every linked host transmitted 300, and alpha received them all
+  ok    in order
+  ok    zulu never connected
+
+  7 passed, 0 failed
+```
+
+The accept contract is not federated (a fed-entry has no field for it, and the handshake
+states it to every transmitter), so `rx-find` elsewhere answers with an address and `v=2`
+only.
+
+The receiver runs as an ordinary application, with no cluster key and federation port 0,
+and such a node listens on loopback (see SECURITY.txt section 4). So it is started with
+`QNNT_BIND_ADDR=0.0.0.0`. Without that, alpha's registry still federates the entry, every
+host is handed alpha's address, and every dial is refused: the first run of this check
+failed exactly so. Publishers in an application behave the same; the topology runs never
+showed it because there the site process, which federates, is the publisher.
 
 ## Latency and packet loss
 

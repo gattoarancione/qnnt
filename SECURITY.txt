@@ -121,6 +121,17 @@ whatever address the registry returned and reads it as authoritative. A peer tha
 to the directory can therefore redirect a topic's subscribers to a host of its choosing --
 which is precisely why the registry is loopback-only and federation requires a key.
 
+Receivers (proposals/receive-transmit.md) are on this plane too, the other way round, and
+that makes the gap worse rather than different. A receiver listens like a publisher, binds
+like one (loopback unless federation, QNNT_ADVERTISE_ADDR or QNNT_BIND_ADDR says otherwise),
+and is federated like one, and it admits any transmitter whose handshake states the right
+name and framing. Whoever reaches its port does not read a topic: they WRITE to an input,
+which may be an actuator's setpoint. Exclusive mode is not access control either: a
+transmitter claiming a higher priority takes the input over, and the priority is whatever it
+says. The contract (schema, max, delivery) is a check on mistakes, not on intent. An
+actuator input reachable from an untrusted network is the strongest case for section 9's
+data-plane authentication, and until then for section 6.
+
 This is the gap that most deserves closing in the library, and the one a tunnel closes
 least well: a tunnel grants *host*-level access, so any host inside it can subscribe to any
 topic. It cannot express "this node may read sensors/* but not control/*".

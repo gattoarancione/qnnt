@@ -358,6 +358,15 @@ const EventLog = struct {
         }
         return false;
     }
+
+    fn countOf(event: qnnt.Event, topic: []const u8) usize {
+        const n = @min(count.load(.monotonic), kinds.len);
+        var found: usize = 0;
+        for (kinds[0..n], topics[0..n], topic_lens[0..n]) |k, *t, len| {
+            if (k == event and std.mem.eql(u8, t[0..len], topic)) found += 1;
+        }
+        return found;
+    }
 };
 
 fn eventSource(_: []const u8, _: ?*anyopaque) ?[]const u8 {
@@ -3538,6 +3547,9 @@ test "an exclusive receiver has one holder: the same priority is refused, a high
     try testing.expect(check.waitFor(12, 3000));
     try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
     // The one it took over from cannot take it back: it is refused while the boss holds it.
+    // The boss renews its lease first: on a loaded machine the steps above can take long
+    // enough for it to expire, and then the input is free and taking it back is right.
+    try testing.expectEqual(qnnt.TryTransmit.ok, boss.heartbeat());
     try testing.expectError(error.TimedOut, first.transmit(try encodeIndexed(&out, 2, 100), 2500));
 }
 
@@ -3919,6 +3931,32 @@ test "a transmitter that closes straight after its last transmit loses nothing" 
     }
     try testing.expect(check.waitFor(200, 10_000));
     try testing.expectEqual(@as(u64, 0), check.bad.load(.monotonic));
+}
+
+test "a closing transmitter does not dial again on its way out" {
+    EventLog.reset();
+    try startNode();
+    defer qnnt.deinit();
+    qnnt.setEventHandler(EventLog.record, null);
+    defer qnnt.setEventHandler(null, null);
+    const name = "test/rx/close-once";
+    var check: RxCheck = .{};
+    try testing.expect(qnnt.addReceiver(name, .{}, &RxCheck.handler, &check));
+    try waitForReceiver(name, 3000);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // `close` ends the connection by letting the receiver hang up. A transmitter that
+    // took that for a lost receiver attached again for an instant, and at a high priority
+    // would take an exclusive input from its holder on the way out.
+    for (0..3) |i| {
+        const tx = qnnt.openTransmitter(name, .{ .priority = 9 }).?;
+        try tx.transmit(try encodeIndexed(&out, i, 100), 3000);
+        tx.close();
+    }
+    try testing.expect(check.waitFor(3, 3000));
+    qnnt.sleepMs(300);
+    try testing.expectEqual(@as(usize, 3), EventLog.countOf(.transmitter_attached, name));
+    try testing.expectEqual(@as(usize, 3), EventLog.countOf(.transmitter_detached, name));
 }
 
 test "a transmitter whose lease expired stays away until its caller is active again" {

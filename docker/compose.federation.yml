@@ -30,6 +30,8 @@ x-site: &site
   environment: &site-env
     QNNT_CLUSTER_KEY: ${QNNT_CLUSTER_KEY:-federation-demo}
     QNNT_LIBRARY: /qnnt/lib/libqnnt_c.so
+    # Python's own TOLD encoder, which transmit_object and Message.value use.
+    TOLD_LIBRARY: /qnnt/lib/libtold.so
     # Empty unless docker/federation.sh's `ports` mode sets it, and an empty QNNT_*
     # variable is read as absent -- so every other mode runs on ephemeral publisher ports
     # exactly as it always has.
