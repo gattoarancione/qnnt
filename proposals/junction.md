@@ -782,7 +782,12 @@ and, if exclusive, its holder.
 - *A local receiver* is offered with its contract, read from `rx-find`. Each attachment
   becomes a local transmitter at the attachment's priority, fed by a thread from a queue
   the junction's credit bounds. Credit goes back as the local transmitter takes each
-  message, so the receiver's pace reaches the junction.
+  message, so the receiver's pace reaches the junction. For a keep_last receiver the
+  thread takes a message only when the local transmitter has credit: its `transmit`
+  never waits, and would otherwise accept everything and drop the older messages in the
+  uplink, after they crossed the link (found with dormotics' simulation, fixed
+  2026-12-23). Waiting instead, the junction gets no grant and supersedes them before
+  they are sent.
 - *A remote receiver* becomes a local relay receiver with the same contract, as a remote
   procedure becomes a relay responder. Each local transmitter attached to the relay gets
   its own `tx` at the junction, at its priority. The relay's handler forwards a message
@@ -843,11 +848,13 @@ What follows from it:
   - two cores joined by a real bridge and Noise session: a topic, a call and a
     transmission crossing, credit per hop, the child's file bounding what comes in, and
     busy and preempted crossing back.
-- **`examples/junction/rx_check.py`**, 12 checks across processes. Site A and site B
+- **`examples/junction/rx_check.py`**, 13 checks across processes. Site A and site B
   each sit behind `qnnt-uplink`; C is a lone node.
   - Strict: 300 messages from A reach a receiver at B and one at C, each in order. The
     transmitter is held to B's pace: 6.6 s, against the 6 s B needs.
-  - keep_last: 300 messages leave in 0.04 s, and the receiver gets the newest.
+  - keep_last: 300 messages leave in 0.04 s, and the receiver gets the newest. Only
+    what it takes crosses to B (22 sent for 22 taken); the junction supersedes the
+    rest, and A's relay, keep_last as well, most before they reach the junction.
   - Exclusive: a peer at C is refused; a higher priority at C takes over in 0.1 s; when it
     is killed, A's transmitter has the input again in 0.3 s.
   - Routes show the receiver going out at B and coming in at A.
@@ -871,7 +878,9 @@ What follows from it:
     a rule; it now uses a party that may both receive and transmit);
   - a party attached to its own receiver;
   - the uplink's relay forwarding without the junction's credit (failing `rx_check.py`:
-    the junction drops the overrun).
+    the junction drops the overrun);
+  - a keep_last feed returning credit as soon as `transmit` returns (failing
+    `rx_check.py`: 41 sent to B for 21 taken).
 - **Not covered by a failing test:** the library's lease-from-consumption change. Its
   effect needs a relay handler waiting past a lease, which the harness does not arrange.
 

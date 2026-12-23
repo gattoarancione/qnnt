@@ -20,7 +20,7 @@ What it checks:
     first transmitter has it again;
   * routes: the receiver shows as going out at B and coming in at A.
 """
-import os, subprocess, sys, time
+import os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -73,6 +73,16 @@ def done_secs(lines):
     return None
 
 
+def junction_counts():
+    """transmitted, delivered, superseded, from the junction's latest status line."""
+    lines = [l for l in open(os.path.join(h.tmp, "junction.log")) if " superseded" in l]
+    if not lines:
+        return (0, 0, 0)
+    tail = lines[-1].split(";")[-1]
+    vals = {w: int(v) for v, w in re.findall(r"(\d+) (transmitted|delivered|superseded)", tail)}
+    return (vals.get("transmitted", 0), vals.get("delivered", 0), vals.get("superseded", 0))
+
+
 def in_order(seqs, n):
     return seqs == list(range(1, n + 1))
 
@@ -122,6 +132,8 @@ site-c   {h.PUB['site-c']}  -       -         -     -       arm/*    arm/x
             took is not None and took >= 4, str(took))
 
     print("\n--- keep_last: a slow receiver holds nobody back and still gets the newest")
+    time.sleep(1.5)
+    before = junction_counts()
     rx_set = receiver("arm/set", "rx-set", ["--credit", "1", "--delivery", "keep_last", "--keep", "1", "--slow", "20", "--queue", "16"], env_b)
     time.sleep(3)
     tx_set = transmitter("arm/set", "tx-set", ["--count", str(n), "--tag", "k"], env_a)
@@ -133,6 +145,16 @@ site-c   {h.PUB['site-c']}  -       -         -     -       arm/*    arm/x
     seqs = [s for _, s in rx_set.got("k")]
     h.check(f"the receiver got the newest, {len(seqs)} of {n} in all, in order",
             newest and 1 < len(seqs) < n and seqs == sorted(set(seqs)), f"{len(seqs)}, last {seqs[-3:]}")
+    # The receiver's pace reaches the junction through B's uplink: the junction supersedes
+    # what B has no room for, rather than sending everything for B's uplink to drop. What
+    # crosses to B is what the receiver took, give or take B's window of 1. (Most of the
+    # 300 never reach the junction: A's relay is keep_last too, and supersedes at A.)
+    time.sleep(1.5)
+    after = junction_counts()
+    sent, delivered, superseded = (x - y for x, y in zip(after, before))
+    h.check(f"only what the receiver takes crosses to B: {delivered} sent for {len(seqs)} taken; "
+            f"the junction superseded {superseded} of the {sent} it got",
+            superseded > 0 and delivered <= len(seqs) + 2, f"{delivered} delivered, {superseded} superseded")
 
     print("\n--- exclusive: priority, takeover and the lease, decided at the junction")
     rx_drive = receiver("arm/drive", "rx-drive", ["--mode", "exclusive", "--lease", "300", "--credit", "4"], env_b)

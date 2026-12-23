@@ -803,8 +803,14 @@ pub fn awaitSync(timeout_ms: u64) bool {
 //
 // Each transmitter the junction attaches to a local receiver is a `Feed`: a local
 // transmitter, and a thread that hands it the messages as they arrive and returns credit
-// to the junction as it takes them. The junction never sends more than it was granted,
-// so the queue is bounded by the receiver's window.
+// to the junction as the receiver takes them. The junction never sends more than it was
+// granted, so the queue is bounded by the receiver's window.
+//
+// Credit goes back only for what the receiver has room for. A strict `transmit` waits for
+// that room itself. A keep_last one never waits: it would hold the message and drop older
+// ones here, after they crossed the link. So a keep_last feed leaves a message queued
+// until the local transmitter has credit, and the junction, granted nothing meanwhile,
+// keeps the newest and supersedes the rest before they are sent.
 
 const Feed = struct {
     ch: u32,
@@ -814,6 +820,7 @@ const Feed = struct {
     schema: []u8,
     priority: u8,
     window: u16,
+    keep_last: bool,
     mutex: Io.Mutex = .init,
     queue: std.ArrayList([]u8) = .empty,
     beats: u32 = 0,
@@ -839,6 +846,7 @@ fn startFeed(e: *Export, a: proto.Attach) void {
         },
         .priority = a.priority,
         .window = e.contract.credit,
+        .keep_last = e.contract.delivery == .keep_last,
     };
     feeds.put(a.ch, f) catch return freeFeed(f);
     f.thread = std.Thread.spawn(.{}, feedLoop, .{f}) catch {
@@ -858,10 +866,12 @@ fn feedLoop(f: *Feed) void {
     const grant_at: u32 = @max(1, f.window / 2);
     var consumed: u32 = 0;
     while (!f.stop.load(.monotonic) and !Q.stopRequested()) {
+        // keep_last: only what the receiver has room for now (see above).
+        const room = !f.keep_last or tx.availableCredit() != 0;
         f.mutex.lockUncancelable(io());
         const beats = f.beats;
         f.beats = 0;
-        const msg: ?[]u8 = if (f.queue.items.len != 0) f.queue.orderedRemove(0) else null;
+        const msg: ?[]u8 = if (room and f.queue.items.len != 0) f.queue.orderedRemove(0) else null;
         const left = f.queue.items.len;
         f.mutex.unlock(io());
         if (beats != 0) _ = tx.heartbeat();
